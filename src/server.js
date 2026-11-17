@@ -97,6 +97,17 @@ export class ScriptRunnerServer {
           return this.projectResolver.resolveProject(projectParam);
         };
 
+        // REST API: Health check
+        if ((url.pathname === '/health' || url.pathname === '/api/health') && req.method === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            status: 'ok',
+            port: this.actualPort,
+            uptime: process.uptime()
+          }));
+          return;
+        }
+
         // REST API: Discovered projects list
         if (url.pathname === '/api/projects' && req.method === 'GET') {
           const projects = this.projectResolver.listProjects();

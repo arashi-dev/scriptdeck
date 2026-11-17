@@ -1,13 +1,19 @@
 (function () {
-  // Clean up previous observer if hot-reloading
+  // Clean up previous observer and elements if hot-reloading
   if (window.__AGY_SCRIPTS_OBSERVER__) {
     try { window.__AGY_SCRIPTS_OBSERVER__.disconnect(); } catch {}
   }
+  if (window.__AGY_SCRIPTS_WS__) {
+    try { window.__AGY_SCRIPTS_WS__.close(); } catch {}
+  }
+  document.querySelectorAll('.agy-scripts-trigger-btn, #agy-scripts-trigger-btn').forEach(b => b.remove());
+  document.getElementById('agy-scripts-popover')?.remove();
+
   window.__AGY_SCRIPTS_LOADED__ = true;
 
-  const SERVER_PORT = window.__AGY_SCRIPTS_PORT__ || 54321;
-  const API_BASE = `http://127.0.0.1:${SERVER_PORT}`;
-  const WS_URL = `ws://127.0.0.1:${SERVER_PORT}/api/stream`;
+  const getPort = () => window.__AGY_SCRIPTS_PORT__ || 54321;
+  const getApiBase = () => `http://127.0.0.1:${getPort()}`;
+  const getWsUrl = () => `ws://127.0.0.1:${getPort()}/api/stream`;
 
   let ws = null;
   let activeProject = null;
@@ -450,9 +456,10 @@
 
   async function fetchScriptsAndRender() {
     try {
+      const base = getApiBase();
       const url = activeProject
-        ? `${API_BASE}/api/scripts?project=${encodeURIComponent(activeProject)}`
-        : `${API_BASE}/api/scripts`;
+        ? `${base}/api/scripts?project=${encodeURIComponent(activeProject)}`
+        : `${base}/api/scripts`;
       const res = await fetch(url);
       if (!res.ok) {
         renderPopoverError(`Failed to load (HTTP ${res.status})`);
@@ -580,9 +587,10 @@
 
     // Fetch initial logs
     try {
+      const base = getApiBase();
       const url = activeLogProject
-        ? `${API_BASE}/api/scripts/${encodeURIComponent(scriptName)}/logs?project=${encodeURIComponent(activeLogProject)}`
-        : `${API_BASE}/api/scripts/${encodeURIComponent(scriptName)}/logs`;
+        ? `${base}/api/scripts/${encodeURIComponent(scriptName)}/logs?project=${encodeURIComponent(activeLogProject)}`
+        : `${base}/api/scripts/${encodeURIComponent(scriptName)}/logs`;
       const res = await fetch(url);
       if (res.ok) {
         const data = await res.json();
@@ -623,9 +631,10 @@
     if (!activeLogScript) return;
     cachedLogs = [];
     renderActiveLogs();
+    const base = getApiBase();
     const url = activeLogProject
-      ? `${API_BASE}/api/scripts/${encodeURIComponent(activeLogScript)}/clear?project=${encodeURIComponent(activeLogProject)}`
-      : `${API_BASE}/api/scripts/${encodeURIComponent(activeLogScript)}/clear`;
+      ? `${base}/api/scripts/${encodeURIComponent(activeLogScript)}/clear?project=${encodeURIComponent(activeLogProject)}`
+      : `${base}/api/scripts/${encodeURIComponent(activeLogScript)}/clear`;
     fetch(url, { method: 'POST' }).catch(() => {});
   }
 
@@ -635,7 +644,8 @@
   }
 
   function notifyViewState(scriptName, project, isFocused) {
-    fetch(`${API_BASE}/api/view-state`, {
+    const base = getApiBase();
+    fetch(`${base}/api/view-state`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ activeScript: scriptName, project, isFocused })
@@ -645,7 +655,8 @@
   // 6. WebSocket Live Stream Connection
   function connectWebSocket() {
     try {
-      ws = new WebSocket(WS_URL);
+      ws = new WebSocket(getWsUrl());
+      window.__AGY_SCRIPTS_WS__ = ws;
       ws.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
@@ -686,18 +697,20 @@
   // 7. Global Actions exposed to window
   window.__AGY_SCRIPTS__ = {
     runScript: async (name, project) => {
+      const base = getApiBase();
       const proj = project ? decodeURIComponent(project) : null;
       const url = proj
-        ? `${API_BASE}/api/scripts/${encodeURIComponent(name)}/run?project=${encodeURIComponent(proj)}`
-        : `${API_BASE}/api/scripts/${encodeURIComponent(name)}/run`;
+        ? `${base}/api/scripts/${encodeURIComponent(name)}/run?project=${encodeURIComponent(proj)}`
+        : `${base}/api/scripts/${encodeURIComponent(name)}/run`;
       await fetch(url, { method: 'POST' });
       fetchScriptsAndRender();
     },
     stopScript: async (name, project) => {
+      const base = getApiBase();
       const proj = project ? decodeURIComponent(project) : null;
       const url = proj
-        ? `${API_BASE}/api/scripts/${encodeURIComponent(name)}/stop?project=${encodeURIComponent(proj)}`
-        : `${API_BASE}/api/scripts/${encodeURIComponent(name)}/stop`;
+        ? `${base}/api/scripts/${encodeURIComponent(name)}/stop?project=${encodeURIComponent(proj)}`
+        : `${base}/api/scripts/${encodeURIComponent(name)}/stop`;
       await fetch(url, { method: 'POST' });
       fetchScriptsAndRender();
     },

@@ -33,16 +33,20 @@ async function main() {
   console.log(`[antigravity-script-menu] Default workspace scripts: ${Object.keys(initialScripts).length} using ${pm?.name || 'npm'}`);
 
   // 3. Start IPC Server
+  const configuredPort = parseInt(
+    process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || '54321',
+    10
+  );
   const server = new ScriptRunnerServer({
     packageWatcher,
     processManager,
     notificationService,
     projectResolver,
-    port: 54321
+    port: configuredPort
   });
 
   const actualPort = await server.start();
-  console.log(`[antigravity-script-menu] IPC server listening on http://127.0.0.1:${actualPort}`);
+  console.log(`[antigravity-script-menu] IPC server listening on http://127.0.0.1:${actualPort} (configured: ${configuredPort})`);
 
   // 4. Inject UI Bundle into Antigravity desktop window via CDP
   const bundlePath = path.join(__dirname, '..', 'injector', 'ui-bundle.js');
@@ -78,9 +82,7 @@ async function main() {
 
   // Attempt initial CDP connection
   const connected = await cdpBridge.connect();
-  if (connected) {
-    await injectUi();
-  } else {
+  if (!connected) {
     console.log('[antigravity-script-menu] Waiting for Antigravity desktop window to be available...');
   }
 

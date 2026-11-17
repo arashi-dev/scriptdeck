@@ -1,30 +1,31 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import http from 'http';
 import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 const sourceDir = path.resolve(__dirname, '..');
-const targetPluginDir = path.join(
-  os.homedir(),
-  '.gemini',
-  'config',
-  'plugins',
-  'antigravity-script-menu'
-);
 
-console.log('--- Installing Antigravity Script Menu Plugin ---');
-console.log(`Source: ${sourceDir}`);
-console.log(`Target: ${targetPluginDir}`);
+const configDir = path.join(os.homedir(), '.gemini', 'config');
+const pluginsDir = path.join(configDir, 'plugins');
+const sidecarsDir = path.join(configDir, 'sidecars');
+
+const targetPluginDir = path.join(pluginsDir, 'antigravity-script-menu');
+const targetSidecarDir = path.join(sidecarsDir, 'antigravity-script-menu');
+
+console.log('--- Installing Antigravity Script Menu Plugin & Daemon ---');
+console.log(`Source:  ${sourceDir}`);
+console.log(`Plugin:  ${targetPluginDir}`);
+console.log(`Sidecar: ${targetSidecarDir}`);
 
 try {
-  // Ensure parent plugins directory exists
-  const parentDir = path.dirname(targetPluginDir);
-  if (!fs.existsSync(parentDir)) {
-    fs.mkdirSync(parentDir, { recursive: true });
-  }
+  // 1. Ensure parent directories exist
+  if (!fs.existsSync(pluginsDir)) fs.mkdirSync(pluginsDir, { recursive: true });
+  if (!fs.existsSync(sidecarsDir)) fs.mkdirSync(sidecarsDir, { recursive: true });
 
-  // Remove existing link/directory if present
+  // 2. Manage plugin link in ~/.gemini/config/plugins
   if (fs.existsSync(targetPluginDir)) {
     const stat = fs.lstatSync(targetPluginDir);
     if (stat.isSymbolicLink()) {
@@ -32,16 +33,75 @@ try {
     } else {
       fs.rmSync(targetPluginDir, { recursive: true, force: true });
     }
-    console.log('Removed existing plugin installation.');
+    console.log('Cleaned up previous plugin directory.');
   }
 
-  // Create junction / symlink
   const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
   fs.symlinkSync(sourceDir, targetPluginDir, symlinkType);
-  console.log('✅ Successfully linked plugin to Antigravity config directory!');
-  console.log(`Plugin available at: ${targetPluginDir}`);
-  console.log('\nRestart or refresh Antigravity 2.0 to activate.');
+  console.log('✅ Linked plugin into Antigravity plugins directory.');
+
+  // 3. Provision standalone sidecar in ~/.gemini/config/sidecars
+  if (!fs.existsSync(targetSidecarDir)) {
+    fs.mkdirSync(targetSidecarDir, { recursive: true });
+  }
+
+  const entryScript = path.join(sourceDir, 'src', 'index.js').replace(/\\/g, '/');
+  const sidecarConfig = {
+    command: 'node',
+    args: [entryScript],
+    restart_policy: 'always',
+    display_name: 'Antigravity Script Menu Daemon',
+    description: 'Background script runner, package watcher, and sidebar menu for Antigravity 2.0.',
+    has_web_ui: true,
+    ui_config: {
+      display_name: 'Script Logs',
+      views: [
+        {
+          path: '/',
+          entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
+          title: 'Script Logs'
+        }
+      ]
+    }
+  };
+
+  const sidecarJsonPath = path.join(targetSidecarDir, 'sidecar.json');
+  fs.writeFileSync(sidecarJsonPath, JSON.stringify(sidecarConfig, null, 2), 'utf8');
+  console.log('✅ Generated standalone sidecar manifest at:', sidecarJsonPath);
+
+  // 4. Notify active Language Server (if running) to enable the sidecar immediately
+  const daemonDir = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+  if (fs.existsSync(daemonDir)) {
+    const hubFiles = fs.readdirSync(daemonDir).filter(f => f.startsWith('hub_') && f.endsWith('.json'));
+    for (const file of hubFiles) {
+      try {
+        const hub = JSON.parse(fs.readFileSync(path.join(daemonDir, file), 'utf8'));
+        if (hub.httpPort && hub.csrfToken) {
+          const req = http.request({
+            hostname: '127.0.0.1',
+            port: hub.httpPort,
+            path: '/exa.language_server_pb.LanguageServerService/ManageSidecar',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Codeium-Csrf-Token': hub.csrfToken
+            },
+            timeout: 2000
+          });
+          req.on('error', () => {});
+          req.write(JSON.stringify({
+            sidecarId: 'antigravity-script-menu',
+            action: 'SIDECAR_ACTION_ENABLE',
+            allProjects: true
+          }));
+          req.end();
+        }
+      } catch {}
+    }
+  }
+
+  console.log('\n🚀 Antigravity will now automatically launch and supervise the daemon.');
 } catch (err) {
-  console.error('❌ Failed to install plugin:', err.message);
+  console.error('❌ Failed to install plugin & sidecar:', err.message);
   process.exit(1);
 }

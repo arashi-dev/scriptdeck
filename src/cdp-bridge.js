@@ -4,11 +4,13 @@ import os from 'os';
 import { EventEmitter } from 'events';
 import WebSocket from 'ws';
 
-const DEVTOOLS_PORT_PATH = path.join(
-  process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
-  'Antigravity',
-  'DevToolsActivePort'
-);
+function getDevToolsPortPath() {
+  const base = process.env.APPDATA ||
+    (process.platform === 'darwin'
+      ? path.join(os.homedir(), 'Library', 'Application Support')
+      : path.join(os.homedir(), '.config'));
+  return path.join(base, 'Antigravity', 'DevToolsActivePort');
+}
 
 export class CdpBridge extends EventEmitter {
   constructor() {
@@ -24,12 +26,13 @@ export class CdpBridge extends EventEmitter {
   }
 
   getDevToolsPort() {
-    if (!fs.existsSync(DEVTOOLS_PORT_PATH)) return null;
+    const portFilePath = getDevToolsPortPath();
+    if (!fs.existsSync(portFilePath)) return null;
     try {
-      const content = fs.readFileSync(DEVTOOLS_PORT_PATH, 'utf8').trim().split('\n');
+      const content = fs.readFileSync(portFilePath, 'utf8').trim().split('\n');
       const port = parseInt(content[0], 10);
-      return isNaN(port) ? null : port;
-    } catch (e) {
+      return (isNaN(port) || port <= 0) ? null : port;
+    } catch {
       return null;
     }
   }
@@ -71,6 +74,7 @@ export class CdpBridge extends EventEmitter {
     try {
       const target = await this.findMainTarget();
       if (!target || !target.webSocketDebuggerUrl) {
+        this.isConnecting = false;
         this.scheduleReconnect();
         return false;
       }
@@ -86,16 +90,24 @@ export class CdpBridge extends EventEmitter {
           if (!settled) {
             settled = true;
             clearTimeout(connectTimeout);
+            this.isConnecting = false;
             resolve(val);
           }
         };
 
         try {
+          if (this.ws) {
+            try {
+              this.ws.removeAllListeners();
+              this.ws.close();
+            } catch {}
+            this.ws = null;
+          }
+
           this.ws = new WebSocket(target.webSocketDebuggerUrl);
 
-          this.ws.on('open', async () => {
+          this.ws.on('open', () => {
             this.isConnected = true;
-            this.isConnecting = false;
             this.emit('connected', target);
             done(true);
           });
@@ -132,18 +144,30 @@ export class CdpBridge extends EventEmitter {
   }
 
   handleDisconnect() {
+    const wasConnected = this.isConnected;
     this.isConnected = false;
     this.isConnecting = false;
-    this.emit('disconnected');
+    if (this.ws) {
+      try {
+        this.ws.removeAllListeners();
+        this.ws.close();
+      } catch {}
+      this.ws = null;
+    }
+    if (wasConnected) {
+      this.emit('disconnected');
+    }
     this.scheduleReconnect();
   }
 
-  scheduleReconnect() {
+  scheduleReconnect(delayMs = 3000) {
     if (this.reconnectTimer) return;
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
-      await this.connect();
-    }, 4000);
+      if (!this.isConnected && !this.isConnecting) {
+        await this.connect();
+      }
+    }, delayMs);
   }
 
   evaluate(expression) {
@@ -188,11 +212,14 @@ export class CdpBridge extends EventEmitter {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.ws) {
-      try { this.ws.close(); } catch {}
-      this.ws = null;
-    }
     this.isConnected = false;
     this.isConnecting = false;
+    if (this.ws) {
+      try {
+        this.ws.removeAllListeners();
+        this.ws.close();
+      } catch {}
+      this.ws = null;
+    }
   }
 }
