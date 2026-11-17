@@ -1,0 +1,8 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Antigravity Script Menu Daemon",
+  "description": "Discovers package.json scripts, concurrent runner, desktop completion notifications, and side-panel logs.",
+  "has_web_ui": false
+}

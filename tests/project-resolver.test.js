@@ -1,0 +1,111 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+import { ProjectResolver } from '../src/project-resolver.js';
+import { PackageWatcher } from '../src/package-watcher.js';
+import { ProcessManager } from '../src/process-manager.js';
+import { NotificationService } from '../src/notification-service.js';
+import { ScriptRunnerServer } from '../src/server.js';
+
+test('ProjectResolver: resolves workspace directory and known projects', () => {
+  const defaultDir = process.cwd();
+  const resolver = new ProjectResolver(defaultDir);
+
+  // Default directory should resolve
+  assert.equal(resolver.resolveProject(null).toLowerCase(), defaultDir.toLowerCase());
+  assert.equal(resolver.resolveProject('').toLowerCase(), defaultDir.toLowerCase());
+
+  // Basename of cwd should resolve to cwd
+  const base = path.basename(defaultDir);
+  assert.equal(resolver.resolveProject(base).toLowerCase(), defaultDir.toLowerCase());
+
+  // listProjects should return array of projects
+  const list = resolver.listProjects();
+  assert.ok(Array.isArray(list));
+  assert.ok(list.length >= 1);
+  assert.ok(list.some(p => p.dir.toLowerCase() === defaultDir.toLowerCase()));
+});
+
+test('ScriptRunnerServer: handles multi-project queries and scoped execution', async () => {
+  // Create two temporary project folders
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-multiproject-'));
+  const projA = path.join(tmpRoot, 'project-alpha');
+  const projB = path.join(tmpRoot, 'project-beta');
+  fs.mkdirSync(projA);
+  fs.mkdirSync(projB);
+
+  fs.writeFileSync(path.join(projA, 'package.json'), JSON.stringify({
+    name: 'project-alpha',
+    scripts: {
+      echoA: 'node -e "console.log(\'ALPHA_OK\')"'
+    }
+  }));
+
+  fs.writeFileSync(path.join(projB, 'package.json'), JSON.stringify({
+    name: 'project-beta',
+    scripts: {
+      echoB: 'node -e "console.log(\'BETA_OK\')"'
+    }
+  }));
+
+  const resolver = new ProjectResolver(projA);
+  resolver.projectMap.set('project-alpha', resolver.normalizeDiskPath(projA));
+  resolver.projectMap.set('project-beta', resolver.normalizeDiskPath(projB));
+
+  const packageWatcher = new PackageWatcher(projA);
+  const processManager = new ProcessManager(projA);
+  const notificationService = new NotificationService();
+
+  const server = new ScriptRunnerServer({
+    packageWatcher,
+    processManager,
+    notificationService,
+    projectResolver: resolver,
+    port: 59300
+  });
+
+  const port = await server.start();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Fetch scripts for project-alpha
+    const resA = await fetch(`${baseUrl}/api/scripts?project=project-alpha`);
+    assert.equal(resA.status, 200);
+    const dataA = await resA.json();
+    assert.equal(dataA.project, 'project-alpha');
+    assert.ok(dataA.scripts.some(s => s.name === 'echoA'));
+
+    // 2. Fetch scripts for project-beta
+    const resB = await fetch(`${baseUrl}/api/scripts?project=project-beta`);
+    assert.equal(resB.status, 200);
+    const dataB = await resB.json();
+    assert.equal(dataB.project, 'project-beta');
+    assert.ok(dataB.scripts.some(s => s.name === 'echoB'));
+
+    // 3. Run echoB in project-beta
+    const runRes = await fetch(`${baseUrl}/api/scripts/echoB/run?project=project-beta`, { method: 'POST' });
+    assert.equal(runRes.status, 200);
+    const runData = await runRes.json();
+    assert.equal(runData.ok, true);
+    assert.equal(runData.project, 'project-beta');
+
+    // Wait for process to complete
+    await new Promise(r => setTimeout(r, 600));
+
+    // 4. Fetch logs for echoB in project-beta
+    const logsRes = await fetch(`${baseUrl}/api/scripts/echoB/logs?project=project-beta`);
+    assert.equal(logsRes.status, 200);
+    const logsData = await logsRes.json();
+    assert.equal(logsData.project, 'project-beta');
+    const combined = logsData.logs.map(l => l.text).join('');
+    assert.ok(combined.includes('BETA_OK'));
+  } finally {
+    packageWatcher.stopWatching();
+    await server.stop();
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    } catch {}
+  }
+});

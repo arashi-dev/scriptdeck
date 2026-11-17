@@ -1,0 +1,301 @@
+import { spawn, execFile } from 'child_process';
+import { EventEmitter } from 'events';
+import { buildScriptCommand } from './pm-detector.js';
+
+/**
+ * In-memory circular ring buffer for script logs
+ */
+export class RingBuffer {
+  constructor(maxLines = 10000) {
+    this.maxLines = maxLines;
+    this.lines = [];
+  }
+
+  append(text, type = 'stdout') {
+    const entry = {
+      text,
+      type,
+      time: Date.now()
+    };
+    this.lines.push(entry);
+    if (this.lines.length > this.maxLines) {
+      this.lines.shift();
+    }
+    return entry;
+  }
+
+  getEntries() {
+    return this.lines;
+  }
+
+  clear() {
+    this.lines = [];
+  }
+
+  getLineCount() {
+    return this.lines.length;
+  }
+}
+
+export class ProcessManager extends EventEmitter {
+  constructor(workspaceDir = process.cwd()) {
+    super();
+    this.workspaceDir = workspaceDir;
+    this.scripts = new Map(); // scriptKey -> ScriptState
+  }
+
+  getScriptKey(scriptName, project = null) {
+    return project ? `${project}::${scriptName}` : scriptName;
+  }
+
+  /**
+   * Initializes or gets the state object for a script.
+   */
+  getOrCreateScriptState(scriptName, project = null) {
+    const key = this.getScriptKey(scriptName, project);
+    if (!this.scripts.has(key)) {
+      this.scripts.set(key, {
+        key,
+        name: scriptName,
+        project: project || null,
+        status: 'idle',
+        pid: null,
+        childProcess: null,
+        startedAt: null,
+        endedAt: null,
+        durationMs: null,
+        exitCode: null,
+        logBuffer: new RingBuffer(10000),
+        command: null,
+        args: []
+      });
+    }
+    return this.scripts.get(key);
+  }
+
+  /**
+   * Returns summary info for all tracked scripts, optionally filtered by project.
+   */
+  getAllScriptStatuses(project = null) {
+    const res = {};
+    for (const [key, state] of this.scripts.entries()) {
+      if (project) {
+        if (state.project !== project && key !== scriptKey(state.name, project)) {
+          continue;
+        }
+      }
+
+      const duration = state.status === 'running' && state.startedAt
+        ? Date.now() - state.startedAt
+        : state.durationMs;
+
+      const info = {
+        name: state.name,
+        project: state.project,
+        status: state.status,
+        pid: state.pid,
+        startedAt: state.startedAt,
+        endedAt: state.endedAt,
+        durationMs: duration,
+        exitCode: state.exitCode
+      };
+
+      if (project) {
+        res[state.name] = info;
+      } else {
+        res[key] = info;
+      }
+    }
+    return res;
+  }
+
+  /**
+   * Runs a script concurrently.
+   *
+   * @param {string} scriptName - Script name to run
+   * @param {object} pm - Package manager info (from detectPackageManager)
+   * @param {string} [customCwd] - Optional directory override
+   * @param {string} [project] - Optional project identifier
+   */
+  runScript(scriptName, pm, customCwd = null, project = null) {
+    const state = this.getOrCreateScriptState(scriptName, project);
+
+    // If already running, do not re-spawn
+    if (state.status === 'running' && state.childProcess) {
+      return state;
+    }
+
+    const execCmd = buildScriptCommand(pm, scriptName);
+    state.command = execCmd.command;
+    state.args = execCmd.args;
+    state.status = 'running';
+    state.startedAt = Date.now();
+    state.endedAt = null;
+    state.durationMs = null;
+    state.exitCode = null;
+
+    const workingDir = customCwd || this.workspaceDir;
+
+    // Append system start message to logs
+    const startNotice = state.logBuffer.append(
+      `[antigravity-runner] Starting '${scriptName}'${project ? ` (${project})` : ''} via '${execCmd.command} ${execCmd.args.join(' ')}' in ${workingDir}\n`,
+      'system'
+    );
+    this.emit('log', scriptName, startNotice, project);
+
+    this.emit('status', scriptName, {
+      name: scriptName,
+      project,
+      status: 'running',
+      startedAt: state.startedAt
+    }, project);
+
+    try {
+      const child = spawn(execCmd.command, execCmd.args, {
+        cwd: workingDir,
+        shell: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          FORCE_COLOR: '1',
+          TERM: 'xterm-256color'
+        }
+      });
+
+      state.pid = child.pid;
+      state.childProcess = child;
+
+      child.stdout.on('data', (chunk) => {
+        const text = chunk.toString();
+        const entry = state.logBuffer.append(text, 'stdout');
+        this.emit('log', scriptName, entry, project);
+      });
+
+      child.stderr.on('data', (chunk) => {
+        const text = chunk.toString();
+        const entry = state.logBuffer.append(text, 'stderr');
+        this.emit('log', scriptName, entry, project);
+      });
+
+      child.on('error', (err) => {
+        const entry = state.logBuffer.append(`[antigravity-runner] Spawn error: ${err.message}\n`, 'stderr');
+        this.emit('log', scriptName, entry, project);
+      });
+
+      child.on('close', (code) => {
+        state.endedAt = Date.now();
+        state.durationMs = state.endedAt - state.startedAt;
+        state.exitCode = code;
+        state.childProcess = null;
+
+        if (state.status !== 'stopped') {
+          state.status = code === 0 ? 'success' : 'failed';
+        }
+
+        const endNotice = state.logBuffer.append(
+          `[antigravity-runner] Process finished with exit code ${code} (${(state.durationMs / 1000).toFixed(1)}s)\n`,
+          'system'
+        );
+        this.emit('log', scriptName, endNotice, project);
+
+        const statusInfo = {
+          name: scriptName,
+          project,
+          status: state.status,
+          startedAt: state.startedAt,
+          endedAt: state.endedAt,
+          durationMs: state.durationMs,
+          exitCode: code
+        };
+
+        this.emit('status', scriptName, statusInfo, project);
+        this.emit('exit', scriptName, statusInfo, project);
+      });
+    } catch (err) {
+      state.status = 'failed';
+      state.endedAt = Date.now();
+      state.durationMs = state.endedAt - state.startedAt;
+      const entry = state.logBuffer.append(`[antigravity-runner] Failed to launch: ${err.message}\n`, 'stderr');
+      this.emit('log', scriptName, entry, project);
+      this.emit('status', scriptName, { name: scriptName, project, status: 'failed', error: err.message }, project);
+    }
+
+    return state;
+  }
+
+  /**
+   * Terminates a running script and its full process tree.
+   */
+  stopScript(scriptName, project = null) {
+    const key = this.getScriptKey(scriptName, project);
+    const state = this.scripts.get(key) || this.scripts.get(scriptName);
+    if (!state || state.status !== 'running' || !state.pid) {
+      return Promise.resolve(false);
+    }
+
+    state.status = 'stopped';
+    const pid = state.pid;
+
+    return new Promise((resolve) => {
+      if (process.platform === 'win32') {
+        // Windows process tree kill
+        execFile('taskkill', ['/pid', String(pid), '/T', '/F'], (err) => {
+          if (err) {
+            try {
+              state.childProcess?.kill('SIGKILL');
+            } catch {}
+          }
+          resolve(true);
+        });
+      } else {
+        // POSIX termination
+        try {
+          process.kill(-pid, 'SIGTERM');
+        } catch {
+          try {
+            state.childProcess?.kill('SIGTERM');
+          } catch {}
+        }
+        resolve(true);
+      }
+    });
+  }
+
+  /**
+   * Retrieves log entries for a script.
+   */
+  getLogs(scriptName, project = null) {
+    const key = this.getScriptKey(scriptName, project);
+    const state = this.scripts.get(key) || this.scripts.get(scriptName);
+    return state ? state.logBuffer.getEntries() : [];
+  }
+
+  /**
+   * Clears logs for a script.
+   */
+  clearLogs(scriptName, project = null) {
+    const key = this.getScriptKey(scriptName, project);
+    const state = this.scripts.get(key) || this.scripts.get(scriptName);
+    if (state) {
+      state.logBuffer.clear();
+      this.emit('clear_logs', scriptName, project);
+    }
+  }
+
+  /**
+   * Stops all running processes (e.g. on shutdown).
+   */
+  async stopAll() {
+    const promises = [];
+    for (const [key, state] of this.scripts.entries()) {
+      if (state.status === 'running') {
+        promises.push(this.stopScript(state.name, state.project));
+      }
+    }
+    await Promise.all(promises);
+  }
+}
+
+function scriptKey(name, project) {
+  return project ? `${project}::${name}` : name;
+}

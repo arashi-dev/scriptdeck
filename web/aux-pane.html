@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Script Logs - Antigravity</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--color-background-primary, #090d16);
+      color: var(--color-text-primary, #e2e8f0);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      background: #111827;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .tabs-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      max-width: 70%;
+    }
+    .tab-btn {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: #94a3b8;
+      padding: 5px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .tab-btn:hover {
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+    }
+    .tab-btn.active {
+      background: #2563eb;
+      border-color: #3b82f6;
+      color: #fff;
+      font-weight: 600;
+    }
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .status-dot.running {
+      background: #34d399;
+      box-shadow: 0 0 6px #34d399;
+      animation: pulse 1.4s infinite;
+    }
+    .status-dot.idle { background: #64748b; }
+    .status-dot.success { background: #10b981; }
+    .status-dot.failed { background: #ef4444; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.5; transform: scale(0.85); }
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    button.action-btn {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      color: #e2e8f0;
+      padding: 4px 10px;
+      border-radius: 5px;
+      font-size: 11px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    button.action-btn:hover {
+      background: rgba(255, 255, 255, 0.18);
+      color: #fff;
+    }
+    button.action-btn.run {
+      color: #34d399;
+      border-color: rgba(52, 211, 153, 0.4);
+    }
+    button.action-btn.stop {
+      color: #f87171;
+      border-color: rgba(248, 113, 113, 0.4);
+    }
+    .terminal-body {
+      flex: 1;
+      background: #090d16;
+      color: #e2e8f0;
+      padding: 14px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    footer {
+      background: #111827;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 8px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: #94a3b8;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="tabs-bar" id="tabs-bar"></div>
+    <div class="controls" id="controls">
+      <button class="action-btn" id="btn-toggle-run">▶ Run</button>
+      <button class="action-btn" id="btn-clear">Clear</button>
+      <button class="action-btn" id="btn-copy">Copy</button>
+    </div>
+  </header>
+  <main class="terminal-body" id="terminal-body"></main>
+  <footer>
+    <label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
+      <input type="checkbox" id="chk-autoscroll" checked /> Auto-scroll
+    </label>
+    <span id="lines-count">0 lines</span>
+  </footer>
+
+  <script>
+    const urlParams = new URLSearchParams(window.location.search);
+    const PORT = urlParams.get('port') || 54321;
+    const API_BASE = `http://127.0.0.1:${PORT}`;
+    const WS_URL = `ws://127.0.0.1:${PORT}/api/stream`;
+
+    let scripts = [];
+    let activeScript = null;
+    let logsCache = {}; // scriptName -> array of logs
+    let autoScroll = true;
+
+    function ansiToHtml(str) {
+      if (!str) return '';
+      let escaped = str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const ANSI_COLOR_MAP = {
+        '30': '#4b5563', '31': '#ef4444', '32': '#10b981', '33': '#f59e0b',
+        '34': '#3b82f6', '35': '#8b5cf6', '36': '#06b6d4', '37': '#f3f4f6',
+        '90': '#6b7280', '91': '#f87171', '92': '#34d399', '93': '#fbbf24',
+        '94': '#60a5fa', '95': '#a78bfa', '96': '#22d3ee', '97': '#ffffff'
+      };
+      return escaped.replace(/\x1b\[([0-9;]+)m/g, (match, codes) => {
+        if (codes === '0' || codes === '') return '</span>';
+        const parts = codes.split(';');
+        let styles = [];
+        for (const code of parts) {
+          if (ANSI_COLOR_MAP[code]) styles.push(`color:${ANSI_COLOR_MAP[code]};`);
+          else if (code === '1') styles.push('font-weight:bold;');
+          else if (code === '4') styles.push('text-decoration:underline;');
+        }
+        return styles.length > 0 ? `<span style="${styles.join(' ')}">` : '';
+      });
+    }
+
+    async function fetchScripts() {
+      try {
+        const res = await fetch(`${API_BASE}/api/scripts`);
+        if (!res.ok) return;
+        const data = await res.json();
+        scripts = data.scripts || [];
+        if (!activeScript && scripts.length > 0) {
+          activeScript = scripts[0].name;
+        }
+        renderTabs();
+        if (activeScript) {
+          loadLogs(activeScript);
+        }
+      } catch {}
+    }
+
+    function renderTabs() {
+      const bar = document.getElementById('tabs-bar');
+      bar.innerHTML = scripts.map(s => {
+        const isActive = s.name === activeScript;
+        return `
+          <button class="tab-btn ${isActive ? 'active' : ''}" onclick="selectTab('${s.name}')">
+            <span class="status-dot ${s.status}"></span>
+            <span>${s.name}</span>
+          </button>
+        `;
+      }).join('');
+
+      updateControls();
+    }
+
+    function updateControls() {
+      const s = scripts.find(x => x.name === activeScript);
+      const btn = document.getElementById('btn-toggle-run');
+      if (!s || !btn) return;
+      if (s.status === 'running') {
+        btn.textContent = '⏹ Stop';
+        btn.className = 'action-btn stop';
+        btn.onclick = () => stopCurrent();
+      } else {
+        btn.textContent = '▶ Run';
+        btn.className = 'action-btn run';
+        btn.onclick = () => runCurrent();
+      }
+    }
+
+    async function selectTab(scriptName) {
+      activeScript = scriptName;
+      renderTabs();
+      loadLogs(scriptName);
+      // Notify active view state
+      fetch(`${API_BASE}/api/view-state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ activeScript, isFocused: true })
+      }).catch(() => {});
+    }
+
+    async function loadLogs(scriptName) {
+      if (!logsCache[scriptName]) {
+        try {
+          const res = await fetch(`${API_BASE}/api/scripts/${encodeURIComponent(scriptName)}/logs`);
+          if (res.ok) {
+            const data = await res.json();
+            logsCache[scriptName] = data.logs || [];
+          }
+        } catch {}
+      }
+      renderTerminal();
+    }
+
+    function renderTerminal() {
+      const term = document.getElementById('terminal-body');
+      const countEl = document.getElementById('lines-count');
+      const list = logsCache[activeScript] || [];
+      term.innerHTML = list.map(e => ansiToHtml(e.text)).join('');
+      countEl.textContent = `${list.length} lines`;
+      if (autoScroll) {
+        term.scrollTop = term.scrollHeight;
+      }
+    }
+
+    async function runCurrent() {
+      if (!activeScript) return;
+      await fetch(`${API_BASE}/api/scripts/${encodeURIComponent(activeScript)}/run`, { method: 'POST' });
+      fetchScripts();
+    }
+
+    async function stopCurrent() {
+      if (!activeScript) return;
+      await fetch(`${API_BASE}/api/scripts/${encodeURIComponent(activeScript)}/stop`, { method: 'POST' });
+      fetchScripts();
+    }
+
+    document.getElementById('btn-clear')?.addEventListener('click', () => {
+      if (!activeScript) return;
+      logsCache[activeScript] = [];
+      renderTerminal();
+      fetch(`${API_BASE}/api/scripts/${encodeURIComponent(activeScript)}/clear`, { method: 'POST' });
+    });
+
+    document.getElementById('btn-copy')?.addEventListener('click', () => {
+      const list = logsCache[activeScript] || [];
+      navigator.clipboard.writeText(list.map(l => l.text).join(''));
+    });
+
+    document.getElementById('chk-autoscroll')?.addEventListener('change', (e) => {
+      autoScroll = e.target.checked;
+    });
+
+    // WebSocket connection
+    function initWebSocket() {
+      try {
+        const ws = new WebSocket(WS_URL);
+        ws.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data);
+            if (data.type === 'log') {
+              if (!logsCache[data.scriptName]) logsCache[data.scriptName] = [];
+              logsCache[data.scriptName].push(data.entry);
+              if (activeScript === data.scriptName) {
+                renderTerminal();
+              }
+            } else if (data.type === 'status') {
+              const s = scripts.find(x => x.name === data.scriptName);
+              if (s) {
+                s.status = data.statusInfo.status;
+                s.durationMs = data.statusInfo.durationMs;
+              }
+              renderTabs();
+            } else if (data.type === 'scripts_changed') {
+              fetchScripts();
+            }
+          } catch {}
+        };
+        ws.onclose = () => setTimeout(initWebSocket, 3000);
+      } catch {
+        setTimeout(initWebSocket, 3000);
+      }
+    }
+
+    fetchScripts();
+    initWebSocket();
+  </script>
+</body>
+</html>
