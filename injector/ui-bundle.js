@@ -37,34 +37,17 @@
       document.head.appendChild(style);
     }
     style.textContent = `
-      /* Trigger Button in Sidebar for all projects */
+      /* Trigger Button in Sidebar - Native Antigravity Action Button */
       .agy-scripts-trigger-btn, #agy-scripts-trigger-btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 4px;
-        padding: 2px 7px;
-        margin-left: 6px;
-        border-radius: 6px;
-        font-size: 11px;
-        font-weight: 500;
         cursor: pointer;
         user-select: none;
-        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
-        background: var(--muted, rgba(255, 255, 255, 0.05));
-        color: var(--foreground, #e2e8f0);
-        transition: all 0.15s ease;
-        z-index: 10;
         flex-shrink: 0;
+        border: none;
       }
-      .agy-scripts-trigger-btn:hover, #agy-scripts-trigger-btn:hover {
-        background: var(--secondary, rgba(255, 255, 255, 0.12));
-        border-color: var(--color-card-border, rgba(255, 255, 255, 0.25));
-        color: var(--foreground, #fff);
-      }
-      .agy-script-bolt-icon {
-        color: #f59e0b;
-        width: 12px;
-        height: 12px;
+      .agy-script-header-icon {
+        color: var(--agy-info-pill-color, #60a5fa);
+        width: 16px;
+        height: 16px;
         flex-shrink: 0;
       }
 
@@ -332,35 +315,44 @@
   function mountTriggerButtons() {
     const headers = document.querySelectorAll('[data-testid="project-header"]');
     headers.forEach((header) => {
+      const root = header.closest('.group\\/header') || header.closest('[class*="group/header"]');
+      const actionContainer = root?.querySelector('.absolute.right-1') || root?.querySelector('[class*="absolute"][class*="right"]');
+
       const projectLabel =
         header.getAttribute('data-project-label') ||
         header.querySelector('span.truncate')?.textContent?.trim() ||
         '';
 
-      // Clean up any stale or duplicate buttons in this header
-      const existingBtns = header.querySelectorAll('.agy-scripts-trigger-btn, #agy-scripts-trigger-btn');
+      // Clean up any stale or misplaced trigger buttons in this row
+      const existingBtns = root
+        ? root.querySelectorAll('.agy-scripts-trigger-btn, #agy-scripts-trigger-btn')
+        : header.querySelectorAll('.agy-scripts-trigger-btn, #agy-scripts-trigger-btn');
+
       if (existingBtns.length > 1) {
         for (let i = 1; i < existingBtns.length; i++) existingBtns[i].remove();
       }
       if (existingBtns.length === 1) {
-        const curProj = existingBtns[0].getAttribute('data-project');
-        if (curProj === projectLabel) {
+        const cur = existingBtns[0];
+        const curProj = cur.getAttribute('data-project');
+        const isProperlyPlaced = actionContainer && actionContainer.contains(cur);
+        if (curProj === projectLabel && isProperlyPlaced) {
           return;
         } else {
-          existingBtns[0].remove();
+          cur.remove();
         }
       }
 
       const btn = document.createElement('button');
-      btn.className = 'agy-scripts-trigger-btn';
+      btn.className =
+        'agy-button agy-button-icon inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center disabled:opacity-50 bg-transparent text-muted-foreground hover:text-foreground hover:bg-secondary focus-visible:text-foreground focus-visible:bg-secondary h-6 w-6 shrink-0 rounded-md hover:bg-sidebar-secondary agy-scripts-trigger-btn';
       btn.type = 'button';
-      btn.title = projectLabel ? `Run ${projectLabel} scripts` : 'Run package.json scripts';
+      btn.title = projectLabel ? `Run ${projectLabel} scripts` : 'Run package scripts';
+      btn.setAttribute('aria-label', btn.title);
       btn.setAttribute('data-project', projectLabel);
       btn.innerHTML = `
-        <svg class="agy-script-bolt-icon" viewBox="0 0 24 24" fill="currentColor">
-          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor">
+          <path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-480H160v480Zm80-120h480v-80H240v80Zm0-120 120-120-120-120 56-56 176 176-176 176-56-56Z"></path>
         </svg>
-        <span>Scripts</span>
       `;
 
       btn.addEventListener('click', (e) => {
@@ -370,8 +362,13 @@
         togglePopoverMenu(btn, p);
       });
 
-      const nameSpan = header.querySelector('span.truncate') || header;
-      nameSpan.parentElement.appendChild(btn);
+      if (actionContainer) {
+        actionContainer.insertBefore(btn, actionContainer.firstChild);
+        header.style.paddingRight = '88px';
+      } else {
+        const nameSpan = header.querySelector('span.truncate') || header;
+        nameSpan.parentElement.appendChild(btn);
+      }
     });
   }
 
@@ -410,8 +407,9 @@
     packageManager = null;
 
     const rect = anchorBtn.getBoundingClientRect();
+    const popoverWidth = 330;
     popover.style.top = `${rect.bottom + 6}px`;
-    popover.style.left = `${Math.min(rect.left, window.innerWidth - 340)}px`;
+    popover.style.left = `${Math.max(10, Math.min(rect.left, window.innerWidth - popoverWidth - 10))}px`;
     popover.style.display = 'flex';
 
     // Show immediate loading indicator with the correct project name
@@ -426,8 +424,8 @@
     popover.innerHTML = `
       <div class="agy-popover-header">
         <div class="agy-popover-title">
-          <svg class="agy-script-bolt-icon" viewBox="0 0 24 24" fill="currentColor">
-            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          <svg class="agy-script-header-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor">
+            <path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-480H160v480Zm80-120h480v-80H240v80Zm0-120 120-120-120-120 56-56 176 176-176 176-56-56Z"></path>
           </svg>
           <span class="project-title" title="${projTitle}">${projTitle}</span>
         </div>
@@ -444,8 +442,8 @@
     popover.innerHTML = `
       <div class="agy-popover-header">
         <div class="agy-popover-title">
-          <svg class="agy-script-bolt-icon" viewBox="0 0 24 24" fill="currentColor">
-            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          <svg class="agy-script-header-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor">
+            <path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-480H160v480Zm80-120h480v-80H240v80Zm0-120 120-120-120-120 56-56 176 176-176 176-56-56Z"></path>
           </svg>
           <span class="project-title" title="${projTitle}">${projTitle}</span>
         </div>
@@ -528,8 +526,8 @@
     popover.innerHTML = `
       <div class="agy-popover-header">
         <div class="agy-popover-title">
-          <svg class="agy-script-bolt-icon" viewBox="0 0 24 24" fill="currentColor">
-            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          <svg class="agy-script-header-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor">
+            <path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-480H160v480Zm80-120h480v-80H240v80Zm0-120 120-120-120-120 56-56 176 176-176 176-56-56Z"></path>
           </svg>
           <span class="project-title" title="${projTitle}">${projTitle}</span>
           <span class="agy-pm-badge">${pm}</span>

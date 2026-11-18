@@ -41,8 +41,8 @@ export function renderPopover(popoverEl, { scripts, packageManager, project, onR
   popoverEl.innerHTML = `
     <div class="agy-popover-header">
       <div class="agy-popover-title">
-        <svg class="agy-script-bolt-icon" viewBox="0 0 24 24" fill="currentColor">
-          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+        <svg class="agy-script-header-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor">
+          <path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-480H160v480Zm80-120h480v-80H240v80Zm0-120 120-120-120-120 56-56 176 176-176 176-56-56Z"></path>
         </svg>
         <span class="project-title truncate" style="max-width: 190px;" title="${displayTitle}">${displayTitle}</span>
         <span class="agy-pm-badge">${pm}</span>

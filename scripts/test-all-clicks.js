@@ -11,7 +11,8 @@ async function testAll() {
 
       for (const h of headers) {
         const label = h.getAttribute('data-project-label');
-        const btn = h.querySelector('.agy-scripts-trigger-btn');
+        const root = h.closest('.group\\/header') || h;
+        const btn = root.querySelector('.agy-scripts-trigger-btn') || h.querySelector('.agy-scripts-trigger-btn');
         if (!btn) {
           testResults.push({ label, btn: false });
           continue;
@@ -29,7 +30,7 @@ async function testAll() {
         });
       }
 
-      return testResults;
+      return JSON.stringify(testResults);
     })()
   `);
 
