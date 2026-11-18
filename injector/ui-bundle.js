@@ -26,6 +26,7 @@
   let autoScrollEnabled = true;
   let searchFilter = '';
   let activeAnchorBtn = null;
+  const projectScrollMap = new Map();
 
   // 1. Inject Styles
   function injectStyles() {
@@ -48,17 +49,17 @@
         font-weight: 500;
         cursor: pointer;
         user-select: none;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+        background: var(--muted, rgba(255, 255, 255, 0.05));
         color: var(--foreground, #e2e8f0);
         transition: all 0.15s ease;
         z-index: 10;
         flex-shrink: 0;
       }
       .agy-scripts-trigger-btn:hover, #agy-scripts-trigger-btn:hover {
-        background: rgba(255, 255, 255, 0.12);
-        border-color: rgba(255, 255, 255, 0.25);
-        color: #fff;
+        background: var(--secondary, rgba(255, 255, 255, 0.12));
+        border-color: var(--color-card-border, rgba(255, 255, 255, 0.25));
+        color: var(--foreground, #fff);
       }
       .agy-script-bolt-icon {
         color: #f59e0b;
@@ -67,29 +68,32 @@
         flex-shrink: 0;
       }
 
-      /* Popover Menu */
+      /* Popover Menu - Native Antigravity Styling */
       #agy-scripts-popover {
         position: fixed;
         width: 330px;
         max-height: 480px;
-        background: #18181b;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 10px;
-        box-shadow: 0 16px 36px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.05);
+        background: var(--agy-bg, rgba(13, 14, 18, 0.9));
+        backdrop-filter: blur(28px) saturate(190%);
+        -webkit-backdrop-filter: blur(28px) saturate(190%);
+        border: 1px solid var(--agy-border, rgba(255, 255, 255, 0.08));
+        border-radius: 14px;
+        box-shadow: var(--agy-specular, inset 0 1px 1px 0 rgba(255, 255, 255, 0.12)),
+                    var(--agy-shadow, 0 24px 50px -10px rgba(0, 0, 0, 0.55));
         display: flex;
         flex-direction: column;
         z-index: 99990;
         overflow: hidden;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        color: #f3f4f6;
+        font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+        color: var(--agy-text-main, #f3f4f6);
       }
       .agy-popover-header {
         display: flex;
         align-items: center;
         justify-content: space-between;
         padding: 10px 14px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-        background: rgba(255, 255, 255, 0.02);
+        border-bottom: 1px solid var(--agy-header-border, var(--agy-border, rgba(255, 255, 255, 0.08)));
+        background: var(--agy-header-bg, transparent);
       }
       .agy-popover-title {
         display: flex;
@@ -97,7 +101,7 @@
         gap: 6px;
         font-size: 13px;
         font-weight: 600;
-        color: #fafafa;
+        color: var(--agy-text-main, #fafafa);
         overflow: hidden;
       }
       .agy-popover-title span.project-title {
@@ -110,11 +114,11 @@
         font-size: 10px;
         font-weight: 600;
         text-transform: uppercase;
-        background: rgba(59, 130, 246, 0.18);
-        color: #60a5fa;
+        background: var(--agy-info-pill-bg, rgba(59, 130, 246, 0.18));
+        color: var(--agy-info-pill-color, #60a5fa);
         padding: 1px 6px;
         border-radius: 4px;
-        border: 1px solid rgba(59, 130, 246, 0.3);
+        border: 1px solid var(--agy-info-pill-border, rgba(59, 130, 246, 0.3));
         flex-shrink: 0;
       }
       .agy-script-list {
@@ -130,14 +134,14 @@
         align-items: center;
         justify-content: space-between;
         padding: 7px 10px;
-        border-radius: 6px;
-        background: rgba(255, 255, 255, 0.03);
-        border: 1px solid transparent;
+        border-radius: 8px;
+        background: var(--agy-card-bg, rgba(255, 255, 255, 0.03));
+        border: 1px solid var(--agy-card-border, transparent);
         transition: all 0.12s ease;
       }
       .agy-script-item:hover {
-        background: rgba(255, 255, 255, 0.07);
-        border-color: rgba(255, 255, 255, 0.08);
+        background: var(--agy-toolbar-btn-hover, rgba(255, 255, 255, 0.07));
+        border-color: var(--agy-border, rgba(255, 255, 255, 0.08));
       }
       .agy-script-info {
         display: flex;
@@ -148,15 +152,15 @@
       .agy-script-name {
         font-size: 12px;
         font-weight: 600;
-        color: #f1f5f9;
+        color: var(--agy-text-main, #f1f5f9);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
       }
       .agy-script-cmd {
         font-size: 10px;
-        color: #94a3b8;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--agy-text-muted, #94a3b8);
+        font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -169,11 +173,11 @@
         flex-shrink: 0;
       }
       .agy-btn-action {
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        color: #e2e8f0;
+        background: var(--agy-toolbar-btn-bg, rgba(255, 255, 255, 0.08));
+        border: 1px solid var(--agy-toolbar-btn-border, rgba(255, 255, 255, 0.12));
+        color: var(--agy-toolbar-btn-text, #e2e8f0);
         padding: 3px 7px;
-        border-radius: 5px;
+        border-radius: 6px;
         font-size: 11px;
         cursor: pointer;
         display: inline-flex;
@@ -182,8 +186,8 @@
         transition: all 0.12s ease;
       }
       .agy-btn-action:hover {
-        background: rgba(255, 255, 255, 0.18);
-        color: #fff;
+        background: var(--agy-toolbar-btn-hover, rgba(255, 255, 255, 0.18));
+        color: var(--foreground, #fff);
       }
       .agy-btn-action.run {
         color: #34d399;
@@ -227,15 +231,15 @@
         right: 0;
         width: 580px;
         height: 100vh;
-        background: #090d16;
-        border-left: 1px solid rgba(255, 255, 255, 0.12);
+        background: var(--content, var(--background, #090d16));
+        border-left: 1px solid var(--agy-border, var(--border, rgba(255, 255, 255, 0.12)));
         box-shadow: -10px 0 35px rgba(0, 0, 0, 0.65);
         display: flex;
         flex-direction: column;
         z-index: 99995;
         transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
         transform: translateX(100%);
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
       }
       #agy-log-drawer.open {
         transform: translateX(0);
@@ -245,9 +249,9 @@
         align-items: center;
         justify-content: space-between;
         padding: 12px 16px;
-        background: #111827;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--shell, var(--sidebar, #111827));
+        border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+        font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
       }
       .agy-drawer-title-box {
         display: flex;
@@ -255,7 +259,7 @@
         gap: 8px;
         font-size: 13px;
         font-weight: 600;
-        color: #f8fafc;
+        color: var(--foreground, #f8fafc);
         overflow: hidden;
       }
       .agy-drawer-controls {
@@ -264,39 +268,39 @@
         gap: 8px;
       }
       .agy-search-input {
-        background: #1f2937;
-        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: var(--muted, #1f2937);
+        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
         border-radius: 5px;
-        color: #f3f4f6;
+        color: var(--foreground, #f3f4f6);
         padding: 3px 8px;
         font-size: 11px;
         width: 120px;
         outline: none;
       }
       .agy-search-input:focus {
-        border-color: #3b82f6;
+        border-color: var(--color-primary, #3b82f6);
       }
       .agy-drawer-body {
         flex: 1;
         padding: 12px 14px;
         overflow-y: auto;
-        color: #e2e8f0;
+        color: var(--foreground, #e2e8f0);
         font-size: 12px;
         line-height: 1.5;
         white-space: pre-wrap;
         word-break: break-all;
-        background: #090d16;
+        background: var(--content, var(--background, #090d16));
       }
       .agy-drawer-footer {
         display: flex;
         align-items: center;
         justify-content: space-between;
         padding: 8px 14px;
-        background: #111827;
-        border-top: 1px solid rgba(255, 255, 255, 0.08);
-        font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+        background: var(--shell, var(--sidebar, #111827));
+        border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+        font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, sans-serif);
         font-size: 11px;
-        color: #94a3b8;
+        color: var(--muted-foreground, #94a3b8);
       }
     `;
   }
@@ -387,6 +391,10 @@
     const popover = ensurePopoverExists();
 
     if (isMenuOpen && activeAnchorBtn === anchorBtn) {
+      const listEl = popover.querySelector('.agy-script-list');
+      if (listEl) {
+        projectScrollMap.set(activeProject || '__default__', listEl.scrollTop);
+      }
       isMenuOpen = false;
       popover.style.display = 'none';
       activeAnchorBtn = null;
@@ -478,10 +486,18 @@
     const popover = ensurePopoverExists();
     const pm = packageManager || 'npm';
     const projTitle = activeProject ? `Scripts (${activeProject})` : 'Package Scripts';
+    const key = activeProject || '__default__';
+
+    // Capture current scroll before modifying innerHTML if currently displaying scripts
+    const currentListEl = popover.querySelector('.agy-script-list');
+    if (currentListEl && currentListEl.querySelector('.agy-script-item')) {
+      projectScrollMap.set(key, currentListEl.scrollTop);
+    }
+    const savedScroll = projectScrollMap.get(key) || 0;
 
     let itemsHtml = '';
     if (scriptsList.length === 0) {
-      itemsHtml = `<div style="padding: 18px; text-align: center; color: #94a3b8; font-size: 12px;">No scripts found in package.json</div>`;
+      itemsHtml = `<div style="padding: 18px; text-align: center; color: var(--agy-text-muted, #94a3b8); font-size: 12px;">No scripts found in package.json</div>`;
     } else {
       itemsHtml = scriptsList.map(s => {
         const isRunning = s.status === 'running';
@@ -493,7 +509,7 @@
               <div style="display:flex; align-items:center; gap:6px;">
                 <span class="agy-status-dot ${s.status}"></span>
                 <span class="agy-script-name">${s.name}</span>
-                <span style="font-size:10px; color:#64748b;">${timerText}</span>
+                <span style="font-size:10px; color:var(--agy-text-muted, #64748b);">${timerText}</span>
               </div>
               <span class="agy-script-cmd">${s.command || ''}</span>
             </div>
@@ -522,6 +538,17 @@
       </div>
       <div class="agy-script-list">${itemsHtml}</div>
     `;
+
+    // Restore scroll position and attach scroll listener to persist position
+    const newListEl = popover.querySelector('.agy-script-list');
+    if (newListEl) {
+      if (savedScroll > 0) {
+        newListEl.scrollTop = savedScroll;
+      }
+      newListEl.addEventListener('scroll', () => {
+        projectScrollMap.set(key, newListEl.scrollTop);
+      }, { passive: true });
+    }
   }
 
   // 5. Slide-Out Log Drawer
@@ -736,6 +763,10 @@
     if (!isMenuOpen) return;
     const popover = document.getElementById('agy-scripts-popover');
     if (popover && !popover.contains(e.target) && !e.target.closest('.agy-scripts-trigger-btn')) {
+      const listEl = popover.querySelector('.agy-script-list');
+      if (listEl) {
+        projectScrollMap.set(activeProject || '__default__', listEl.scrollTop);
+      }
       isMenuOpen = false;
       popover.style.display = 'none';
       activeAnchorBtn = null;
@@ -746,8 +777,12 @@
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (isMenuOpen) {
-        isMenuOpen = false;
         const popover = document.getElementById('agy-scripts-popover');
+        const listEl = popover?.querySelector('.agy-script-list');
+        if (listEl) {
+          projectScrollMap.set(activeProject || '__default__', listEl.scrollTop);
+        }
+        isMenuOpen = false;
         if (popover) popover.style.display = 'none';
         activeAnchorBtn = null;
       }

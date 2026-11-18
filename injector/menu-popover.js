@@ -35,19 +35,27 @@ export function renderPopover(popoverEl, { scripts, packageManager, project, onR
     }).join('');
   }
 
+  const listEl = popoverEl.querySelector('.agy-script-list');
+  const prevScroll = listEl ? listEl.scrollTop : 0;
+
   popoverEl.innerHTML = `
     <div class="agy-popover-header">
       <div class="agy-popover-title">
         <svg class="agy-script-bolt-icon" viewBox="0 0 24 24" fill="currentColor">
           <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
         </svg>
-        <span class="truncate" style="max-width: 190px;" title="${displayTitle}">${displayTitle}</span>
+        <span class="project-title truncate" style="max-width: 190px;" title="${displayTitle}">${displayTitle}</span>
         <span class="agy-pm-badge">${pm}</span>
       </div>
       <button class="agy-btn-action" id="agy-btn-popover-refresh" title="Refresh scripts">↻</button>
     </div>
     <div class="agy-script-list">${itemsHtml}</div>
   `;
+
+  const newListEl = popoverEl.querySelector('.agy-script-list');
+  if (newListEl) {
+    newListEl.scrollTop = prevScroll;
+  }
 
   // Attach button events
   popoverEl.querySelector('#agy-btn-popover-refresh')?.addEventListener('click', () => {
