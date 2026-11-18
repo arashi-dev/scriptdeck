@@ -16,6 +16,8 @@
   const getWsUrl = () => `ws://127.0.0.1:${getPort()}/api/stream`;
 
   let ws = null;
+  let wsReconnectTimer = null;
+  let isResolvingDaemon = false;
   let activeProject = null;
   let scriptsList = [];
   let packageManager = null;
@@ -27,6 +29,24 @@
   let searchFilter = '';
   let activeAnchorBtn = null;
   const projectScrollMap = new Map();
+
+  function updateDaemonPort(newPort) {
+    if (!newPort || window.__AGY_SCRIPTS_PORT__ === newPort) return;
+    window.__AGY_SCRIPTS_PORT__ = newPort;
+    if (ws) {
+      try {
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.close();
+      } catch {}
+      ws = null;
+    }
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    connectWebSocket();
+  }
 
   // 1. Inject Styles
   function injectStyles() {
@@ -285,6 +305,10 @@
         font-size: 11px;
         color: var(--muted-foreground, #94a3b8);
       }
+      @keyframes agy-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
     `;
   }
 
@@ -436,6 +460,114 @@
     `;
   }
 
+  function renderPopoverStarting(message) {
+    const popover = ensurePopoverExists();
+    const projTitle = activeProject ? `Scripts (${activeProject})` : 'Package Scripts';
+    popover.innerHTML = `
+      <div class="agy-popover-header">
+        <div class="agy-popover-title">
+          <svg class="agy-script-header-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor">
+            <path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-480H160v480Zm80-120h480v-80H240v80Zm0-120 120-120-120-120 56-56 176 176-176 176-56-56Z"></path>
+          </svg>
+          <span class="project-title" title="${projTitle}">${projTitle}</span>
+        </div>
+      </div>
+      <div class="agy-script-list">
+        <div style="padding: 24px; text-align: center; color: var(--agy-text-muted, #94a3b8); font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 10px;">
+          <div style="width: 20px; height: 20px; border: 2px solid var(--agy-border, #334155); border-top-color: var(--agy-info-pill-color, #60a5fa); border-radius: 50%; animation: agy-spin 0.8s linear infinite;"></div>
+          <span>${message || 'Starting plugin daemon...'}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  async function querySidecarInfo(csrfToken) {
+    try {
+      const res = await fetch('/exa.language_server_pb.LanguageServerService/GetSidecars', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Codeium-Csrf-Token': csrfToken
+        },
+        body: '{}'
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return (data.sidecars || []).find(s => s.sidecarId === 'antigravity-script-menu') || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function manageSidecarAction(csrfToken, action) {
+    try {
+      const res = await fetch('/exa.language_server_pb.LanguageServerService/ManageSidecar', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Codeium-Csrf-Token': csrfToken
+        },
+        body: JSON.stringify({
+          sidecarId: 'antigravity-script-menu',
+          action,
+          allProjects: true
+        })
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function resolveOrStartDaemon() {
+    if (isResolvingDaemon) return false;
+    isResolvingDaemon = true;
+
+    try {
+      const csrfToken = window.__APP_CONFIG__?.csrfToken;
+      if (!csrfToken) {
+        return false;
+      }
+
+      // 1. Query current sidecar status
+      let sidecar = await querySidecarInfo(csrfToken);
+      if (!sidecar) {
+        return false;
+      }
+
+      // 2. If running and has webPort, adopt port immediately
+      if (sidecar.status === 'SIDECAR_STATUS_RUNNING' && sidecar.webPort) {
+        updateDaemonPort(sidecar.webPort);
+        return true;
+      }
+
+      // 3. If stopped or errored, trigger on-demand startup
+      renderPopoverStarting('Starting plugin daemon...');
+      const action = sidecar.status === 'SIDECAR_STATUS_ERRORED'
+        ? 'SIDECAR_ACTION_RESTART'
+        : 'SIDECAR_ACTION_ENABLE';
+
+      await manageSidecarAction(csrfToken, action);
+
+      // 4. Poll until running (500ms intervals, up to 3s max)
+      const maxAttempts = 6;
+      for (let i = 0; i < maxAttempts; i++) {
+        await new Promise(r => setTimeout(r, 500));
+        sidecar = await querySidecarInfo(csrfToken);
+        if (sidecar?.status === 'SIDECAR_STATUS_RUNNING' && sidecar?.webPort) {
+          updateDaemonPort(sidecar.webPort);
+          return true;
+        }
+      }
+
+      return false;
+    } catch {
+      return false;
+    } finally {
+      isResolvingDaemon = false;
+    }
+  }
+
   function renderPopoverError(message) {
     const popover = ensurePopoverExists();
     const projTitle = activeProject ? `Scripts (${activeProject})` : 'Package Scripts';
@@ -460,13 +592,13 @@
     `;
   }
 
-  async function fetchScriptsAndRender() {
+  async function fetchScriptsAndRender(isRetryAfterResolve = false) {
     try {
       const base = getApiBase();
       const url = activeProject
         ? `${base}/api/scripts?project=${encodeURIComponent(activeProject)}`
         : `${base}/api/scripts`;
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
       if (!res.ok) {
         renderPopoverError(`Failed to load (HTTP ${res.status})`);
         return;
@@ -476,6 +608,12 @@
       packageManager = data.packageManager?.name || 'npm';
       renderPopoverContent();
     } catch (err) {
+      if (!isRetryAfterResolve) {
+        const resolved = await resolveOrStartDaemon();
+        if (resolved) {
+          return fetchScriptsAndRender(true);
+        }
+      }
       renderPopoverError('Plugin daemon not connected. Click retry.');
     }
   }
@@ -679,6 +817,10 @@
 
   // 6. WebSocket Live Stream Connection
   function connectWebSocket() {
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
     try {
       ws = new WebSocket(getWsUrl());
       window.__AGY_SCRIPTS_WS__ = ws;
@@ -712,10 +854,18 @@
           }
         } catch {}
       };
-      ws.onclose = () => setTimeout(connectWebSocket, 3000);
-      ws.onerror = () => ws.close();
+      ws.onclose = () => {
+        if (!wsReconnectTimer) {
+          wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+        }
+      };
+      ws.onerror = () => {
+        try { ws.close(); } catch {}
+      };
     } catch {
-      setTimeout(connectWebSocket, 3000);
+      if (!wsReconnectTimer) {
+        wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+      }
     }
   }
 
@@ -741,7 +891,9 @@
     },
     openLogDrawer,
     closeLogDrawer,
-    refresh: fetchScriptsAndRender
+    refresh: fetchScriptsAndRender,
+    resolveOrStartDaemon,
+    updateDaemonPort
   };
 
   // 8. Lifecycle & Observers
