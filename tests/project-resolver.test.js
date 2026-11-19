@@ -92,14 +92,20 @@ test('ScriptRunnerServer: handles multi-project queries and scoped execution', a
     assert.equal(runData.project, 'project-beta');
 
     // Wait for process to complete
-    await new Promise(r => setTimeout(r, 600));
+    let combined = '';
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 100));
+      const logsRes = await fetch(`${baseUrl}/api/scripts/echoB/logs?project=project-beta`);
+      const logsData = await logsRes.json();
+      combined = logsData.logs.map(l => l.text).join('');
+      if (combined.includes('BETA_OK')) break;
+    }
 
     // 4. Fetch logs for echoB in project-beta
     const logsRes = await fetch(`${baseUrl}/api/scripts/echoB/logs?project=project-beta`);
     assert.equal(logsRes.status, 200);
     const logsData = await logsRes.json();
     assert.equal(logsData.project, 'project-beta');
-    const combined = logsData.logs.map(l => l.text).join('');
     assert.ok(combined.includes('BETA_OK'));
   } finally {
     packageWatcher.stopWatching();

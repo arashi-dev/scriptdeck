@@ -6,7 +6,13 @@
   if (window.__AGY_SCRIPTS_WS__) {
     try { window.__AGY_SCRIPTS_WS__.close(); } catch {}
   }
+  if (window.__AGY_SCRIPTS_TAB_MGR__) {
+    try { window.__AGY_SCRIPTS_TAB_MGR__.destroy(); } catch {}
+  }
   document.querySelectorAll('.agy-scripts-trigger-btn, #agy-scripts-trigger-btn').forEach(b => b.remove());
+  document.querySelectorAll('.agy-script-tab').forEach(t => t.remove());
+  document.getElementById('agy-sidepanel-logs-host')?.remove();
+  document.getElementById('agy-log-drawer')?.remove();
   document.getElementById('agy-scripts-popover')?.remove();
 
   window.__AGY_SCRIPTS_LOADED__ = true;
@@ -29,6 +35,69 @@
   let searchFilter = '';
   let activeAnchorBtn = null;
   const projectScrollMap = new Map();
+  const memoryFavoritesFallback = new Map();
+  const FAVORITES_STORAGE_PREFIX = 'agy_favorite_scripts_';
+
+  function getFavoritesStorageKey(project) {
+    const projKey = project || '__default__';
+    return `${FAVORITES_STORAGE_PREFIX}${projKey}`;
+  }
+
+  function loadFavorites(project) {
+    const key = getFavoritesStorageKey(project);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const raw = window.localStorage.getItem(key);
+        if (raw) {
+          const arr = JSON.parse(raw);
+          if (Array.isArray(arr)) {
+            return new Set(arr);
+          }
+        }
+        return new Set();
+      }
+    } catch {}
+    return new Set(memoryFavoritesFallback.get(key) || []);
+  }
+
+  function saveFavorites(project, favoritesSet) {
+    const key = getFavoritesStorageKey(project);
+    const arr = Array.from(favoritesSet);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(key, JSON.stringify(arr));
+        return;
+      }
+    } catch {}
+    memoryFavoritesFallback.set(key, arr);
+  }
+
+  function toggleScriptFavorite(scriptName, project) {
+    const favorites = loadFavorites(project);
+    let isFavorite = false;
+    if (favorites.has(scriptName)) {
+      favorites.delete(scriptName);
+      isFavorite = false;
+    } else {
+      favorites.add(scriptName);
+      isFavorite = true;
+    }
+    saveFavorites(project, favorites);
+    return { isFavorite, favorites };
+  }
+
+  function sortScriptsWithFavorites(scripts, favoritesSet) {
+    if (!Array.isArray(scripts)) return [];
+    const favs = favoritesSet instanceof Set ? favoritesSet : new Set(favoritesSet || []);
+    return [...scripts].sort((a, b) => {
+      const aFav = favs.has(a.name);
+      const bFav = favs.has(b.name);
+      if (aFav !== bFav) {
+        return aFav ? -1 : 1;
+      }
+      return (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }
 
   function updateDaemonPort(newPort) {
     if (!newPort || window.__AGY_SCRIPTS_PORT__ === newPort) return;
@@ -135,22 +204,72 @@
       .agy-script-item {
         display: flex;
         align-items: center;
-        justify-content: space-between;
+        justify-content: flex-start;
         padding: 7px 10px;
         border-radius: 8px;
         background: var(--agy-card-bg, rgba(255, 255, 255, 0.03));
         border: 1px solid var(--agy-card-border, transparent);
         transition: all 0.12s ease;
+        gap: 8px;
       }
       .agy-script-item:hover {
         background: var(--agy-toolbar-btn-hover, rgba(255, 255, 255, 0.07));
         border-color: var(--agy-border, rgba(255, 255, 255, 0.08));
       }
+      .agy-star-btn {
+        background: transparent;
+        border: none;
+        padding: 3px 2px;
+        margin: 0;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--agy-text-muted, #94a3b8);
+        opacity: 0.35;
+        transition: opacity 0.15s ease, transform 0.12s ease, color 0.15s ease;
+        flex-shrink: 0;
+        border-radius: 4px;
+        line-height: 1;
+      }
+      .agy-script-item:hover .agy-star-btn {
+        opacity: 0.85;
+      }
+      .agy-star-btn:hover {
+        opacity: 1 !important;
+        transform: scale(1.15);
+      }
+      .agy-star-btn.favorited {
+        opacity: 1 !important;
+        color: #fbbf24;
+      }
+      .agy-star-icon {
+        width: 13px;
+        height: 13px;
+        display: block;
+      }
+      .agy-star-btn:not(.favorited) .agy-star-icon {
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .agy-star-btn.favorited .agy-star-icon {
+        fill: #fbbf24;
+        stroke: #f59e0b;
+        stroke-width: 1.5;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        filter: drop-shadow(0 0 3px rgba(251, 191, 36, 0.45));
+      }
       .agy-script-info {
         display: flex;
         flex-direction: column;
         overflow: hidden;
-        margin-right: 8px;
+        margin-right: 4px;
+        flex: 1;
+        min-width: 0;
       }
       .agy-script-name {
         font-size: 12px;
@@ -171,6 +290,11 @@
       }
       .agy-script-actions {
         display: flex;
+        align-items: center;
+        gap: 5px;
+        flex-shrink: 0;
+        margin-left: auto;
+      }
         align-items: center;
         gap: 5px;
         flex-shrink: 0;
@@ -227,83 +351,44 @@
         50% { opacity: 0.5; transform: scale(0.85); }
       }
 
-      /* Slide-Out Terminal Log Drawer */
-      #agy-log-drawer {
-        position: fixed;
-        top: 0;
-        right: 0;
-        width: 580px;
-        height: 100vh;
+      /* Native Side Panel Tab & Logs Styling */
+      .agy-script-tab {
+        cursor: pointer;
+        user-select: none;
+        position: relative;
+      }
+      .agy-script-tab.bg-secondary {
+        border-bottom: 2px solid var(--color-primary, #3b82f6);
+      }
+      .agy-script-tab:hover {
+        background: var(--muted, rgba(255, 255, 255, 0.05));
+      }
+      .agy-tab-close {
+        opacity: 0.6;
+        transition: opacity 0.15s;
+      }
+      .agy-tab-close:hover {
+        opacity: 1;
+        color: #f87171 !important;
+      }
+      .agy-sidepanel-logs-host {
+        position: absolute;
+        inset: 0;
+        z-index: 20;
         background: var(--content, var(--background, #090d16));
-        border-left: 1px solid var(--agy-border, var(--border, rgba(255, 255, 255, 0.12)));
-        box-shadow: -10px 0 35px rgba(0, 0, 0, 0.65);
-        display: flex;
-        flex-direction: column;
-        z-index: 99995;
-        transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
-        transform: translateX(100%);
+      }
+      .agy-terminal-body {
         font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
       }
-      #agy-log-drawer.open {
-        transform: translateX(0);
+      .agy-stdin-echo {
+        color: #06b6d4;
+        font-weight: bold;
       }
-      .agy-drawer-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 12px 16px;
-        background: var(--shell, var(--sidebar, #111827));
-        border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.1));
-        font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+      .agy-btn-stdin-val:hover {
+        filter: brightness(1.2);
       }
-      .agy-drawer-title-box {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 13px;
-        font-weight: 600;
-        color: var(--foreground, #f8fafc);
-        overflow: hidden;
-      }
-      .agy-drawer-controls {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-      }
-      .agy-search-input {
-        background: var(--muted, #1f2937);
-        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
-        border-radius: 5px;
-        color: var(--foreground, #f3f4f6);
-        padding: 3px 8px;
-        font-size: 11px;
-        width: 120px;
-        outline: none;
-      }
-      .agy-search-input:focus {
-        border-color: var(--color-primary, #3b82f6);
-      }
-      .agy-drawer-body {
-        flex: 1;
-        padding: 12px 14px;
-        overflow-y: auto;
-        color: var(--foreground, #e2e8f0);
-        font-size: 12px;
-        line-height: 1.5;
-        white-space: pre-wrap;
-        word-break: break-all;
-        background: var(--content, var(--background, #090d16));
-      }
-      .agy-drawer-footer {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 8px 14px;
-        background: var(--shell, var(--sidebar, #111827));
-        border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
-        font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, sans-serif);
-        font-size: 11px;
-        color: var(--muted-foreground, #94a3b8);
+      .agy-btn-stdin-send:hover {
+        background: rgba(255, 255, 255, 0.1) !important;
       }
       @keyframes agy-spin {
         from { transform: rotate(0deg); }
@@ -312,7 +397,12 @@
     `;
   }
 
-  // 2. ANSI Parser
+  // 2. HTML and ANSI Parsers
+  function escapeHtml(str) {
+    if (!str) return '';
+    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
   function ansiToHtml(str) {
     if (!str) return '';
     let escaped = str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -635,12 +725,20 @@
     if (scriptsList.length === 0) {
       itemsHtml = `<div style="padding: 18px; text-align: center; color: var(--agy-text-muted, #94a3b8); font-size: 12px;">No scripts found in package.json</div>`;
     } else {
-      itemsHtml = scriptsList.map(s => {
+      const favorites = loadFavorites(activeProject);
+      const sortedScripts = sortScriptsWithFavorites(scriptsList, favorites);
+      itemsHtml = sortedScripts.map(s => {
         const isRunning = s.status === 'running';
+        const isFav = favorites.has(s.name);
         const timerText = isRunning && s.durationMs ? ` (${Math.round(s.durationMs / 1000)}s)` : '';
         const projAttr = activeProject ? encodeURIComponent(activeProject) : '';
         return `
           <div class="agy-script-item" data-script="${s.name}">
+            <button class="agy-star-btn ${isFav ? 'favorited' : ''}" onclick="window.__AGY_SCRIPTS__.toggleFavorite('${s.name}', '${projAttr}', event)" title="${isFav ? 'Remove from favorites' : 'Mark as favorite'}">
+              <svg class="agy-star-icon" viewBox="0 0 24 24">
+                <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+              </svg>
+            </button>
             <div class="agy-script-info">
               <div style="display:flex; align-items:center; gap:6px;">
                 <span class="agy-status-dot ${s.status}"></span>
@@ -654,7 +752,7 @@
                 ? `<button class="agy-btn-action stop" onclick="window.__AGY_SCRIPTS__.stopScript('${s.name}', '${projAttr}')">⏹ Stop</button>`
                 : `<button class="agy-btn-action run" onclick="window.__AGY_SCRIPTS__.runScript('${s.name}', '${projAttr}')">▶ Run</button>`
               }
-              <button class="agy-btn-action" onclick="window.__AGY_SCRIPTS__.openLogDrawer('${s.name}', '${projAttr}')">Logs</button>
+              <button class="agy-btn-action" onclick="window.__AGY_SCRIPTS__.openTab('${s.name}', '${projAttr}')">Logs</button>
             </div>
           </div>
         `;
@@ -687,123 +785,434 @@
     }
   }
 
-  // 5. Slide-Out Log Drawer
-  function ensureDrawerExists() {
-    let drawer = document.getElementById('agy-log-drawer');
-    if (!drawer) {
-      drawer = document.createElement('div');
-      drawer.id = 'agy-log-drawer';
-      drawer.innerHTML = `
-        <div class="agy-drawer-header">
-          <div class="agy-drawer-title-box">
-            <span id="agy-drawer-status-dot" class="agy-status-dot idle"></span>
-            <span id="agy-drawer-script-name" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:280px;">Script Logs</span>
+  // 5. Native Side Panel Tab & Logs Manager
+  class SidePanelTabManager {
+    constructor(options = {}) {
+      this.apiBase = options.apiBase || getApiBase();
+      this.sendWsMessage = options.sendWsMessage || (() => false);
+      this.onViewStateChange = options.onViewStateChange || (() => {});
+      this.openTabs = new Map();
+      this.activeTabKey = null;
+      this.observer = null;
+
+      this.ensureHostMounted();
+      this.setupNativeInterception();
+    }
+
+    getTabKey(scriptName, project = null) {
+      return project ? `${project}::${scriptName}` : scriptName;
+    }
+
+    ensureHostMounted() {
+      const bodyContainer = document.querySelector('div[data-side-panel-body]');
+      if (!bodyContainer) return null;
+
+      let host = document.getElementById('agy-sidepanel-logs-host');
+      if (!host) {
+        host = document.createElement('div');
+        host.id = 'agy-sidepanel-logs-host';
+        host.className = 'agy-sidepanel-logs-host';
+        host.style.cssText = 'position:absolute; inset:0; z-index:20; display:none; flex-direction:column; background:var(--content, var(--background, #090d16)); overflow:hidden; font-family:var(--font-mono, monospace);';
+        bodyContainer.style.position = 'relative';
+        bodyContainer.appendChild(host);
+      }
+      return host;
+    }
+
+    ensureSidePanelExpanded() {
+      const toggleBtn = document.querySelector('button[data-testid="toggle-aux-sidebar"]');
+      if (toggleBtn && toggleBtn.getAttribute('aria-expanded') === 'false') {
+        toggleBtn.click();
+      }
+    }
+
+    getStripContainer() {
+      return (
+        document.querySelector('div[data-side-panel-strip] > .flex.items-center.overflow-x-auto') ||
+        document.querySelector('div[data-side-panel-strip]')
+      );
+    }
+
+    setupNativeInterception() {
+      const strip = document.querySelector('div[data-side-panel-strip]');
+      if (strip && !strip.__agy_intercepted__) {
+        strip.__agy_intercepted__ = true;
+        strip.addEventListener('click', (e) => {
+          const scriptTab = e.target.closest('.agy-script-tab');
+          if (scriptTab) return;
+          const nativeTab = e.target.closest('button, [role="tab"], .agy-aux-tab:not(.agy-script-tab)');
+          if (nativeTab) {
+            this.deactivateAllScriptTabs();
+          }
+        });
+      }
+
+      const ObserverClass = (typeof window !== 'undefined' && window.MutationObserver) || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+      if (ObserverClass) {
+        this.observer = new ObserverClass(() => {
+          this.ensureHostMounted();
+          this.reconcileTabsDom();
+        });
+        const panelRoot = document.querySelector('[data-testid="aux-sidebar"]') || document.body;
+        this.observer.observe(panelRoot, { childList: true, subtree: true });
+      }
+    }
+
+    reconcileTabsDom() {
+      const strip = this.getStripContainer();
+      if (!strip) return;
+
+      for (const [key, tab] of this.openTabs.entries()) {
+        if (!strip.contains(tab.tabEl)) {
+          strip.appendChild(tab.tabEl);
+        }
+      }
+    }
+
+    openTab(scriptName, project = null, initialStatus = 'idle') {
+      this.ensureSidePanelExpanded();
+      const host = this.ensureHostMounted();
+      const strip = this.getStripContainer();
+      const key = this.getTabKey(scriptName, project);
+
+      if (this.openTabs.has(key)) {
+        this.activateTab(key);
+        return;
+      }
+
+      // Create tab element
+      const tabEl = document.createElement('div');
+      tabEl.className = 'agy-aux-tab agy-script-tab flex items-center h-full px-2.5 py-1 text-xs border-r border-border cursor-pointer select-none transition-colors text-secondary-foreground hover:bg-muted/50';
+      tabEl.dataset.script = scriptName;
+      if (project) tabEl.dataset.project = project;
+
+      const displayTitle = project ? `[${project}] ${scriptName}` : scriptName;
+      tabEl.innerHTML = `
+        <span class="agy-tab-status-dot agy-status-dot ${initialStatus}" style="width:7px; height:7px; border-radius:50%; margin-right:5px; flex-shrink:0;"></span>
+        <span class="agy-tab-icon font-mono mr-1" style="color:var(--color-primary, #3b82f6); font-weight:bold;">⚡</span>
+        <span class="agy-tab-title truncate" style="max-width:130px;" title="${displayTitle}">${displayTitle}</span>
+        <button class="agy-tab-close ml-1.5 p-0.5 rounded text-muted-foreground hover:text-foreground" title="Close log tab" style="border:none; background:transparent; cursor:pointer; font-size:11px; line-height:1; padding:2px 4px;">✕</button>
+      `;
+
+      // Create view container
+      const viewEl = document.createElement('div');
+      viewEl.className = 'agy-script-log-view';
+      viewEl.dataset.script = scriptName;
+      if (project) viewEl.dataset.project = project;
+      viewEl.style.cssText = 'display:none; flex-direction:column; height:100%; width:100%; overflow:hidden;';
+
+      viewEl.innerHTML = `
+        <div class="agy-sidepanel-view-header" style="display:flex; align-items:center; justify-content:space-between; padding:8px 12px; background:var(--shell, var(--sidebar, #111827)); border-bottom:1px solid var(--border, rgba(255,255,255,0.1)); font-family:var(--font-sans, sans-serif); font-size:12px;">
+          <div style="display:flex; align-items:center; gap:6px; overflow:hidden;">
+            <span class="agy-status-dot ${initialStatus}" style="width:7px; height:7px; border-radius:50%;"></span>
+            <span style="font-weight:600; color:var(--foreground, #f8fafc); white-space:nowrap; text-overflow:ellipsis; overflow:hidden;">${displayTitle}</span>
           </div>
-          <div class="agy-drawer-controls">
-            <input type="text" id="agy-log-search" class="agy-search-input" placeholder="Search logs..." />
-            <button class="agy-btn-action" id="agy-btn-clear-logs">Clear</button>
-            <button class="agy-btn-action" id="agy-btn-copy-logs">Copy</button>
-            <button class="agy-btn-action" id="agy-btn-close-drawer" style="padding: 3px 8px;">✕</button>
+          <div style="display:flex; align-items:center; gap:6px;">
+            <input type="text" class="agy-search-input" placeholder="Search..." style="background:var(--muted, #1f2937); border:1px solid var(--border, rgba(255,255,255,0.12)); border-radius:4px; color:var(--foreground, #f3f4f6); padding:2px 6px; font-size:11px; width:100px; outline:none;" />
+            <button class="agy-btn-action agy-btn-clear" style="padding:2px 6px; font-size:11px; border:1px solid var(--border, rgba(255,255,255,0.15)); border-radius:4px; background:transparent; color:var(--foreground, #e2e8f0); cursor:pointer;">Clear</button>
+            <button class="agy-btn-action agy-btn-copy" style="padding:2px 6px; font-size:11px; border:1px solid var(--border, rgba(255,255,255,0.15)); border-radius:4px; background:transparent; color:var(--foreground, #e2e8f0); cursor:pointer;">Copy</button>
           </div>
         </div>
-        <div class="agy-drawer-body" id="agy-drawer-body"></div>
-        <div class="agy-drawer-footer">
-          <label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
-            <input type="checkbox" id="agy-autoscroll-chk" checked /> Auto-scroll
-          </label>
-          <span id="agy-log-lines-count">0 lines</span>
+        <div class="agy-terminal-body" style="flex:1; padding:10px 12px; overflow-y:auto; color:var(--foreground, #e2e8f0); font-size:12px; line-height:1.5; white-space:pre-wrap; word-break:break-all; background:var(--content, var(--background, #090d16));"></div>
+        <div class="agy-sidepanel-stdin-dock" style="background:var(--shell, var(--sidebar, #111827)); border-top:1px solid var(--border, rgba(255,255,255,0.1)); padding:6px 10px; display:flex; flex-direction:column; gap:4px; font-family:var(--font-sans, sans-serif);">
+          <div style="display:flex; align-items:center; gap:6px;">
+            <span style="font-family:var(--font-mono, monospace); color:var(--color-primary, #3b82f6); font-weight:bold; font-size:13px;">❯</span>
+            <input type="text" class="agy-stdin-input" placeholder="Type input or confirmation... (Press Enter)" style="flex:1; background:var(--muted, #1f2937); border:1px solid var(--border, rgba(255,255,255,0.15)); border-radius:4px; color:var(--foreground, #f3f4f6); padding:4px 8px; font-size:12px; font-family:var(--font-mono, monospace); outline:none;" />
+            <button class="agy-btn-action agy-btn-stdin-val" data-val="y" style="padding:3px 8px; font-size:11px; font-weight:bold; border:1px solid rgba(52,211,153,0.3); border-radius:4px; background:rgba(52,211,153,0.1); color:#34d399; cursor:pointer;" title="Send 'y'">[y]</button>
+            <button class="agy-btn-action agy-btn-stdin-val" data-val="n" style="padding:3px 8px; font-size:11px; font-weight:bold; border:1px solid rgba(248,113,113,0.3); border-radius:4px; background:rgba(248,113,113,0.1); color:#f87171; cursor:pointer;" title="Send 'n'">[n]</button>
+            <button class="agy-btn-action agy-btn-stdin-send" style="padding:3px 10px; font-size:11px; font-weight:500; border:1px solid var(--border, rgba(255,255,255,0.15)); border-radius:4px; background:var(--muted, #1f2937); color:var(--foreground, #e2e8f0); cursor:pointer;">Send</button>
+          </div>
+          <div style="display:flex; align-items:center; justify-content:space-between; font-size:10px; color:var(--muted-foreground, #94a3b8); padding-top:2px;">
+            <label style="display:flex; align-items:center; gap:4px; cursor:pointer;">
+              <input type="checkbox" class="agy-autoscroll-chk" checked /> Auto-scroll
+            </label>
+            <span class="agy-log-lines-count">0 lines</span>
+          </div>
         </div>
       `;
-      document.body.appendChild(drawer);
 
-      document.getElementById('agy-btn-close-drawer')?.addEventListener('click', closeLogDrawer);
-      document.getElementById('agy-btn-clear-logs')?.addEventListener('click', clearCurrentLogs);
-      document.getElementById('agy-btn-copy-logs')?.addEventListener('click', copyLogsToClipboard);
-      document.getElementById('agy-autoscroll-chk')?.addEventListener('change', (e) => {
-        autoScrollEnabled = e.target.checked;
-      });
-      document.getElementById('agy-log-search')?.addEventListener('input', (e) => {
-        searchFilter = e.target.value.toLowerCase();
-        renderActiveLogs();
-      });
-    }
-    return drawer;
-  }
+      const tabRecord = {
+        key,
+        scriptName,
+        project,
+        status: initialStatus,
+        tabEl,
+        viewEl,
+        logs: [],
+        autoScroll: true,
+        filterText: ''
+      };
 
-  let cachedLogs = [];
+      this.openTabs.set(key, tabRecord);
+      this.bindTabEvents(tabRecord);
 
-  async function openLogDrawer(scriptName, project = null) {
-    activeLogScript = scriptName;
-    activeLogProject = project ? decodeURIComponent(project) : null;
-    isDrawerOpen = true;
-    const drawer = ensureDrawerExists();
-    drawer.classList.add('open');
+      if (strip) strip.appendChild(tabEl);
+      if (host) host.appendChild(viewEl);
 
-    const nameEl = document.getElementById('agy-drawer-script-name');
-    if (nameEl) {
-      nameEl.textContent = activeLogProject ? `Logs: [${activeLogProject}] ${scriptName}` : `Logs: ${scriptName}`;
-      nameEl.title = nameEl.textContent;
+      this.fetchInitialLogs(tabRecord);
+      this.activateTab(key);
     }
 
-    // Report active view state
-    notifyViewState(scriptName, activeLogProject, true);
+    bindTabEvents(tabRecord) {
+      const { tabEl, viewEl, scriptName, project } = tabRecord;
 
-    // Fetch initial logs
-    try {
-      const base = getApiBase();
-      const url = activeLogProject
-        ? `${base}/api/scripts/${encodeURIComponent(scriptName)}/logs?project=${encodeURIComponent(activeLogProject)}`
-        : `${base}/api/scripts/${encodeURIComponent(scriptName)}/logs`;
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        cachedLogs = data.logs || [];
-        renderActiveLogs();
+      tabEl.addEventListener('click', (e) => {
+        if (e.target.closest('.agy-tab-close')) {
+          e.stopPropagation();
+          this.closeTab(tabRecord.key);
+          return;
+        }
+        this.activateTab(tabRecord.key);
+      });
+
+      viewEl.querySelector('.agy-btn-clear')?.addEventListener('click', () => {
+        tabRecord.logs = [];
+        this.renderViewLogs(tabRecord);
+        const base = this.apiBase;
+        const url = project
+          ? `${base}/api/scripts/${encodeURIComponent(scriptName)}/clear?project=${encodeURIComponent(project)}`
+          : `${base}/api/scripts/${encodeURIComponent(scriptName)}/clear`;
+        fetch(url, { method: 'POST' }).catch(() => {});
+      });
+
+      viewEl.querySelector('.agy-btn-copy')?.addEventListener('click', () => {
+        const text = tabRecord.logs.map(l => l.text).join('');
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(text);
+        }
+      });
+
+      const searchInput = viewEl.querySelector('.agy-search-input');
+      searchInput?.addEventListener('input', (e) => {
+        tabRecord.filterText = e.target.value.toLowerCase();
+        this.renderViewLogs(tabRecord);
+      });
+
+      viewEl.querySelector('.agy-autoscroll-chk')?.addEventListener('change', (e) => {
+        tabRecord.autoScroll = e.target.checked;
+      });
+
+      const stdinInput = viewEl.querySelector('.agy-stdin-input');
+      const sendBtn = viewEl.querySelector('.agy-btn-stdin-send');
+
+      const doSend = (data) => {
+        if (!data) return;
+        this.sendStdinInput(scriptName, project, data);
+        if (stdinInput) stdinInput.value = '';
+      };
+
+      stdinInput?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          doSend(stdinInput.value);
+        }
+      });
+
+      sendBtn?.addEventListener('click', () => {
+        if (stdinInput) doSend(stdinInput.value);
+      });
+
+      viewEl.querySelectorAll('.agy-btn-stdin-val').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const val = btn.dataset.val;
+          if (val) doSend(val);
+        });
+      });
+    }
+
+    sendStdinInput(scriptName, project, text) {
+      this.sendWsMessage({
+        type: 'input',
+        action: 'input',
+        scriptName,
+        project,
+        data: text
+      });
+
+      const base = this.apiBase;
+      const url = `${base}/api/scripts/${encodeURIComponent(scriptName)}/input`;
+      fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: text, project })
+      }).catch(() => {});
+    }
+
+    async fetchInitialLogs(tabRecord) {
+      try {
+        const base = this.apiBase;
+        const url = tabRecord.project
+          ? `${base}/api/scripts/${encodeURIComponent(tabRecord.scriptName)}/logs?project=${encodeURIComponent(tabRecord.project)}`
+          : `${base}/api/scripts/${encodeURIComponent(tabRecord.scriptName)}/logs`;
+        const res = await fetch(url);
+        if (res.ok) {
+          const data = await res.json();
+          const initial = data.logs || [];
+          if (tabRecord.logs.length === 0) {
+            tabRecord.logs = initial;
+          } else {
+            const existingTexts = new Set(tabRecord.logs.map(l => l.text));
+            const newEntries = initial.filter(l => !existingTexts.has(l.text));
+            tabRecord.logs = [...newEntries, ...tabRecord.logs];
+          }
+          this.renderViewLogs(tabRecord);
+        }
+      } catch {}
+    }
+
+    activateTab(key) {
+      const tab = this.openTabs.get(key);
+      if (!tab) return;
+
+      this.activeTabKey = key;
+      const host = this.ensureHostMounted();
+      if (host) host.style.display = 'flex';
+
+      const strip = this.getStripContainer();
+      if (strip) {
+        strip.querySelectorAll('.agy-aux-tab, [role="tab"], button').forEach(el => {
+          if (!el.classList.contains('agy-script-tab')) {
+            el.classList.remove('bg-secondary', 'text-foreground');
+            el.classList.add('bg-transparent', 'text-secondary-foreground');
+          }
+        });
       }
-    } catch {}
-  }
 
-  function closeLogDrawer() {
-    isDrawerOpen = false;
-    const drawer = document.getElementById('agy-log-drawer');
-    if (drawer) drawer.classList.remove('open');
-    activeLogScript = null;
-    activeLogProject = null;
-    notifyViewState(null, null, document.hasFocus());
-  }
+      for (const [k, t] of this.openTabs.entries()) {
+        if (k === key) {
+          t.tabEl.classList.add('bg-secondary', 'text-foreground');
+          t.tabEl.classList.remove('bg-transparent', 'text-secondary-foreground');
+          t.viewEl.style.display = 'flex';
+          this.renderViewLogs(t);
+        } else {
+          t.tabEl.classList.remove('bg-secondary', 'text-foreground');
+          t.tabEl.classList.add('bg-transparent', 'text-secondary-foreground');
+          t.viewEl.style.display = 'none';
+        }
+      }
 
-  function renderActiveLogs() {
-    const body = document.getElementById('agy-drawer-body');
-    const countEl = document.getElementById('agy-log-lines-count');
-    if (!body) return;
-
-    let filtered = cachedLogs;
-    if (searchFilter) {
-      filtered = cachedLogs.filter(e => e.text.toLowerCase().includes(searchFilter));
+      this.onViewStateChange(tab.scriptName, tab.project, true);
     }
 
-    body.innerHTML = filtered.map(e => ansiToHtml(e.text)).join('');
-    if (countEl) countEl.textContent = `${cachedLogs.length} lines`;
+    deactivateAllScriptTabs() {
+      this.activeTabKey = null;
+      const host = document.getElementById('agy-sidepanel-logs-host');
+      if (host) host.style.display = 'none';
 
-    if (autoScrollEnabled) {
-      body.scrollTop = body.scrollHeight;
+      for (const t of this.openTabs.values()) {
+        t.tabEl.classList.remove('bg-secondary', 'text-foreground');
+        t.tabEl.classList.add('bg-transparent', 'text-secondary-foreground');
+        t.viewEl.style.display = 'none';
+      }
+
+      this.onViewStateChange(null, null, document.hasFocus ? document.hasFocus() : true);
     }
-  }
 
-  function clearCurrentLogs() {
-    if (!activeLogScript) return;
-    cachedLogs = [];
-    renderActiveLogs();
-    const base = getApiBase();
-    const url = activeLogProject
-      ? `${base}/api/scripts/${encodeURIComponent(activeLogScript)}/clear?project=${encodeURIComponent(activeLogProject)}`
-      : `${base}/api/scripts/${encodeURIComponent(activeLogScript)}/clear`;
-    fetch(url, { method: 'POST' }).catch(() => {});
-  }
+    closeTab(key) {
+      const tab = this.openTabs.get(key);
+      if (!tab) return;
 
-  function copyLogsToClipboard() {
-    const text = cachedLogs.map(l => l.text).join('');
-    navigator.clipboard?.writeText(text);
+      tab.tabEl.remove();
+      tab.viewEl.remove();
+      this.openTabs.delete(key);
+
+      if (this.activeTabKey === key) {
+        const remainingKeys = Array.from(this.openTabs.keys());
+        if (remainingKeys.length > 0) {
+          this.activateTab(remainingKeys[remainingKeys.length - 1]);
+        } else {
+          this.deactivateAllScriptTabs();
+          const strip = this.getStripContainer();
+          const firstNative = strip?.querySelector('button:not(.agy-script-tab), [role="tab"]:not(.agy-script-tab)');
+          if (firstNative) firstNative.click();
+        }
+      }
+    }
+
+    appendLog(scriptName, project, entry) {
+      const key = this.getTabKey(scriptName, project);
+      const tab = this.openTabs.get(key);
+      if (!tab) return;
+
+      tab.logs.push(entry);
+      if (tab.logs.length > 2000) {
+        tab.logs = tab.logs.slice(-2000);
+      }
+
+      if (this.activeTabKey === key) {
+        this.renderViewLogs(tab);
+      }
+    }
+
+    updateStatus(scriptName, project, statusInfo) {
+      const key = this.getTabKey(scriptName, project);
+      const tab = this.openTabs.get(key);
+      if (!tab) return;
+
+      tab.status = statusInfo.status;
+      const dot1 = tab.tabEl.querySelector('.agy-tab-status-dot');
+      if (dot1) dot1.className = `agy-tab-status-dot agy-status-dot ${tab.status}`;
+
+      const dot2 = tab.viewEl.querySelector('.agy-status-dot');
+      if (dot2) dot2.className = `agy-status-dot ${tab.status}`;
+
+      const isRunning = tab.status === 'running';
+      const stdinInput = tab.viewEl.querySelector('.agy-stdin-input');
+      const sendBtn = tab.viewEl.querySelector('.agy-btn-stdin-send');
+      const actionBtns = tab.viewEl.querySelectorAll('.agy-btn-stdin-val');
+
+      if (stdinInput) {
+        stdinInput.disabled = !isRunning;
+        stdinInput.placeholder = isRunning
+          ? 'Type input or confirmation... (Press Enter)'
+          : 'Process not running (input disabled)';
+        stdinInput.style.opacity = isRunning ? '1' : '0.5';
+      }
+      if (sendBtn) {
+        sendBtn.disabled = !isRunning;
+        sendBtn.style.opacity = isRunning ? '1' : '0.5';
+      }
+      actionBtns.forEach(btn => {
+        btn.disabled = !isRunning;
+        btn.style.opacity = isRunning ? '1' : '0.5';
+      });
+    }
+
+    renderViewLogs(tab) {
+      const body = tab.viewEl.querySelector('.agy-terminal-body');
+      const countEl = tab.viewEl.querySelector('.agy-log-lines-count');
+      if (!body) return;
+
+      let filtered = tab.logs;
+      if (tab.filterText) {
+        filtered = tab.logs.filter(e => e.text.toLowerCase().includes(tab.filterText));
+      }
+
+      body.innerHTML = filtered.map(e => {
+        if (e.stream === 'stdin' || e.type === 'stdin') {
+          return `<span class="agy-stdin-echo">${escapeHtml(e.text)}</span>`;
+        }
+        return ansiToHtml(e.text);
+      }).join('');
+
+      if (countEl) countEl.textContent = `${tab.logs.length} lines`;
+
+      if (tab.autoScroll) {
+        body.scrollTop = body.scrollHeight;
+      }
+    }
+
+    destroy() {
+      if (this.observer) {
+        this.observer.disconnect();
+        this.observer = null;
+      }
+      for (const key of Array.from(this.openTabs.keys())) {
+        this.closeTab(key);
+      }
+      const host = document.getElementById('agy-sidepanel-logs-host');
+      if (host) host.remove();
+    }
   }
 
   function notifyViewState(scriptName, project, isFocused) {
@@ -814,6 +1223,21 @@
       body: JSON.stringify({ activeScript: scriptName, project, isFocused })
     }).catch(() => {});
   }
+
+  const tabManager = new SidePanelTabManager({
+    apiBase: getApiBase(),
+    sendWsMessage: (msg) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+        return true;
+      }
+      return false;
+    },
+    onViewStateChange: (script, project, isFocused) => {
+      notifyViewState(script, project, isFocused);
+    }
+  });
+  window.__AGY_SCRIPTS_TAB_MGR__ = tabManager;
 
   // 6. WebSocket Live Stream Connection
   function connectWebSocket() {
@@ -828,12 +1252,7 @@
         try {
           const data = JSON.parse(event.data);
           if (data.type === 'log') {
-            const matchesScript = activeLogScript === data.scriptName;
-            const matchesProject = !data.project || !activeLogProject || data.project === activeLogProject;
-            if (matchesScript && matchesProject) {
-              cachedLogs.push(data.entry);
-              renderActiveLogs();
-            }
+            tabManager.appendLog(data.scriptName, data.project, data.entry);
           } else if (data.type === 'status') {
             const matchesProject = !data.project || !activeProject || data.project === activeProject;
             if (matchesProject) {
@@ -845,10 +1264,7 @@
               }
               if (isMenuOpen) renderPopoverContent();
             }
-            if (activeLogScript === data.scriptName && (!data.project || data.project === activeLogProject)) {
-              const dot = document.getElementById('agy-drawer-status-dot');
-              if (dot) dot.className = `agy-status-dot ${data.statusInfo.status}`;
-            }
+            tabManager.updateStatus(data.scriptName, data.project, data.statusInfo);
           } else if (data.type === 'scripts_changed') {
             if (isMenuOpen) fetchScriptsAndRender();
           }
@@ -889,8 +1305,33 @@
       await fetch(url, { method: 'POST' });
       fetchScriptsAndRender();
     },
-    openLogDrawer,
-    closeLogDrawer,
+    openTab: (name, project) => {
+      const proj = project ? decodeURIComponent(project) : null;
+      const item = scriptsList.find(s => s.name === name);
+      tabManager.openTab(name, proj, item?.status || 'idle');
+    },
+    openLogDrawer: (name, project) => {
+      const proj = project ? decodeURIComponent(project) : null;
+      const item = scriptsList.find(s => s.name === name);
+      tabManager.openTab(name, proj, item?.status || 'idle');
+    },
+    closeTab: (name, project) => {
+      const proj = project ? decodeURIComponent(project) : null;
+      tabManager.closeTab(tabManager.getTabKey(name, proj));
+    },
+    closeLogDrawer: () => {
+      if (tabManager.activeTabKey) {
+        tabManager.closeTab(tabManager.activeTabKey);
+      }
+    },
+    toggleFavorite: (name, project, event) => {
+      if (event && typeof event.stopPropagation === 'function') {
+        event.stopPropagation();
+      }
+      const proj = project ? decodeURIComponent(project) : activeProject;
+      toggleScriptFavorite(name, proj);
+      renderPopoverContent();
+    },
     refresh: fetchScriptsAndRender,
     resolveOrStartDaemon,
     updateDaemonPort
@@ -936,16 +1377,24 @@
         if (popover) popover.style.display = 'none';
         activeAnchorBtn = null;
       }
-      if (isDrawerOpen) closeLogDrawer();
+      if (tabManager.activeTabKey) {
+        tabManager.deactivateAllScriptTabs();
+      }
     }
   });
 
   // Window focus listener
   window.addEventListener('focus', () => {
-    notifyViewState(activeLogScript, activeLogProject, true);
+    if (tabManager.activeTabKey) {
+      const tab = tabManager.openTabs.get(tabManager.activeTabKey);
+      if (tab) notifyViewState(tab.scriptName, tab.project, true);
+    }
   });
   window.addEventListener('blur', () => {
-    notifyViewState(activeLogScript, activeLogProject, false);
+    if (tabManager.activeTabKey) {
+      const tab = tabManager.openTabs.get(tabManager.activeTabKey);
+      if (tab) notifyViewState(tab.scriptName, tab.project, false);
+    }
   });
 
 })();

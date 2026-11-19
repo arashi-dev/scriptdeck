@@ -1,20 +1,41 @@
+import { loadFavorites, toggleFavorite, sortScriptsWithFavorites } from './favorites.js';
+
 /**
- * Renders the glassmorphic scripts popover with script name, run/stop button,
- * status indicator badge, and logs launcher button.
+ * Renders the glassmorphic scripts popover with star icon toggle, script name,
+ * run/stop button, status indicator badge, and logs launcher button.
  */
-export function renderPopover(popoverEl, { scripts, packageManager, project, onRun, onStop, onOpenLogs, onRefresh }) {
+export function renderPopover(popoverEl, {
+  scripts,
+  packageManager,
+  project,
+  onRun,
+  onStop,
+  onOpenLogs,
+  onRefresh,
+  onToggleFavorite,
+  storage = null
+}) {
   const pm = packageManager || 'npm';
   const displayTitle = project ? `Scripts (${project})` : 'Package Scripts';
 
+  const favorites = loadFavorites(project, storage);
+  const sortedScripts = sortScriptsWithFavorites(scripts || [], favorites);
+
   let itemsHtml = '';
-  if (!scripts || scripts.length === 0) {
+  if (!sortedScripts || sortedScripts.length === 0) {
     itemsHtml = `<div style="padding: 18px; text-align: center; color: #94a3b8; font-size: 12px;">No scripts found in package.json</div>`;
   } else {
-    itemsHtml = scripts.map(s => {
+    itemsHtml = sortedScripts.map(s => {
       const isRunning = s.status === 'running';
+      const isFav = favorites.has(s.name);
       const timerText = isRunning && s.durationMs ? ` (${Math.round(s.durationMs / 1000)}s)` : '';
       return `
         <div class="agy-script-item" data-script="${s.name}">
+          <button class="agy-star-btn ${isFav ? 'favorited' : ''}" data-action="toggle-fav" data-name="${s.name}" title="${isFav ? 'Remove from favorites' : 'Mark as favorite'}">
+            <svg class="agy-star-icon" viewBox="0 0 24 24">
+              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+            </svg>
+          </button>
           <div class="agy-script-info">
             <div style="display:flex; align-items:center; gap:6px;">
               <span class="agy-status-dot ${s.status}"></span>
@@ -67,6 +88,24 @@ export function renderPopover(popoverEl, { scripts, packageManager, project, onR
       e.stopPropagation();
       const action = btn.getAttribute('data-action');
       const name = btn.getAttribute('data-name');
+      if (action === 'toggle-fav') {
+        if (onToggleFavorite) {
+          onToggleFavorite(name, project);
+        } else {
+          toggleFavorite(name, project, storage);
+          renderPopover(popoverEl, {
+            scripts,
+            packageManager,
+            project,
+            onRun,
+            onStop,
+            onOpenLogs,
+            onRefresh,
+            onToggleFavorite,
+            storage
+          });
+        }
+      }
       if (action === 'run' && onRun) onRun(name, project);
       if (action === 'stop' && onStop) onStop(name, project);
       if (action === 'logs' && onOpenLogs) onOpenLogs(name, project);
