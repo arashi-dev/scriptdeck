@@ -42,6 +42,16 @@ export class ScriptRunnerServer {
       });
     });
 
+    // Forward stdin input echo to WebSocket clients
+    this.processManager.on('input', (scriptName, inputEvent, project) => {
+      this.broadcast({
+        type: 'input_echo',
+        scriptName,
+        project,
+        data: inputEvent.raw
+      });
+    });
+
     // Handle process exits & trigger smart notifications
     this.processManager.on('exit', (scriptName, exitInfo, project) => {
       this.notificationService.notify(scriptName, { ...exitInfo, project });
@@ -207,6 +217,37 @@ export class ScriptRunnerServer {
           return;
         }
 
+        // REST API: Send input to running script
+        const inputMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/input$/);
+        if (inputMatch && req.method === 'POST') {
+          const scriptName = decodeURIComponent(inputMatch[1]);
+          let body = '';
+          req.on('data', chunk => body += chunk);
+          req.on('end', () => {
+            try {
+              const data = body ? JSON.parse(body) : {};
+              const inputData = data.input ?? data.data ?? '';
+              const targetProject = data.project || projectParam || null;
+              this.processManager.sendInput(scriptName, inputData, targetProject);
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: true,
+                success: true,
+                script: scriptName,
+                project: targetProject
+              }));
+            } catch (err) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: false,
+                success: false,
+                error: err.message
+              }));
+            }
+          });
+          return;
+        }
+
         // REST API: View state reporting
         if (url.pathname === '/api/view-state' && req.method === 'POST') {
           let body = '';
@@ -255,6 +296,22 @@ export class ScriptRunnerServer {
             }
             if (data.action === 'set_focus') {
               this.notificationService.setWindowFocused(data.focused);
+            }
+            if (data.type === 'input' || data.action === 'input') {
+              const scriptName = data.scriptName;
+              const inputData = data.data ?? data.input ?? '';
+              const project = data.project || null;
+              if (scriptName) {
+                try {
+                  this.processManager.sendInput(scriptName, inputData, project);
+                } catch (err) {
+                  ws.send(JSON.stringify({
+                    type: 'error',
+                    scriptName,
+                    error: err.message
+                  }));
+                }
+              }
             }
           } catch {}
         });

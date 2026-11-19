@@ -7,6 +7,7 @@ import { RingBuffer, ProcessManager } from '../src/process-manager.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const echoFixture = path.join(__dirname, 'fixtures', 'echo.js');
 const sleepFixture = path.join(__dirname, 'fixtures', 'sleep.js');
+const promptFixture = path.join(__dirname, 'fixtures', 'prompt.js');
 
 test('RingBuffer: appends lines and limits to maxLines', () => {
   const buf = new RingBuffer(3);
@@ -84,4 +85,80 @@ test('ProcessManager: can terminate a running script', async () => {
   const stopped = await mgr.stopScript('sleeper');
   assert.strictEqual(stopped, true);
   assert.strictEqual(mgr.getOrCreateScriptState('sleeper').status, 'stopped');
+});
+
+test('ProcessManager: can send stdin input to interactive scripts and emit input events', async () => {
+  const mgr = new ProcessManager();
+  let receivedInputEvent = null;
+
+  mgr.on('input', (name, evt) => {
+    if (name === 'prompter') {
+      receivedInputEvent = evt;
+    }
+  });
+
+  const exitPromise = new Promise((resolve) => {
+    mgr.on('exit', (name, info) => {
+      if (name === 'prompter') resolve(info);
+    });
+  });
+
+  const state = mgr.runScript('prompter', {
+    name: 'node',
+    command: 'node',
+    runArgs: [promptFixture]
+  });
+
+  assert.strictEqual(state.status, 'running');
+  assert.ok(state.stdin, 'child stdin should be attached to state');
+
+  // Wait for child to output READY_FOR_INPUT
+  await new Promise((resolve) => {
+    const checkLog = () => {
+      const logs = mgr.getLogs('prompter').map(l => l.text).join('');
+      if (logs.includes('READY_FOR_INPUT')) {
+        resolve();
+      } else {
+        setTimeout(checkLog, 50);
+      }
+    };
+    checkLog();
+  });
+
+  // Send 'y' confirmation
+  const sent = mgr.sendInput('prompter', 'y');
+  assert.strictEqual(sent, true);
+  assert.ok(receivedInputEvent, 'should emit input event');
+  assert.strictEqual(receivedInputEvent.raw, 'y');
+
+  const exitInfo = await exitPromise;
+  assert.strictEqual(exitInfo.status, 'success');
+  assert.strictEqual(exitInfo.exitCode, 0);
+
+  const logs = mgr.getLogs('prompter').map(l => l.text).join('');
+  assert.ok(logs.includes('ECHO:y'), 'child should have received and echoed stdin');
+  assert.ok(logs.includes('CONFIRMED'), 'child should have confirmed and exited 0');
+  assert.ok(logs.includes('❯ y'), 'logs buffer should include stdin command echo');
+});
+
+test('ProcessManager: rejects sendInput when script is unstarted or stopped', async () => {
+  const mgr = new ProcessManager();
+
+  // Test unstarted
+  assert.throws(() => {
+    mgr.sendInput('nonexistent', 'hello');
+  }, /is not running/);
+
+  // Test stopped
+  mgr.runScript('sleeper', {
+    name: 'node',
+    command: 'node',
+    runArgs: [sleepFixture]
+  });
+  await new Promise(r => setTimeout(r, 100));
+  await mgr.stopScript('sleeper');
+
+  assert.throws(() => {
+    mgr.sendInput('sleeper', 'hello');
+  }, /is not running/);
 });

@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import WebSocket from 'ws';
 import { PackageWatcher } from '../src/package-watcher.js';
 import { ProcessManager } from '../src/process-manager.js';
 import { NotificationService } from '../src/notification-service.js';
@@ -61,6 +64,125 @@ test('ScriptRunnerServer: exposes REST API for scripts and logs', async () => {
     assert.strictEqual(vsRes.status, 200);
     assert.strictEqual(notif.activeViewedScript, 'build');
     assert.strictEqual(notif.isWindowFocused, true);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('ScriptRunnerServer: handles stdin input via REST API and WebSocket', async () => {
+  const pkgWatcher = new PackageWatcher();
+  const promptFixture = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'prompt.js');
+  pkgWatcher.getPackageDataForDir = () => ({
+    exists: true,
+    name: 'test-app',
+    scripts: {
+      ask: 'dummy'
+    },
+    packageManager: { name: 'node', command: 'node', runArgs: [promptFixture] }
+  });
+
+  const procMgr = new ProcessManager();
+  const notif = new NotificationService();
+
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    port: 57777
+  });
+
+  const port = await server.start();
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/api/stream`);
+  await new Promise(r => ws.on('open', r));
+
+  const receivedInputEchoes = [];
+  ws.on('message', (data) => {
+    try {
+      const msg = JSON.parse(data.toString());
+      if (msg.type === 'input_echo') {
+        receivedInputEchoes.push(msg);
+      }
+    } catch {}
+  });
+
+  try {
+    // 1. Run script 'ask' via REST
+    const runRes = await fetch(`http://127.0.0.1:${port}/api/scripts/ask/run`, { method: 'POST' });
+    assert.strictEqual(runRes.status, 200);
+
+    // Wait until child is running
+    await new Promise(r => setTimeout(r, 100));
+
+    // 2. Send stdin via REST POST /api/scripts/ask/input
+    const inputRes = await fetch(`http://127.0.0.1:${port}/api/scripts/ask/input`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'y' })
+    });
+    assert.strictEqual(inputRes.status, 200);
+    const inputJson = await inputRes.json();
+    assert.strictEqual(inputJson.ok, true);
+    assert.strictEqual(inputJson.success, true);
+
+    // Wait for WS input_echo
+    await new Promise((resolve) => {
+      const check = setInterval(() => {
+        if (receivedInputEchoes.length > 0) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 50);
+    });
+
+    assert.strictEqual(receivedInputEchoes[0].scriptName, 'ask');
+    assert.strictEqual(receivedInputEchoes[0].data, 'y');
+
+    // Wait for process to exit successfully
+    await new Promise((resolve) => {
+      const check = setInterval(() => {
+        const state = procMgr.getOrCreateScriptState('ask');
+        if (state.status === 'success') {
+          clearInterval(check);
+          resolve();
+        }
+      }, 50);
+    });
+
+    // 3. Test sending input via WebSocket for a second run
+    const runRes2 = await fetch(`http://127.0.0.1:${port}/api/scripts/ask/run`, { method: 'POST' });
+    assert.strictEqual(runRes2.status, 200);
+    await new Promise(r => setTimeout(r, 100));
+
+    ws.send(JSON.stringify({
+      type: 'input',
+      scriptName: 'ask',
+      data: 'n'
+    }));
+
+    await new Promise((resolve) => {
+      const check = setInterval(() => {
+        if (receivedInputEchoes.length >= 2) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 50);
+    });
+
+    assert.strictEqual(receivedInputEchoes[1].scriptName, 'ask');
+    assert.strictEqual(receivedInputEchoes[1].data, 'n');
+
+    // Wait for process to exit with code 1 (cancelled)
+    await new Promise((resolve) => {
+      const check = setInterval(() => {
+        const state = procMgr.getOrCreateScriptState('ask');
+        if (state.exitCode === 1) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 50);
+    });
+
+    ws.close();
   } finally {
     await server.stop();
   }

@@ -61,6 +61,7 @@ export class ProcessManager extends EventEmitter {
         status: 'idle',
         pid: null,
         childProcess: null,
+        stdin: null,
         startedAt: null,
         endedAt: null,
         durationMs: null,
@@ -154,7 +155,7 @@ export class ProcessManager extends EventEmitter {
       const child = spawn(execCmd.command, execCmd.args, {
         cwd: workingDir,
         shell: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         env: {
           ...process.env,
           FORCE_COLOR: '1',
@@ -164,6 +165,7 @@ export class ProcessManager extends EventEmitter {
 
       state.pid = child.pid;
       state.childProcess = child;
+      state.stdin = child.stdin;
 
       child.stdout.on('data', (chunk) => {
         const text = chunk.toString();
@@ -187,6 +189,7 @@ export class ProcessManager extends EventEmitter {
         state.durationMs = state.endedAt - state.startedAt;
         state.exitCode = code;
         state.childProcess = null;
+        state.stdin = null;
 
         if (state.status !== 'stopped') {
           state.status = code === 0 ? 'success' : 'failed';
@@ -221,6 +224,48 @@ export class ProcessManager extends EventEmitter {
     }
 
     return state;
+  }
+
+  /**
+   * Sends text input to a running script's stdin.
+   *
+   * @param {string} scriptName - Target script name
+   * @param {string} data - Input string to write to stdin
+   * @param {string} [project] - Optional project identifier
+   * @returns {boolean} Whether input was successfully written
+   */
+  sendInput(scriptName, data, project = null) {
+    if (typeof data !== 'string') {
+      throw new TypeError('Input data must be a string');
+    }
+
+    const key = this.getScriptKey(scriptName, project);
+    const state = this.scripts.get(key) || this.scripts.get(scriptName);
+
+    if (!state || state.status !== 'running' || !state.childProcess) {
+      throw new Error(`Cannot send input: script '${scriptName}' is not running`);
+    }
+
+    const stdin = state.stdin || state.childProcess.stdin;
+    if (!stdin || !stdin.writable) {
+      throw new Error(`Cannot send input: stdin for script '${scriptName}' is not writable`);
+    }
+
+    const formattedData = data.endsWith('\n') ? data : `${data}\n`;
+    stdin.write(formattedData, 'utf-8');
+
+    const inputEvent = {
+      text: formattedData,
+      raw: data,
+      timestamp: Date.now()
+    };
+
+    // Append to logBuffer with 'stdin' stream type for audit trail
+    const entry = state.logBuffer.append(`❯ ${data.trimEnd()}\n`, 'stdin');
+    this.emit('input', scriptName, inputEvent, project);
+    this.emit('log', scriptName, entry, project);
+
+    return true;
   }
 
   /**
