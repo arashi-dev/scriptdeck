@@ -14,10 +14,12 @@ const configDir = path.join(os.homedir(), '.gemini', 'config');
 const pluginsDir = path.join(configDir, 'plugins');
 const sidecarsDir = path.join(configDir, 'sidecars');
 
-const targetPluginDir = path.join(pluginsDir, 'antigravity-script-menu');
-const targetSidecarDir = path.join(sidecarsDir, 'antigravity-script-menu');
+const targetPluginDir = path.join(pluginsDir, 'scriptdeck');
+const targetSidecarDir = path.join(sidecarsDir, 'scriptdeck');
+const legacyPluginDir = path.join(pluginsDir, 'antigravity-script-menu');
+const legacySidecarDir = path.join(sidecarsDir, 'antigravity-script-menu');
 
-console.log('--- Installing Antigravity Script Menu Plugin & Daemon ---');
+console.log('--- Installing ScriptDeck Plugin & Daemon ---');
 console.log(`Monorepo: ${monorepoRoot}`);
 console.log(`Plugin:   ${targetPluginDir}`);
 console.log(`Sidecar:  ${targetSidecarDir}`);
@@ -26,6 +28,16 @@ try {
   // 1. Ensure parent directories exist
   if (!fs.existsSync(pluginsDir)) fs.mkdirSync(pluginsDir, { recursive: true });
   if (!fs.existsSync(sidecarsDir)) fs.mkdirSync(sidecarsDir, { recursive: true });
+
+  // 1b. Clean up legacy links if present
+  if (fs.existsSync(legacyPluginDir)) {
+    fs.rmSync(legacyPluginDir, { recursive: true, force: true });
+    console.log('Cleaned up legacy antigravity-script-menu plugin directory.');
+  }
+  if (fs.existsSync(legacySidecarDir)) {
+    fs.rmSync(legacySidecarDir, { recursive: true, force: true });
+    console.log('Cleaned up legacy antigravity-script-menu sidecar directory.');
+  }
 
   // 2. Manage plugin link in ~/.gemini/config/plugins
   if (fs.existsSync(targetPluginDir)) {
@@ -52,16 +64,16 @@ try {
     command: 'node',
     args: [entryScript],
     restart_policy: 'always',
-    display_name: 'Antigravity Script Menu Daemon',
-    description: 'Background script runner, package watcher, and sidebar menu for Antigravity 2.0.',
+    display_name: 'ScriptDeck Daemon',
+    description: 'Background script runner, package watcher, and command deck for ScriptDeck.',
     has_web_ui: true,
     ui_config: {
-      display_name: 'Script Logs',
+      display_name: 'ScriptDeck Logs',
       views: [
         {
           path: '/',
           entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
-          title: 'Script Logs'
+          title: 'ScriptDeck Logs'
         }
       ]
     }
@@ -92,7 +104,7 @@ try {
           });
           req.on('error', () => {});
           req.write(JSON.stringify({
-            sidecarId: 'antigravity-script-menu',
+            sidecarId: 'scriptdeck',
             action: 'SIDECAR_ACTION_ENABLE',
             allProjects: true
           }));
@@ -102,7 +114,7 @@ try {
     }
   }
 
-  console.log('\n🚀 Antigravity will now automatically launch and supervise the daemon.');
+  console.log('\n🚀 Antigravity will now automatically launch and supervise ScriptDeck.');
 } catch (err) {
   console.error('❌ Failed to install plugin & sidecar:', err.message);
   process.exit(1);

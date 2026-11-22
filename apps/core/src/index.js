@@ -12,10 +12,10 @@ import { FavoritesStore } from './favorites-store.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 async function main() {
-  console.log('[antigravity-script-menu] Initializing plugin daemon...');
+  console.log('[scriptdeck] Initializing plugin daemon...');
 
   const workspaceDir = process.env.WORKSPACE_ROOT || process.cwd();
-  console.log(`[antigravity-script-menu] Workspace directory: ${workspaceDir}`);
+  console.log(`[scriptdeck] Workspace directory: ${workspaceDir}`);
 
   // 1. Initialize core services
   const projectResolver = new ProjectResolver(workspaceDir);
@@ -25,13 +25,13 @@ async function main() {
   const notificationService = new NotificationService(cdpBridge);
 
   const knownProjects = projectResolver.listProjects();
-  console.log(`[antigravity-script-menu] Discovered ${knownProjects.length} projects across Antigravity workspaces`);
+  console.log(`[scriptdeck] Discovered ${knownProjects.length} projects across Antigravity workspaces`);
 
   // 2. Start Package Watcher
   packageWatcher.startWatching();
   const initialScripts = packageWatcher.getScripts();
   const pm = packageWatcher.getPackageManager();
-  console.log(`[antigravity-script-menu] Default workspace scripts: ${Object.keys(initialScripts).length} using ${pm?.name || 'npm'}`);
+  console.log(`[scriptdeck] Default workspace scripts: ${Object.keys(initialScripts).length} using ${pm?.name || 'npm'}`);
 
   // 3. Start IPC Server
   const configuredPort = parseInt(
@@ -49,7 +49,7 @@ async function main() {
   });
 
   const actualPort = await server.start();
-  console.log(`[antigravity-script-menu] IPC server listening on http://127.0.0.1:${actualPort} (configured: ${configuredPort})`);
+  console.log(`[scriptdeck] IPC server listening on http://127.0.0.1:${actualPort} (configured: ${configuredPort})`);
 
   // 4. Inject UI Bundle into Antigravity desktop window via CDP
   const candidateBundlePaths = [
@@ -63,41 +63,41 @@ async function main() {
   const injectUi = async () => {
     try {
       if (!fs.existsSync(bundlePath)) {
-        console.warn('[antigravity-script-menu] ui-bundle.js not found at:', bundlePath);
+        console.warn('[scriptdeck] ui-bundle.js not found at:', bundlePath);
         return;
       }
       const bundleContent = fs.readFileSync(bundlePath, 'utf8');
-      console.log('[antigravity-script-menu] Injecting UI bundle into Antigravity renderer...');
+      console.log('[scriptdeck] Injecting UI bundle into Antigravity renderer...');
       // Pass actual port to the injected client
       const bootstrapCode = `
         window.__AGY_SCRIPTS_PORT__ = ${actualPort};
         ${bundleContent}
       `;
       await cdpBridge.injectScript(bootstrapCode);
-      console.log('[antigravity-script-menu] UI bundle injected successfully!');
+      console.log('[scriptdeck] UI bundle injected successfully!');
     } catch (err) {
-      console.warn('[antigravity-script-menu] Error injecting UI bundle:', err.message);
+      console.warn('[scriptdeck] Error injecting UI bundle:', err.message);
     }
   };
 
   cdpBridge.on('connected', () => {
-    console.log('[antigravity-script-menu] Connected to Antigravity via CDP');
+    console.log('[scriptdeck] Connected to Antigravity via CDP');
     injectUi();
   });
 
   cdpBridge.on('disconnected', () => {
-    console.log('[antigravity-script-menu] Disconnected from Antigravity CDP, awaiting reconnection...');
+    console.log('[scriptdeck] Disconnected from Antigravity CDP, awaiting reconnection...');
   });
 
   // Attempt initial CDP connection
   const connected = await cdpBridge.connect();
   if (!connected) {
-    console.log('[antigravity-script-menu] Waiting for Antigravity desktop window to be available...');
+    console.log('[scriptdeck] Waiting for Antigravity desktop window to be available...');
   }
 
   // Graceful shutdown
   const shutdown = async () => {
-    console.log('\n[antigravity-script-menu] Shutting down daemon...');
+    console.log('\n[scriptdeck] Shutting down daemon...');
     packageWatcher.stopWatching();
     cdpBridge.disconnect();
     await processManager.stopAll();
@@ -110,6 +110,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('[antigravity-script-menu] Fatal error:', err);
+  console.error('[scriptdeck] Fatal error:', err);
   process.exit(1);
 });

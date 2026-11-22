@@ -209,7 +209,7 @@ test('ScriptRunnerServer: manages favorites via REST API and enriches /api/scrip
     processManager: procMgr,
     notificationService: notif,
     favoritesStore: favStore,
-    port: 58888
+    port: 58889
   });
 
   const port = await server.start();

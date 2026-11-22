@@ -1,5 +1,5 @@
 {
-  "name": "antigravity-plugin-script-menu",
+  "name": "@scriptdeck/antigravity",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -9,6 +9,6 @@
     "lint": "node -e \"console.log('Lint antigravity passed')\""
   },
   "dependencies": {
-    "@script-menu/shared": "workspace:*"
+    "@scriptdeck/shared": "workspace:*"
   }
 }

@@ -14,13 +14,13 @@ importers:
 
   apps/antigravity:
     dependencies:
-      '@script-menu/shared':
+      '@scriptdeck/shared':
         specifier: workspace:*
         version: link:../../packages/shared
 
   apps/core:
     dependencies:
-      '@script-menu/shared':
+      '@scriptdeck/shared':
         specifier: workspace:*
         version: link:../../packages/shared
       ws:

@@ -33,7 +33,7 @@ export function getDefaultStorageFilePath() {
   const home = os.homedir();
   const sidecarDir = process.env.SIDECAR_DATA_DIR
     ? path.join(process.env.SIDECAR_DATA_DIR, 'data')
-    : path.join(home, '.gemini', 'antigravity', 'sidecar_data', 'antigravity-script-menu', 'data');
+    : path.join(home, '.gemini', 'antigravity', 'sidecar_data', 'scriptdeck', 'data');
 
   return path.join(sidecarDir, 'favorites.json');
 }
@@ -50,11 +50,21 @@ export class FavoritesStore {
 
   /**
    * Loads favorites from disk. Silently recovers from missing or corrupted files.
+   * Checks legacy path as fallback for seamless migration.
    */
   load() {
     this.data.clear();
     try {
-      if (fs.existsSync(this.filePath)) {
+      let targetFile = this.filePath;
+      if (!fs.existsSync(targetFile)) {
+        const home = os.homedir();
+        const legacyFile = path.join(home, '.gemini', 'antigravity', 'sidecar_data', 'antigravity-script-menu', 'data', 'favorites.json');
+        if (fs.existsSync(legacyFile)) {
+          targetFile = legacyFile;
+        }
+      }
+
+      if (fs.existsSync(targetFile)) {
         const raw = fs.readFileSync(this.filePath, 'utf8');
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed.projects === 'object' && parsed.projects !== null) {

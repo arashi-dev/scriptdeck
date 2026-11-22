@@ -1,5 +1,5 @@
 {
-  "name": "core-script-menu",
+  "name": "@scriptdeck/core",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -11,7 +11,7 @@
     "build": "node -e \"console.log('Build completed')\""
   },
   "dependencies": {
-    "@script-menu/shared": "workspace:*",
+    "@scriptdeck/shared": "workspace:*",
     "ws": "^8.18.0"
   }
 }

@@ -1,8 +1,8 @@
 {
-  "name": "antigravity-script-menu",
-  "displayName": "Antigravity Script Menu & Concurrent Runner",
+  "name": "scriptdeck",
+  "displayName": "ScriptDeck",
   "version": "1.0.0",
-  "description": "Automatically discovers package.json scripts, adds a quick-launch menu to the project header, runs scripts concurrently, and streams logs to the side panel.",
+  "description": "The command deck for your package scripts — discover, launch concurrently, and stream live logs directly in your workspace.",
   "logo": "assets/logo.svg",
   "author": "Antigravity Developer",
   "suggestedPrompts": [
