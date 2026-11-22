@@ -162,3 +162,54 @@ test('ProcessManager: rejects sendInput when script is unstarted or stopped', as
     mgr.sendInput('sleeper', 'hello');
   }, /is not running/);
 });
+
+test('ProcessManager: prompt hook pipeline detects interactive prompts and sendInput resets state', () => {
+  const mgr = new ProcessManager();
+  const state = mgr.getOrCreateScriptState('interactive-test', 'my-proj');
+  state.status = 'running';
+
+  const statusEvents = [];
+  mgr.on('status', (name, info, project) => {
+    statusEvents.push({ name, status: info.status, project, prompt: info.prompt });
+  });
+
+  // 1. Non-prompt output does not trigger needs_interaction
+  const normalMatched = mgr.evaluatePromptHooks('interactive-test', 'Compiling modules... 50%\n', state, 'my-proj');
+  assert.strictEqual(normalMatched, false);
+  assert.strictEqual(state.status, 'running');
+
+  // 2. Trailing question mark triggers needs_interaction
+  const qMatched = mgr.evaluatePromptHooks('interactive-test', 'Do you wish to continue? ', state, 'my-proj');
+  assert.strictEqual(qMatched, true);
+  assert.strictEqual(state.status, 'needs_interaction');
+  assert.strictEqual(statusEvents.length, 1);
+  assert.strictEqual(statusEvents[0].status, 'needs_interaction');
+
+  // 3. sendInput resets needs_interaction back to running
+  // Mock stdin
+  state.childProcess = { stdin: { writable: true, write: () => {} } };
+  state.stdin = state.childProcess.stdin;
+  mgr.sendInput('interactive-test', 'y', 'my-proj');
+  assert.strictEqual(state.status, 'running');
+  assert.strictEqual(statusEvents.length, 2);
+  assert.strictEqual(statusEvents[1].status, 'running');
+
+  // 4. Test other standard patterns: [y/N], (y/n), password:
+  state.status = 'running';
+  assert.strictEqual(mgr.evaluatePromptHooks('interactive-test', 'Overwrite target file? [y/N]', state, 'my-proj'), true);
+  assert.strictEqual(state.status, 'needs_interaction');
+
+  state.status = 'running';
+  assert.strictEqual(mgr.evaluatePromptHooks('interactive-test', 'Enter database password: ', state, 'my-proj'), true);
+  assert.strictEqual(state.status, 'needs_interaction');
+
+  state.status = 'running';
+  assert.strictEqual(mgr.evaluatePromptHooks('interactive-test', 'Are you sure (y/n)?', state, 'my-proj'), true);
+  assert.strictEqual(state.status, 'needs_interaction');
+
+  // 5. Custom hook matcher
+  mgr.addPromptHook(/Press any key to continue\.\.\./i);
+  state.status = 'running';
+  assert.strictEqual(mgr.evaluatePromptHooks('interactive-test', 'Press any key to continue...', state, 'my-proj'), true);
+  assert.strictEqual(state.status, 'needs_interaction');
+});

@@ -14,6 +14,8 @@
   document.getElementById('agy-sidepanel-logs-host')?.remove();
   document.getElementById('agy-log-drawer')?.remove();
   document.getElementById('agy-scripts-popover')?.remove();
+  document.getElementById('agy-project-status-popover')?.remove();
+  document.querySelectorAll('.agy-project-task-badge').forEach(b => b.remove());
 
   window.__AGY_SCRIPTS_LOADED__ = true;
 
@@ -391,6 +393,125 @@
       .agy-btn-stdin-send:hover {
         background: rgba(255, 255, 255, 0.1) !important;
       }
+
+      /* Project Icon Running Tasks Badge */
+      .agy-project-task-badge {
+        position: absolute;
+        bottom: -3px;
+        right: -4px;
+        min-width: 14px;
+        height: 14px;
+        padding: 0 3px;
+        border-radius: 9999px;
+        font-size: 9px;
+        font-weight: 700;
+        line-height: 14px;
+        text-align: center;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        pointer-events: auto;
+        cursor: pointer;
+        user-select: none;
+        z-index: 10;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+        transition: transform 0.15s ease, background-color 0.2s ease;
+        font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+      }
+      .agy-project-task-badge:hover {
+        transform: scale(1.15);
+      }
+
+      /* Dynamic AGY Theme Colors */
+      .agy-badge-running {
+        background-color: var(--agy-indicator-running-bg, var(--primary, #2F71E3));
+        color: var(--agy-indicator-running-fg, var(--primary-foreground, #FFFFFF));
+        border: 1px solid var(--agy-indicator-running-border, rgba(255, 255, 255, 0.2));
+      }
+      .agy-badge-interaction {
+        background-color: var(--agy-indicator-warning-bg, var(--warning, #eab308));
+        color: var(--agy-indicator-warning-fg, #000000);
+        border: 1px solid var(--agy-indicator-warning-border, rgba(0, 0, 0, 0.2));
+      }
+      .agy-badge-error {
+        background-color: var(--agy-indicator-error-bg, var(--destructive, #ef4444));
+        color: var(--agy-indicator-error-fg, var(--destructive-foreground, #FFFFFF));
+        border: 1px solid var(--agy-indicator-error-border, rgba(255, 255, 255, 0.2));
+      }
+
+      /* Hover Status Popover */
+      #agy-project-status-popover {
+        position: fixed;
+        z-index: 99999;
+        min-width: 200px;
+        max-width: 280px;
+        background: var(--agy-bg, rgba(13, 14, 18, 0.95));
+        backdrop-filter: blur(20px);
+        -webkit-backdrop-filter: blur(20px);
+        border: 1px solid var(--agy-border, rgba(255, 255, 255, 0.1));
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+        color: var(--agy-text-main, #f3f4f6);
+        box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5), 0 0 1px 1px rgba(255, 255, 255, 0.05);
+        pointer-events: auto;
+        display: none;
+      }
+      .agy-popover-project-name {
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--foreground, #fafafa);
+        margin-bottom: 2px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .agy-popover-running-header {
+        font-size: 10px;
+        font-weight: 600;
+        color: var(--muted-foreground, #94a3b8);
+        margin-bottom: 6px;
+      }
+      .agy-popover-breakdown-row {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 11px;
+      }
+      .agy-status-item {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .agy-dot-running {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--primary, #2F71E3);
+        flex-shrink: 0;
+      }
+      .agy-dot-warning {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--warning, #eab308);
+        flex-shrink: 0;
+      }
+      .agy-dot-error {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--destructive, #ef4444);
+        flex-shrink: 0;
+      }
+      .agy-dot-finished {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #10b981;
+        flex-shrink: 0;
+      }
+
       @keyframes agy-spin {
         from { transform: rotate(0deg); }
         to { transform: rotate(360deg); }
@@ -485,6 +606,281 @@
         nameSpan.parentElement.appendChild(btn);
       }
     });
+  }
+
+  // 3.1 Project Running Tasks Indicators & Status Popover
+  const projectTasksMap = new Map();
+
+  function deriveProjectStatusSummary(tasks) {
+    const taskList = Array.isArray(tasks)
+      ? tasks
+      : (tasks && typeof tasks === 'object' ? Object.values(tasks) : []);
+
+    let healthyRunningCount = 0;
+    let interactionCount = 0;
+    let failedCount = 0;
+    let finishedCount = 0;
+
+    for (const t of taskList) {
+      if (!t) continue;
+      const status = t.status;
+      const exitCode = t.exitCode;
+
+      if (status === 'needs_interaction') {
+        interactionCount++;
+      } else if (status === 'running') {
+        healthyRunningCount++;
+      } else if (status === 'failed' || (exitCode !== null && exitCode !== undefined && exitCode !== 0)) {
+        failedCount++;
+      } else if (status === 'success' || exitCode === 0) {
+        finishedCount++;
+      }
+    }
+
+    const runningCount = healthyRunningCount + interactionCount;
+
+    let colorType = 'running';
+    if (failedCount > 0) {
+      colorType = 'error';
+    } else if (interactionCount > 0) {
+      colorType = 'interaction';
+    } else {
+      colorType = 'running';
+    }
+
+    return {
+      runningCount,
+      healthyRunningCount,
+      interactionCount,
+      failedCount,
+      finishedCount,
+      colorType,
+      isVisible: runningCount > 0
+    };
+  }
+
+  function formatStatusBreakdown(projectLabel, summary) {
+    const title = projectLabel || 'Project';
+    const runningText = `${summary.runningCount} ${summary.runningCount === 1 ? 'task' : 'tasks'} running`;
+
+    const items = [];
+    if (summary.healthyRunningCount > 0) {
+      items.push(`
+        <div class="agy-status-item">
+          <span class="agy-dot-running"></span>
+          <span style="color:var(--agy-indicator-running-bg, var(--primary, #2F71E3));">${summary.healthyRunningCount} running</span>
+        </div>
+      `);
+    }
+    if (summary.interactionCount > 0) {
+      items.push(`
+        <div class="agy-status-item">
+          <span class="agy-dot-warning"></span>
+          <span style="color:var(--agy-indicator-warning-bg, var(--warning, #eab308));">${summary.interactionCount} need interaction</span>
+        </div>
+      `);
+    }
+    if (summary.finishedCount > 0) {
+      items.push(`
+        <div class="agy-status-item">
+          <span class="agy-dot-finished"></span>
+          <span style="color:#10b981;">${summary.finishedCount} finished</span>
+        </div>
+      `);
+    }
+    if (summary.failedCount > 0) {
+      items.push(`
+        <div class="agy-status-item">
+          <span class="agy-dot-error"></span>
+          <span style="color:var(--agy-indicator-error-bg, var(--destructive, #ef4444));">${summary.failedCount} failed</span>
+        </div>
+      `);
+    }
+
+    return `
+      <div class="agy-popover-project-name">${escapeHtml(title)}</div>
+      <div class="agy-popover-running-header">${runningText}</div>
+      <div class="agy-popover-breakdown-row">
+        ${items.join('')}
+      </div>
+    `;
+  }
+
+  let activeStatusPopoverEl = null;
+  let statusPopoverHideTimer = null;
+
+  function getOrCreateStatusPopover() {
+    let pop = document.getElementById('agy-project-status-popover');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'agy-project-status-popover';
+      document.body.appendChild(pop);
+
+      pop.addEventListener('mouseenter', () => {
+        if (statusPopoverHideTimer) {
+          clearTimeout(statusPopoverHideTimer);
+          statusPopoverHideTimer = null;
+        }
+      });
+
+      pop.addEventListener('mouseleave', () => {
+        hideStatusPopover(pop);
+      });
+    }
+    return pop;
+  }
+
+  function showStatusPopover(popoverEl, anchorEl, projectLabel, summary) {
+    if (!popoverEl || !anchorEl) return;
+    if (statusPopoverHideTimer) {
+      clearTimeout(statusPopoverHideTimer);
+      statusPopoverHideTimer = null;
+    }
+
+    popoverEl.innerHTML = formatStatusBreakdown(projectLabel, summary);
+    popoverEl.style.display = 'block';
+
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const vWidth = window.innerWidth || 1024;
+    const vHeight = window.innerHeight || 768;
+    const popWidth = 220;
+    const popHeight = 110;
+
+    let left = anchorRect.right + 8;
+    if (left + popWidth > vWidth - 10) {
+      left = Math.max(10, anchorRect.left - popWidth - 8);
+    }
+    let top = anchorRect.top - 4;
+    if (top + popHeight > vHeight - 10) {
+      top = Math.max(10, vHeight - popHeight - 10);
+    }
+
+    popoverEl.style.top = `${Math.round(top)}px`;
+    popoverEl.style.left = `${Math.round(left)}px`;
+    activeStatusPopoverEl = popoverEl;
+  }
+
+  function hideStatusPopover(popoverEl, delayMs = 120) {
+    if (!popoverEl) popoverEl = activeStatusPopoverEl;
+    if (!popoverEl) return;
+
+    if (delayMs > 0) {
+      if (statusPopoverHideTimer) clearTimeout(statusPopoverHideTimer);
+      statusPopoverHideTimer = setTimeout(() => {
+        popoverEl.style.display = 'none';
+        statusPopoverHideTimer = null;
+      }, delayMs);
+    } else {
+      popoverEl.style.display = 'none';
+    }
+  }
+
+  function createOrUpdateProjectBadge(headerElement, projectLabel, summary) {
+    const iconContainer =
+      headerElement.querySelector('.relative.inline-flex') ||
+      headerElement.querySelector('[class*="relative"][class*="inline-flex"]') ||
+      headerElement.querySelector('svg')?.parentElement;
+
+    if (!iconContainer) return null;
+
+    if (!iconContainer.style.position && window.getComputedStyle(iconContainer).position === 'static') {
+      iconContainer.style.position = 'relative';
+    }
+
+    let badge = iconContainer.querySelector('.agy-project-task-badge');
+
+    if (!summary || !summary.isVisible) {
+      if (badge && badge.style.display !== 'none') {
+        badge.style.display = 'none';
+      }
+      return null;
+    }
+
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'agy-project-task-badge';
+      iconContainer.appendChild(badge);
+
+      badge.addEventListener('mouseenter', (e) => {
+        e.stopPropagation();
+        const popover = getOrCreateStatusPopover();
+        const curSummary = badge.__currentSummary__ || summary;
+        showStatusPopover(popover, badge, projectLabel, curSummary);
+      });
+
+      badge.addEventListener('mouseleave', () => {
+        const popover = getOrCreateStatusPopover();
+        hideStatusPopover(popover);
+      });
+    }
+
+    badge.__currentSummary__ = summary;
+
+    const projAttr = projectLabel || '';
+    if (badge.getAttribute('data-project') !== projAttr) {
+      badge.setAttribute('data-project', projAttr);
+    }
+
+    const ariaLabel = `${summary.runningCount} tasks running`;
+    if (badge.getAttribute('aria-label') !== ariaLabel) {
+      badge.setAttribute('aria-label', ariaLabel);
+    }
+
+    const countStr = String(summary.runningCount);
+    if (badge.textContent !== countStr) {
+      badge.textContent = countStr;
+    }
+
+    if (badge.style.display !== 'inline-flex') {
+      badge.style.display = 'inline-flex';
+    }
+
+    const nextClassName = `agy-project-task-badge agy-badge-${summary.colorType}`;
+    if (badge.className !== nextClassName) {
+      badge.className = nextClassName;
+    }
+
+    return badge;
+  }
+
+  function mountProjectIndicators() {
+    const headers = document.querySelectorAll('[data-testid="project-header"]');
+    headers.forEach((header) => {
+      const projectLabel =
+        header.getAttribute('data-project-label') ||
+        header.querySelector('span.truncate')?.textContent?.trim() ||
+        '';
+
+      const tasksMap = projectTasksMap.get(projectLabel);
+      const tasks = tasksMap ? Array.from(tasksMap.values()) : [];
+      const summary = deriveProjectStatusSummary(tasks);
+      createOrUpdateProjectBadge(header, projectLabel, summary);
+    });
+  }
+
+  let mountRafId = null;
+  function scheduleSidebarMount() {
+    if (mountRafId !== null) return;
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn => setTimeout(fn, 16));
+    mountRafId = raf(() => {
+      mountRafId = null;
+      mountTriggerButtons();
+      mountProjectIndicators();
+    });
+  }
+
+  function updateProjectTaskStatus(scriptName, project, statusInfo) {
+    const projKey = project || '__default__';
+    if (!projectTasksMap.has(projKey)) {
+      projectTasksMap.set(projKey, new Map());
+    }
+    const map = projectTasksMap.get(projKey);
+    map.set(scriptName, {
+      name: scriptName,
+      project: projKey,
+      ...statusInfo
+    });
+    scheduleSidebarMount();
   }
 
   // 4. Create and Render Popover Menu
@@ -765,6 +1161,21 @@
       const data = await res.json();
       scriptsList = data.scripts || [];
       packageManager = data.packageManager?.name || 'npm';
+      if (Array.isArray(scriptsList)) {
+        const projKey = activeProject || '__default__';
+        if (!projectTasksMap.has(projKey)) {
+          projectTasksMap.set(projKey, new Map());
+        }
+        const map = projectTasksMap.get(projKey);
+        for (const s of scriptsList) {
+          map.set(s.name, {
+            name: s.name,
+            project: projKey,
+            ...s
+          });
+        }
+        scheduleSidebarMount();
+      }
       renderPopoverContent();
       migrateLegacyLocalStorageFavorites();
     } catch (err) {
@@ -1338,6 +1749,7 @@
               if (isMenuOpen) renderPopoverContent();
             }
             tabManager.updateStatus(data.scriptName, data.project, data.statusInfo);
+            updateProjectTaskStatus(data.scriptName, data.project, data.statusInfo);
           } else if (data.type === 'scripts_changed') {
             if (isMenuOpen) fetchScriptsAndRender();
           } else if (data.type === 'favorites_changed') {
@@ -1449,19 +1861,40 @@
     refresh: fetchScriptsAndRender,
     resolveOrStartDaemon,
     updateDaemonPort,
-    computePopoverPlacement
+    computePopoverPlacement,
+    mountProjectIndicators,
+    deriveProjectStatusSummary,
+    projectTasksMap
   };
 
   // 8. Lifecycle & Observers
   injectStyles();
   mountTriggerButtons();
+  mountProjectIndicators();
   connectWebSocket();
 
-  // Watch for sidebar DOM updates to mount buttons as project list updates
+  // Watch for sidebar DOM updates to mount buttons and indicators as project list updates
+  const getSidebarTarget = () =>
+    document.querySelector('[data-testid="conversation-list-sidebar"]') ||
+    document.querySelector('[data-testid="sidebar-split"]') ||
+    document.body;
+
+  let currentObservedTarget = getSidebarTarget();
   const observer = new MutationObserver(() => {
-    mountTriggerButtons();
+    // If initially observing document.body, migrate to specific sidebar container when available
+    if (currentObservedTarget === document.body) {
+      const specificSidebar =
+        document.querySelector('[data-testid="conversation-list-sidebar"]') ||
+        document.querySelector('[data-testid="sidebar-split"]');
+      if (specificSidebar) {
+        observer.disconnect();
+        currentObservedTarget = specificSidebar;
+        observer.observe(currentObservedTarget, { childList: true, subtree: true });
+      }
+    }
+    scheduleSidebarMount();
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  observer.observe(currentObservedTarget, { childList: true, subtree: true });
   window.__AGY_SCRIPTS_OBSERVER__ = observer;
 
   // Global document click listener to close popover when clicking outside

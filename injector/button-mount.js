@@ -1,3 +1,11 @@
+export {
+  deriveProjectStatusSummary,
+  formatStatusBreakdown,
+  createOrUpdateProjectBadge,
+  mountProjectIndicators,
+  getIndicatorStyles
+} from './project-indicator.js';
+
 /**
  * Injects scripts action buttons into the native hover action container next to
  * all project headers in Antigravity 2.0 sidebar.

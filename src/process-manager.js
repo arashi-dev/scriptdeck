@@ -42,6 +42,56 @@ export class ProcessManager extends EventEmitter {
     super();
     this.workspaceDir = workspaceDir;
     this.scripts = new Map(); // scriptKey -> ScriptState
+    this.promptHooks = [
+      /(?:\?|\[[yY]\/[nN]\]|\([yY]\/[nN]\)|password:|confirm:|select:|choose:)\s*$/i
+    ];
+  }
+
+  /**
+   * Registers a custom prompt hook (regex or function (text, state) => boolean).
+   */
+  addPromptHook(matcher) {
+    if (typeof matcher === 'function' || matcher instanceof RegExp) {
+      this.promptHooks.push(matcher);
+    }
+  }
+
+  /**
+   * Evaluates text chunk against prompt hooks and updates state to 'needs_interaction'.
+   */
+  evaluatePromptHooks(scriptName, chunkText, state, project = null) {
+    if (!state || state.status !== 'running') return false;
+    const clean = chunkText.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '').trimEnd();
+    if (!clean) return false;
+
+    let matched = false;
+    for (const hook of this.promptHooks) {
+      if (typeof hook === 'function') {
+        if (hook(clean, state)) {
+          matched = true;
+          break;
+        }
+      } else if (hook instanceof RegExp) {
+        if (hook.test(clean)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+
+    if (matched) {
+      state.status = 'needs_interaction';
+      state.lastPrompt = clean;
+      this.emit('status', scriptName, {
+        name: scriptName,
+        project,
+        status: 'needs_interaction',
+        startedAt: state.startedAt,
+        prompt: clean
+      }, project);
+      return true;
+    }
+    return false;
   }
 
   getScriptKey(scriptName, project = null) {
@@ -86,7 +136,8 @@ export class ProcessManager extends EventEmitter {
         }
       }
 
-      const duration = state.status === 'running' && state.startedAt
+      const isRunning = (state.status === 'running' || state.status === 'needs_interaction');
+      const duration = isRunning && state.startedAt
         ? Date.now() - state.startedAt
         : state.durationMs;
 
@@ -98,7 +149,8 @@ export class ProcessManager extends EventEmitter {
         startedAt: state.startedAt,
         endedAt: state.endedAt,
         durationMs: duration,
-        exitCode: state.exitCode
+        exitCode: state.exitCode,
+        prompt: state.lastPrompt || null
       };
 
       if (project) {
@@ -122,7 +174,7 @@ export class ProcessManager extends EventEmitter {
     const state = this.getOrCreateScriptState(scriptName, project);
 
     // If already running, do not re-spawn
-    if (state.status === 'running' && state.childProcess) {
+    if ((state.status === 'running' || state.status === 'needs_interaction') && state.childProcess) {
       return state;
     }
 
@@ -171,12 +223,14 @@ export class ProcessManager extends EventEmitter {
         const text = chunk.toString();
         const entry = state.logBuffer.append(text, 'stdout');
         this.emit('log', scriptName, entry, project);
+        this.evaluatePromptHooks(scriptName, text, state, project);
       });
 
       child.stderr.on('data', (chunk) => {
         const text = chunk.toString();
         const entry = state.logBuffer.append(text, 'stderr');
         this.emit('log', scriptName, entry, project);
+        this.evaluatePromptHooks(scriptName, text, state, project);
       });
 
       child.on('error', (err) => {
@@ -242,7 +296,7 @@ export class ProcessManager extends EventEmitter {
     const key = this.getScriptKey(scriptName, project);
     const state = this.scripts.get(key) || this.scripts.get(scriptName);
 
-    if (!state || state.status !== 'running' || !state.childProcess) {
+    if (!state || (state.status !== 'running' && state.status !== 'needs_interaction') || !state.childProcess) {
       throw new Error(`Cannot send input: script '${scriptName}' is not running`);
     }
 
@@ -253,6 +307,16 @@ export class ProcessManager extends EventEmitter {
 
     const formattedData = data.endsWith('\n') ? data : `${data}\n`;
     stdin.write(formattedData, 'utf-8');
+
+    if (state.status === 'needs_interaction') {
+      state.status = 'running';
+      this.emit('status', scriptName, {
+        name: scriptName,
+        project,
+        status: 'running',
+        startedAt: state.startedAt
+      }, project);
+    }
 
     const inputEvent = {
       text: formattedData,
@@ -274,7 +338,7 @@ export class ProcessManager extends EventEmitter {
   stopScript(scriptName, project = null) {
     const key = this.getScriptKey(scriptName, project);
     const state = this.scripts.get(key) || this.scripts.get(scriptName);
-    if (!state || state.status !== 'running' || !state.pid) {
+    if (!state || (state.status !== 'running' && state.status !== 'needs_interaction') || !state.pid) {
       return Promise.resolve(false);
     }
 
@@ -333,7 +397,7 @@ export class ProcessManager extends EventEmitter {
   async stopAll() {
     const promises = [];
     for (const [key, state] of this.scripts.entries()) {
-      if (state.status === 'running') {
+      if (state.status === 'running' || state.status === 'needs_interaction') {
         promises.push(this.stopScript(state.name, state.project));
       }
     }

@@ -144,7 +144,8 @@ export class ScriptRunnerServer {
             durationMs: statuses[name]?.durationMs || null,
             exitCode: statuses[name]?.exitCode ?? null,
             pid: statuses[name]?.pid || null,
-            isFavorite: favorites.has(name)
+            isFavorite: favorites.has(name),
+            prompt: statuses[name]?.prompt || null
           }));
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -389,6 +390,21 @@ export class ScriptRunnerServer {
       // WebSocket setup
       this.wss = new WebSocketServer({ server: this.httpServer, path: '/api/stream' });
       this.wss.on('connection', (ws) => {
+        // Send initial active script statuses to newly connected client
+        try {
+          const activeStatuses = this.processManager.getAllScriptStatuses();
+          for (const [key, info] of Object.entries(activeStatuses)) {
+            if (info.status === 'running' || info.status === 'needs_interaction' || info.status === 'failed') {
+              ws.send(JSON.stringify({
+                type: 'status',
+                scriptName: info.name,
+                project: info.project,
+                statusInfo: info
+              }));
+            }
+          }
+        } catch {}
+
         ws.on('message', (msg) => {
           try {
             const data = JSON.parse(msg.toString());

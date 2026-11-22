@@ -286,3 +286,67 @@ test('ScriptRunnerServer: manages favorites via REST API and enriches /api/scrip
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('ScriptRunnerServer: broadcasts needs_interaction status over WebSocket and includes in /api/scripts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-srv-test-'));
+  const pkgJsonPath = path.join(tmpDir, 'package.json');
+  fs.writeFileSync(pkgJsonPath, JSON.stringify({
+    name: 'prompt-test-project',
+    scripts: {
+      'interactive-cli': 'node index.js'
+    }
+  }));
+
+  const pkgWatcher = new PackageWatcher(tmpDir);
+  pkgWatcher.readPackageJson();
+
+  const procMgr = new ProcessManager(tmpDir);
+  const notif = new NotificationService();
+
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    port: 57890
+  });
+
+  const port = await server.start();
+  assert.ok(port >= 57890);
+
+  const wsMessages = [];
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/api/stream`);
+  await new Promise(resolve => ws.on('open', resolve));
+  ws.on('message', data => {
+    try { wsMessages.push(JSON.parse(data.toString())); } catch {}
+  });
+
+  try {
+    // Simulate script transition to needs_interaction
+    const state = procMgr.getOrCreateScriptState('interactive-cli', 'prompt-test-project');
+    state.status = 'running';
+    procMgr.evaluatePromptHooks('interactive-cli', 'Confirm deploy? [y/N] ', state, 'prompt-test-project');
+
+    // Wait for WS message
+    await new Promise(r => setTimeout(r, 100));
+
+    const statusMsg = wsMessages.find(m => m.type === 'status' && m.scriptName === 'interactive-cli');
+    assert.ok(statusMsg, 'should have received WS status message');
+    assert.strictEqual(statusMsg.statusInfo.status, 'needs_interaction');
+    assert.strictEqual(statusMsg.project, 'prompt-test-project');
+
+    // Check GET /api/scripts
+    const res = await fetch(`http://127.0.0.1:${port}/api/scripts?project=prompt-test-project`);
+    const data = await res.json();
+    const cliItem = data.scripts.find(s => s.name === 'interactive-cli');
+    assert.ok(cliItem);
+    assert.strictEqual(cliItem.status, 'needs_interaction');
+    assert.strictEqual(cliItem.prompt, 'Confirm deploy? [y/N]');
+
+    ws.close();
+    await new Promise(r => ws.on('close', r));
+  } finally {
+    pkgWatcher.stopWatching();
+    await server.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
