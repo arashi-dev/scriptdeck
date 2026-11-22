@@ -4,15 +4,17 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ProjectResolver } from './project-resolver.js';
+import { FavoritesStore } from './favorites-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export class ScriptRunnerServer {
-  constructor({ packageWatcher, processManager, notificationService, projectResolver = null, port = 54321 }) {
+  constructor({ packageWatcher, processManager, notificationService, projectResolver = null, favoritesStore = null, port = 54321 }) {
     this.packageWatcher = packageWatcher;
     this.processManager = processManager;
     this.notificationService = notificationService;
     this.projectResolver = projectResolver || new ProjectResolver(packageWatcher.workspaceDir);
+    this.favoritesStore = favoritesStore || new FavoritesStore();
     this.desiredPort = port;
     this.actualPort = null;
     this.httpServer = null;
@@ -133,6 +135,7 @@ export class ScriptRunnerServer {
           const scripts = pkgData.scripts;
           const pm = pkgData.packageManager;
           const statuses = this.processManager.getAllScriptStatuses(projectParam);
+          const favorites = this.favoritesStore.getFavorites(projectParam, targetDir);
 
           const list = Object.entries(scripts).map(([name, command]) => ({
             name,
@@ -140,7 +143,8 @@ export class ScriptRunnerServer {
             status: statuses[name]?.status || 'idle',
             durationMs: statuses[name]?.durationMs || null,
             exitCode: statuses[name]?.exitCode ?? null,
-            pid: statuses[name]?.pid || null
+            pid: statuses[name]?.pid || null,
+            isFavorite: favorites.has(name)
           }));
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -150,6 +154,103 @@ export class ScriptRunnerServer {
             packageManager: pm,
             scripts: list
           }));
+          return;
+        }
+
+        // REST API: Get favorites list (with optional ?project=)
+        if (url.pathname === '/api/favorites' && req.method === 'GET') {
+          const targetDir = resolveTargetDir();
+          const favorites = this.favoritesStore.getFavorites(projectParam, targetDir);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            project: projectParam,
+            dir: targetDir,
+            favorites: Array.from(favorites)
+          }));
+          return;
+        }
+
+        // REST API: Batch set favorites (with optional ?project=)
+        if (url.pathname === '/api/favorites' && req.method === 'POST') {
+          const targetDir = resolveTargetDir();
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', () => {
+            let scriptsArr = [];
+            try {
+              const parsed = JSON.parse(body);
+              if (Array.isArray(parsed.favorites)) {
+                scriptsArr = parsed.favorites;
+              } else if (Array.isArray(parsed)) {
+                scriptsArr = parsed;
+              }
+            } catch {}
+
+            const updated = this.favoritesStore.setFavorites(scriptsArr, projectParam, targetDir);
+
+            this.broadcast({
+              type: 'favorites_changed',
+              project: projectParam,
+              dir: targetDir,
+              favorites: updated
+            });
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              project: projectParam,
+              dir: targetDir,
+              favorites: updated
+            }));
+          });
+          return;
+        }
+
+        // REST API: Toggle or set favorite for a script
+        const favMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/favorite$/);
+        if (favMatch && req.method === 'POST') {
+          const scriptName = decodeURIComponent(favMatch[1]);
+          const targetDir = resolveTargetDir();
+
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', () => {
+            let explicitIsFav = null;
+            if (body && body.trim()) {
+              try {
+                const parsed = JSON.parse(body);
+                if (typeof parsed.isFavorite === 'boolean') {
+                  explicitIsFav = parsed.isFavorite;
+                }
+              } catch {}
+            }
+
+            let result;
+            if (explicitIsFav !== null) {
+              result = this.favoritesStore.setFavorite(scriptName, explicitIsFav, projectParam, targetDir);
+            } else {
+              result = this.favoritesStore.toggleFavorite(scriptName, projectParam, targetDir);
+            }
+
+            this.broadcast({
+              type: 'favorites_changed',
+              project: projectParam,
+              dir: targetDir,
+              scriptName,
+              isFavorite: result.isFavorite,
+              favorites: result.favorites
+            });
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              script: scriptName,
+              project: projectParam,
+              dir: targetDir,
+              isFavorite: result.isFavorite,
+              favorites: result.favorites
+            }));
+          });
           return;
         }
 
@@ -339,6 +440,9 @@ export class ScriptRunnerServer {
   stop() {
     return new Promise((resolve) => {
       if (this.wss) {
+        for (const client of this.wss.clients) {
+          try { client.terminate(); } catch {}
+        }
         this.wss.close();
       }
       if (this.httpServer) {

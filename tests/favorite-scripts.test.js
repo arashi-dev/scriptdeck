@@ -5,6 +5,8 @@ import {
   loadFavorites,
   saveFavorites,
   toggleFavorite,
+  toggleFavoriteRemote,
+  migrateLegacyFavorites,
   sortScriptsWithFavorites,
   STORAGE_PREFIX
 } from '../injector/favorites.js';
@@ -228,4 +230,82 @@ test('renderPopover: clicking toggle-fav invokes onToggleFavorite callback', () 
   buttons[0].handler({ stopPropagation() {} });
   assert.strictEqual(clickedName, 'test');
   assert.strictEqual(clickedProject, 'projX');
+});
+
+test('sortScriptsWithFavorites: respects item.isFavorite without explicit Set', () => {
+  const scripts = [
+    { name: 'test', isFavorite: false },
+    { name: 'build', isFavorite: true },
+    { name: 'clean', isFavorite: false },
+    { name: 'start', isFavorite: true }
+  ];
+
+  const sorted = sortScriptsWithFavorites(scripts);
+  const names = sorted.map(s => s.name);
+  assert.deepStrictEqual(names, [
+    'build',
+    'start',
+    'clean',
+    'test'
+  ]);
+});
+
+test('renderPopover: renders scripts with daemon isFavorite flag', () => {
+  let capturedHtml = '';
+  const popoverEl = {
+    get innerHTML() { return capturedHtml; },
+    set innerHTML(val) { capturedHtml = val; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; }
+  };
+
+  renderPopover(popoverEl, {
+    scripts: [
+      { name: 'test', isFavorite: false },
+      { name: 'watch', isFavorite: true }
+    ],
+    project: 'daemon-proj'
+  });
+
+  const watchIdx = capturedHtml.indexOf('data-script="watch"');
+  const testIdx = capturedHtml.indexOf('data-script="test"');
+  assert.ok(watchIdx < testIdx, 'daemon favorite "watch" must appear before "test"');
+  assert.ok(capturedHtml.includes('agy-star-btn favorited'));
+});
+
+test('migrateLegacyFavorites: reads legacy storage, posts to daemon API, and cleans up', async () => {
+  const mockStorage = new MockStorage({
+    [`${STORAGE_PREFIX}legacy-proj`]: JSON.stringify(['build', 'deploy'])
+  });
+
+  let postedUrl = null;
+  let postedBody = null;
+
+  globalThis.fetch = async (url, opts) => {
+    postedUrl = url;
+    postedBody = JSON.parse(opts.body);
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+
+  await migrateLegacyFavorites('legacy-proj', 'http://127.0.0.1:54321', mockStorage);
+
+  assert.strictEqual(postedUrl, 'http://127.0.0.1:54321/api/favorites?project=legacy-proj');
+  assert.deepStrictEqual(postedBody.favorites, ['build', 'deploy']);
+  assert.strictEqual(mockStorage.getItem(`${STORAGE_PREFIX}legacy-proj`), null);
+});
+
+test('toggleFavoriteRemote: posts to daemon toggle endpoint', async () => {
+  let requestedUrl = null;
+
+  globalThis.fetch = async (url) => {
+    requestedUrl = url;
+    return {
+      ok: true,
+      json: async () => ({ ok: true, script: 'dev', isFavorite: true })
+    };
+  };
+
+  const res = await toggleFavoriteRemote('dev', 'my-proj', 'http://127.0.0.1:54321');
+  assert.strictEqual(requestedUrl, 'http://127.0.0.1:54321/api/scripts/dev/favorite?project=my-proj');
+  assert.strictEqual(res.isFavorite, true);
 });

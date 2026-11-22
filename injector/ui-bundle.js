@@ -88,10 +88,10 @@
 
   function sortScriptsWithFavorites(scripts, favoritesSet) {
     if (!Array.isArray(scripts)) return [];
-    const favs = favoritesSet instanceof Set ? favoritesSet : new Set(favoritesSet || []);
+    const favs = favoritesSet instanceof Set ? favoritesSet : (favoritesSet ? new Set(favoritesSet) : null);
     return [...scripts].sort((a, b) => {
-      const aFav = favs.has(a.name);
-      const bFav = favs.has(b.name);
+      const aFav = favs ? favs.has(a.name) : Boolean(a.isFavorite);
+      const bFav = favs ? favs.has(b.name) : Boolean(b.isFavorite);
       if (aFav !== bFav) {
         return aFav ? -1 : 1;
       }
@@ -682,6 +682,38 @@
     `;
   }
 
+  async function migrateLegacyLocalStorageFavorites() {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      const base = getApiBase();
+      const keysToMigrate = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k && k.startsWith(FAVORITES_STORAGE_PREFIX)) {
+          keysToMigrate.push(k);
+        }
+      }
+
+      for (const k of keysToMigrate) {
+        const raw = window.localStorage.getItem(k);
+        const projKey = k.slice(FAVORITES_STORAGE_PREFIX.length);
+        const proj = projKey === '__default__' ? null : projKey;
+        if (raw) {
+          const arr = JSON.parse(raw);
+          if (Array.isArray(arr) && arr.length > 0) {
+            const projParam = proj ? `?project=${encodeURIComponent(proj)}` : '';
+            await fetch(`${base}/api/favorites${projParam}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ favorites: arr })
+            });
+          }
+        }
+        window.localStorage.removeItem(k);
+      }
+    } catch {}
+  }
+
   async function fetchScriptsAndRender(isRetryAfterResolve = false) {
     try {
       const base = getApiBase();
@@ -697,6 +729,7 @@
       scriptsList = data.scripts || [];
       packageManager = data.packageManager?.name || 'npm';
       renderPopoverContent();
+      migrateLegacyLocalStorageFavorites();
     } catch (err) {
       if (!isRetryAfterResolve) {
         const resolved = await resolveOrStartDaemon();
@@ -726,10 +759,13 @@
       itemsHtml = `<div style="padding: 18px; text-align: center; color: var(--agy-text-muted, #94a3b8); font-size: 12px;">No scripts found in package.json</div>`;
     } else {
       const favorites = loadFavorites(activeProject);
+      for (const s of scriptsList) {
+        if (s.isFavorite) favorites.add(s.name);
+      }
       const sortedScripts = sortScriptsWithFavorites(scriptsList, favorites);
       itemsHtml = sortedScripts.map(s => {
         const isRunning = s.status === 'running';
-        const isFav = favorites.has(s.name);
+        const isFav = favorites.has(s.name) || Boolean(s.isFavorite);
         const timerText = isRunning && s.durationMs ? ` (${Math.round(s.durationMs / 1000)}s)` : '';
         const projAttr = activeProject ? encodeURIComponent(activeProject) : '';
         return `
@@ -1267,6 +1303,20 @@
             tabManager.updateStatus(data.scriptName, data.project, data.statusInfo);
           } else if (data.type === 'scripts_changed') {
             if (isMenuOpen) fetchScriptsAndRender();
+          } else if (data.type === 'favorites_changed') {
+            const matchesProject = !data.project || !activeProject || data.project === activeProject;
+            if (matchesProject) {
+              if (data.favorites && Array.isArray(data.favorites)) {
+                const favSet = new Set(data.favorites);
+                for (const s of scriptsList) {
+                  s.isFavorite = favSet.has(s.name);
+                }
+              } else if (data.scriptName && typeof data.isFavorite === 'boolean') {
+                const item = scriptsList.find(s => s.name === data.scriptName);
+                if (item) item.isFavorite = data.isFavorite;
+              }
+              if (isMenuOpen) renderPopoverContent();
+            }
           }
         } catch {}
       };
@@ -1324,13 +1374,40 @@
         tabManager.closeTab(tabManager.activeTabKey);
       }
     },
-    toggleFavorite: (name, project, event) => {
+    toggleFavorite: async (name, project, event) => {
       if (event && typeof event.stopPropagation === 'function') {
         event.stopPropagation();
       }
       const proj = project ? decodeURIComponent(project) : activeProject;
-      toggleScriptFavorite(name, proj);
+
+      // 1. Optimistic local update
+      const item = scriptsList.find(s => s.name === name);
+      const nextIsFav = item ? !item.isFavorite : true;
+      if (item) {
+        item.isFavorite = nextIsFav;
+      }
+      const localResult = toggleScriptFavorite(name, proj);
       renderPopoverContent();
+
+      // 2. Dispatch to daemon REST API
+      try {
+        const base = getApiBase();
+        const projParam = proj ? `?project=${encodeURIComponent(proj)}` : '';
+        const url = `${base}/api/scripts/${encodeURIComponent(name)}/favorite${projParam}`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ isFavorite: item ? item.isFavorite : localResult.isFavorite })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (item && typeof data.isFavorite === 'boolean') {
+            item.isFavorite = data.isFavorite;
+          }
+        }
+      } catch (err) {
+        console.warn('[antigravity-script-menu] Failed to persist favorite to daemon:', err);
+      }
     },
     refresh: fetchScriptsAndRender,
     resolveOrStartDaemon,

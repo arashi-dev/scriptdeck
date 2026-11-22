@@ -19,6 +19,11 @@ export function renderPopover(popoverEl, {
   const displayTitle = project ? `Scripts (${project})` : 'Package Scripts';
 
   const favorites = loadFavorites(project, storage);
+  if (Array.isArray(scripts)) {
+    for (const s of scripts) {
+      if (s.isFavorite) favorites.add(s.name);
+    }
+  }
   const sortedScripts = sortScriptsWithFavorites(scripts || [], favorites);
 
   let itemsHtml = '';

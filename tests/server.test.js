@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import WebSocket from 'ws';
@@ -7,6 +9,7 @@ import { PackageWatcher } from '../src/package-watcher.js';
 import { ProcessManager } from '../src/process-manager.js';
 import { NotificationService } from '../src/notification-service.js';
 import { ScriptRunnerServer } from '../src/server.js';
+import { FavoritesStore } from '../src/favorites-store.js';
 
 test('NotificationService: suppresses notification only when actively viewing', () => {
   const notif = new NotificationService();
@@ -65,6 +68,7 @@ test('ScriptRunnerServer: exposes REST API for scripts and logs', async () => {
     assert.strictEqual(notif.activeViewedScript, 'build');
     assert.strictEqual(notif.isWindowFocused, true);
   } finally {
+    pkgWatcher.stopWatching();
     await server.stop();
   }
 });
@@ -184,6 +188,101 @@ test('ScriptRunnerServer: handles stdin input via REST API and WebSocket', async
 
     ws.close();
   } finally {
+    pkgWatcher.stopWatching();
     await server.stop();
+  }
+});
+
+test('ScriptRunnerServer: manages favorites via REST API and enriches /api/scripts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-server-fav-test-'));
+  const testFile = path.join(tmpDir, 'favorites.json');
+  const favStore = new FavoritesStore(testFile);
+
+  const pkgWatcher = new PackageWatcher();
+  pkgWatcher.readPackageJson();
+
+  const procMgr = new ProcessManager();
+  const notif = new NotificationService();
+
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    favoritesStore: favStore,
+    port: 58888
+  });
+
+  const port = await server.start();
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/api/stream`);
+  await new Promise(r => ws.on('open', r));
+
+  const wsMessages = [];
+  ws.on('message', data => {
+    try {
+      wsMessages.push(JSON.parse(data.toString()));
+    } catch {}
+  });
+
+  try {
+    // 1. Initial GET /api/scripts should have isFavorite: false
+    const res1 = await fetch(`http://127.0.0.1:${port}/api/scripts?project=demo-app`);
+    const json1 = await res1.json();
+    const buildItem1 = json1.scripts.find(s => s.name === 'build');
+    assert.ok(buildItem1);
+    assert.strictEqual(buildItem1.isFavorite, false);
+
+    // 2. Toggle 'build' favorite on
+    const toggleRes = await fetch(`http://127.0.0.1:${port}/api/scripts/build/favorite?project=demo-app`, {
+      method: 'POST'
+    });
+    assert.strictEqual(toggleRes.status, 200);
+    const toggleJson = await toggleRes.json();
+    assert.strictEqual(toggleJson.ok, true);
+    assert.strictEqual(toggleJson.script, 'build');
+    assert.strictEqual(toggleJson.isFavorite, true);
+    assert.deepStrictEqual(toggleJson.favorites, ['build']);
+
+    // 3. GET /api/scripts now reflects isFavorite: true on 'build'
+    const res2 = await fetch(`http://127.0.0.1:${port}/api/scripts?project=demo-app`);
+    const json2 = await res2.json();
+    const buildItem2 = json2.scripts.find(s => s.name === 'build');
+    assert.strictEqual(buildItem2.isFavorite, true);
+
+    // 4. GET /api/favorites returns favorites list
+    const favsRes = await fetch(`http://127.0.0.1:${port}/api/favorites?project=demo-app`);
+    const favsJson = await favsRes.json();
+    assert.deepStrictEqual(favsJson.favorites, ['build']);
+
+    // 5. Explicitly unstar 'build' via POST body
+    const unstarRes = await fetch(`http://127.0.0.1:${port}/api/scripts/build/favorite?project=demo-app`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isFavorite: false })
+    });
+    const unstarJson = await unstarRes.json();
+    assert.strictEqual(unstarJson.isFavorite, false);
+    assert.deepStrictEqual(unstarJson.favorites, []);
+
+    // 6. Batch update favorites via POST /api/favorites
+    const batchRes = await fetch(`http://127.0.0.1:${port}/api/favorites?project=demo-app`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ favorites: ['test', 'lint'] })
+    });
+    const batchJson = await batchRes.json();
+    assert.strictEqual(batchJson.ok, true);
+    assert.deepStrictEqual(batchJson.favorites, ['test', 'lint']);
+
+    // Wait for WS broadcast
+    await new Promise(r => setTimeout(r, 100));
+    const favChangedMsgs = wsMessages.filter(m => m.type === 'favorites_changed');
+    assert.ok(favChangedMsgs.length >= 3);
+
+    ws.close();
+    await new Promise(r => ws.on('close', r));
+  } finally {
+    pkgWatcher.stopWatching();
+    await server.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

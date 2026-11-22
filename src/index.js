@@ -7,6 +7,7 @@ import { NotificationService } from './notification-service.js';
 import { ScriptRunnerServer } from './server.js';
 import { CdpBridge } from './cdp-bridge.js';
 import { ProjectResolver } from './project-resolver.js';
+import { FavoritesStore } from './favorites-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -37,11 +38,13 @@ async function main() {
     process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || '54321',
     10
   );
+  const favoritesStore = new FavoritesStore();
   const server = new ScriptRunnerServer({
     packageWatcher,
     processManager,
     notificationService,
     projectResolver,
+    favoritesStore,
     port: configuredPort
   });
 
