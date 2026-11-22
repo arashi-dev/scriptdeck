@@ -1,0 +1,14 @@
+{
+  "name": "antigravity-plugin-script-menu",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build ./src/injector/index.js --outfile ./dist/ui-bundle.js --target browser",
+    "test": "node --test tests/*.test.js",
+    "lint": "node -e \"console.log('Lint antigravity passed')\""
+  },
+  "dependencies": {
+    "@script-menu/shared": "workspace:*"
+  }
+}

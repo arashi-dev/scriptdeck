@@ -19,3 +19,8 @@ Thumbs.db
 
 # Scratch & temporary testing
 scratch/
+
+# Turborepo
+.turbo/
+dist/
+

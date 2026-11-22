@@ -6,7 +6,9 @@ import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const sourceDir = path.resolve(__dirname, '..');
+const monorepoRoot = path.resolve(__dirname, '..');
+const pluginDir = path.join(monorepoRoot, 'apps', 'antigravity');
+const coreDir = path.join(monorepoRoot, 'apps', 'core');
 
 const configDir = path.join(os.homedir(), '.gemini', 'config');
 const pluginsDir = path.join(configDir, 'plugins');
@@ -16,9 +18,9 @@ const targetPluginDir = path.join(pluginsDir, 'antigravity-script-menu');
 const targetSidecarDir = path.join(sidecarsDir, 'antigravity-script-menu');
 
 console.log('--- Installing Antigravity Script Menu Plugin & Daemon ---');
-console.log(`Source:  ${sourceDir}`);
-console.log(`Plugin:  ${targetPluginDir}`);
-console.log(`Sidecar: ${targetSidecarDir}`);
+console.log(`Monorepo: ${monorepoRoot}`);
+console.log(`Plugin:   ${targetPluginDir}`);
+console.log(`Sidecar:  ${targetSidecarDir}`);
 
 try {
   // 1. Ensure parent directories exist
@@ -37,7 +39,7 @@ try {
   }
 
   const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
-  fs.symlinkSync(sourceDir, targetPluginDir, symlinkType);
+  fs.symlinkSync(pluginDir, targetPluginDir, symlinkType);
   console.log('✅ Linked plugin into Antigravity plugins directory.');
 
   // 3. Provision standalone sidecar in ~/.gemini/config/sidecars
@@ -45,7 +47,7 @@ try {
     fs.mkdirSync(targetSidecarDir, { recursive: true });
   }
 
-  const entryScript = path.join(sourceDir, 'src', 'index.js').replace(/\\/g, '/');
+  const entryScript = path.join(coreDir, 'src', 'index.js').replace(/\\/g, '/');
   const sidecarConfig = {
     command: 'node',
     args: [entryScript],

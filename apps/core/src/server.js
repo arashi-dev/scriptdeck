@@ -1,0 +1,477 @@
+import http from 'http';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { WebSocketServer, WebSocket } from 'ws';
+import { ProjectResolver } from './project-resolver.js';
+import { FavoritesStore } from './favorites-store.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+export class ScriptRunnerServer {
+  constructor({ packageWatcher, processManager, notificationService, projectResolver = null, favoritesStore = null, port = 54321 }) {
+    this.packageWatcher = packageWatcher;
+    this.processManager = processManager;
+    this.notificationService = notificationService;
+    this.projectResolver = projectResolver || new ProjectResolver(packageWatcher.workspaceDir);
+    this.favoritesStore = favoritesStore || new FavoritesStore();
+    this.desiredPort = port;
+    this.actualPort = null;
+    this.httpServer = null;
+    this.wss = null;
+
+    this.setupListeners();
+  }
+
+  setupListeners() {
+    // Forward logs to WebSocket clients
+    this.processManager.on('log', (scriptName, entry, project) => {
+      this.broadcast({
+        type: 'log',
+        scriptName,
+        project,
+        entry
+      });
+    });
+
+    // Forward status changes to WebSocket clients
+    this.processManager.on('status', (scriptName, statusInfo, project) => {
+      this.broadcast({
+        type: 'status',
+        scriptName,
+        project,
+        statusInfo
+      });
+    });
+
+    // Forward stdin input echo to WebSocket clients
+    this.processManager.on('input', (scriptName, inputEvent, project) => {
+      this.broadcast({
+        type: 'input_echo',
+        scriptName,
+        project,
+        data: inputEvent.raw
+      });
+    });
+
+    // Handle process exits & trigger smart notifications
+    this.processManager.on('exit', (scriptName, exitInfo, project) => {
+      this.notificationService.notify(scriptName, { ...exitInfo, project });
+    });
+
+    // Forward package.json updates
+    this.packageWatcher.on('change', (updated, oldScripts, dir) => {
+      this.broadcast({
+        type: 'scripts_changed',
+        dir,
+        scripts: updated.scripts,
+        packageManager: updated.packageManager
+      });
+    });
+  }
+
+  /**
+   * Broadcasts JSON event to all connected WebSocket clients.
+   */
+  broadcast(msg) {
+    if (!this.wss) return;
+    const data = JSON.stringify(msg);
+    for (const client of this.wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(data);
+      }
+    }
+  }
+
+  /**
+   * Starts the HTTP & WebSocket server.
+   */
+  start() {
+    return new Promise((resolve, reject) => {
+      this.httpServer = http.createServer((req, res) => {
+        // Enable CORS for CDP injected script and Aux Pane iframe
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        const url = new URL(req.url, `http://${req.headers.host}`);
+        const projectParam = url.searchParams.get('project');
+
+        // Resolve working directory for this request
+        const resolveTargetDir = () => {
+          if (!projectParam) return this.packageWatcher.workspaceDir;
+          return this.projectResolver.resolveProject(projectParam);
+        };
+
+        // REST API: Health check
+        if ((url.pathname === '/health' || url.pathname === '/api/health') && req.method === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            status: 'ok',
+            port: this.actualPort,
+            uptime: process.uptime()
+          }));
+          return;
+        }
+
+        // REST API: Discovered projects list
+        if (url.pathname === '/api/projects' && req.method === 'GET') {
+          const projects = this.projectResolver.listProjects();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ projects }));
+          return;
+        }
+
+        // REST API: Scripts list (with optional ?project=)
+        if (url.pathname === '/api/scripts' && req.method === 'GET') {
+          const targetDir = resolveTargetDir();
+          const pkgData = this.packageWatcher.getPackageDataForDir(targetDir);
+          const scripts = pkgData.scripts;
+          const pm = pkgData.packageManager;
+          const statuses = this.processManager.getAllScriptStatuses(projectParam);
+          const favorites = this.favoritesStore.getFavorites(projectParam, targetDir);
+
+          const list = Object.entries(scripts).map(([name, command]) => ({
+            name,
+            command,
+            status: statuses[name]?.status || 'idle',
+            durationMs: statuses[name]?.durationMs || null,
+            exitCode: statuses[name]?.exitCode ?? null,
+            pid: statuses[name]?.pid || null,
+            isFavorite: favorites.has(name),
+            prompt: statuses[name]?.prompt || null
+          }));
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            project: projectParam,
+            dir: targetDir,
+            packageManager: pm,
+            scripts: list
+          }));
+          return;
+        }
+
+        // REST API: Get favorites list (with optional ?project=)
+        if (url.pathname === '/api/favorites' && req.method === 'GET') {
+          const targetDir = resolveTargetDir();
+          const favorites = this.favoritesStore.getFavorites(projectParam, targetDir);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            project: projectParam,
+            dir: targetDir,
+            favorites: Array.from(favorites)
+          }));
+          return;
+        }
+
+        // REST API: Batch set favorites (with optional ?project=)
+        if (url.pathname === '/api/favorites' && req.method === 'POST') {
+          const targetDir = resolveTargetDir();
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', () => {
+            let scriptsArr = [];
+            try {
+              const parsed = JSON.parse(body);
+              if (Array.isArray(parsed.favorites)) {
+                scriptsArr = parsed.favorites;
+              } else if (Array.isArray(parsed)) {
+                scriptsArr = parsed;
+              }
+            } catch {}
+
+            const updated = this.favoritesStore.setFavorites(scriptsArr, projectParam, targetDir);
+
+            this.broadcast({
+              type: 'favorites_changed',
+              project: projectParam,
+              dir: targetDir,
+              favorites: updated
+            });
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              project: projectParam,
+              dir: targetDir,
+              favorites: updated
+            }));
+          });
+          return;
+        }
+
+        // REST API: Toggle or set favorite for a script
+        const favMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/favorite$/);
+        if (favMatch && req.method === 'POST') {
+          const scriptName = decodeURIComponent(favMatch[1]);
+          const targetDir = resolveTargetDir();
+
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', () => {
+            let explicitIsFav = null;
+            if (body && body.trim()) {
+              try {
+                const parsed = JSON.parse(body);
+                if (typeof parsed.isFavorite === 'boolean') {
+                  explicitIsFav = parsed.isFavorite;
+                }
+              } catch {}
+            }
+
+            let result;
+            if (explicitIsFav !== null) {
+              result = this.favoritesStore.setFavorite(scriptName, explicitIsFav, projectParam, targetDir);
+            } else {
+              result = this.favoritesStore.toggleFavorite(scriptName, projectParam, targetDir);
+            }
+
+            this.broadcast({
+              type: 'favorites_changed',
+              project: projectParam,
+              dir: targetDir,
+              scriptName,
+              isFavorite: result.isFavorite,
+              favorites: result.favorites
+            });
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              script: scriptName,
+              project: projectParam,
+              dir: targetDir,
+              isFavorite: result.isFavorite,
+              favorites: result.favorites
+            }));
+          });
+          return;
+        }
+
+        // REST API: Run script
+        const runMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/run$/);
+        if (runMatch && req.method === 'POST') {
+          const scriptName = decodeURIComponent(runMatch[1]);
+          const targetDir = resolveTargetDir();
+          const pkgData = this.packageWatcher.getPackageDataForDir(targetDir);
+          const pm = pkgData.packageManager;
+          const state = this.processManager.runScript(scriptName, pm, targetDir, projectParam);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            script: scriptName,
+            project: projectParam,
+            dir: targetDir,
+            status: state.status,
+            pid: state.pid
+          }));
+          return;
+        }
+
+        // REST API: Stop script
+        const stopMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/stop$/);
+        if (stopMatch && req.method === 'POST') {
+          const scriptName = decodeURIComponent(stopMatch[1]);
+          this.processManager.stopScript(scriptName, projectParam).then((stopped) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              script: scriptName,
+              project: projectParam,
+              stopped
+            }));
+          });
+          return;
+        }
+
+        // REST API: Get logs
+        const logsMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/logs$/);
+        if (logsMatch && req.method === 'GET') {
+          const scriptName = decodeURIComponent(logsMatch[1]);
+          const logs = this.processManager.getLogs(scriptName, projectParam);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            script: scriptName,
+            project: projectParam,
+            logs
+          }));
+          return;
+        }
+
+        // REST API: Clear logs
+        const clearMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/clear$/);
+        if (clearMatch && req.method === 'POST') {
+          const scriptName = decodeURIComponent(clearMatch[1]);
+          this.processManager.clearLogs(scriptName, projectParam);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            script: scriptName,
+            project: projectParam
+          }));
+          return;
+        }
+
+        // REST API: Send input to running script
+        const inputMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/input$/);
+        if (inputMatch && req.method === 'POST') {
+          const scriptName = decodeURIComponent(inputMatch[1]);
+          let body = '';
+          req.on('data', chunk => body += chunk);
+          req.on('end', () => {
+            try {
+              const data = body ? JSON.parse(body) : {};
+              const inputData = data.input ?? data.data ?? '';
+              const targetProject = data.project || projectParam || null;
+              this.processManager.sendInput(scriptName, inputData, targetProject);
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: true,
+                success: true,
+                script: scriptName,
+                project: targetProject
+              }));
+            } catch (err) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: false,
+                success: false,
+                error: err.message
+              }));
+            }
+          });
+          return;
+        }
+
+        // REST API: View state reporting
+        if (url.pathname === '/api/view-state' && req.method === 'POST') {
+          let body = '';
+          req.on('data', chunk => body += chunk);
+          req.on('end', () => {
+            try {
+              const data = JSON.parse(body);
+              if (data.activeScript !== undefined) {
+                this.notificationService.setActiveViewedScript(data.activeScript, data.project || null);
+              }
+              if (data.isFocused !== undefined) {
+                this.notificationService.setWindowFocused(data.isFocused);
+              }
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: true }));
+            } catch {
+              res.writeHead(400);
+              res.end('Invalid JSON');
+            }
+          });
+          return;
+        }
+
+        // Serve Auxiliary Pane HTML file
+        if (url.pathname === '/' || url.pathname === '/aux-pane.html') {
+          const candidateAuxPaths = [
+            process.env.AGY_AUX_PANE_PATH,
+            path.join(__dirname, '..', '..', 'antigravity', 'src', 'web', 'aux-pane.html'),
+            path.join(__dirname, '..', '..', 'antigravity', 'web', 'aux-pane.html'),
+            path.join(__dirname, '..', 'web', 'aux-pane.html')
+          ].filter(Boolean);
+          const auxPath = candidateAuxPaths.find(p => fs.existsSync(p)) || candidateAuxPaths[0];
+          if (fs.existsSync(auxPath)) {
+            res.writeHead(200, { 'Content-Type': 'text/html' });
+            res.end(fs.readFileSync(auxPath));
+            return;
+          }
+        }
+
+        res.writeHead(404);
+        res.end('Not Found');
+      });
+
+      // WebSocket setup
+      this.wss = new WebSocketServer({ server: this.httpServer, path: '/api/stream' });
+      this.wss.on('connection', (ws) => {
+        // Send initial active script statuses to newly connected client
+        try {
+          const activeStatuses = this.processManager.getAllScriptStatuses();
+          for (const [key, info] of Object.entries(activeStatuses)) {
+            if (info.status === 'running' || info.status === 'needs_interaction' || info.status === 'failed') {
+              ws.send(JSON.stringify({
+                type: 'status',
+                scriptName: info.name,
+                project: info.project,
+                statusInfo: info
+              }));
+            }
+          }
+        } catch {}
+
+        ws.on('message', (msg) => {
+          try {
+            const data = JSON.parse(msg.toString());
+            if (data.action === 'set_active_script') {
+              this.notificationService.setActiveViewedScript(data.scriptName, data.project || null);
+            }
+            if (data.action === 'set_focus') {
+              this.notificationService.setWindowFocused(data.focused);
+            }
+            if (data.type === 'input' || data.action === 'input') {
+              const scriptName = data.scriptName;
+              const inputData = data.data ?? data.input ?? '';
+              const project = data.project || null;
+              if (scriptName) {
+                try {
+                  this.processManager.sendInput(scriptName, inputData, project);
+                } catch (err) {
+                  ws.send(JSON.stringify({
+                    type: 'error',
+                    scriptName,
+                    error: err.message
+                  }));
+                }
+              }
+            }
+          } catch {}
+        });
+      });
+
+      const tryListen = (portToTry) => {
+        this.httpServer.listen(portToTry, '127.0.0.1', () => {
+          this.actualPort = portToTry;
+          resolve(this.actualPort);
+        });
+
+        this.httpServer.once('error', (err) => {
+          if (err.code === 'EADDRINUSE') {
+            tryListen(portToTry + 1);
+          } else {
+            reject(err);
+          }
+        });
+      };
+
+      tryListen(this.desiredPort);
+    });
+  }
+
+  stop() {
+    return new Promise((resolve) => {
+      if (this.wss) {
+        for (const client of this.wss.clients) {
+          try { client.terminate(); } catch {}
+        }
+        this.wss.close();
+      }
+      if (this.httpServer) {
+        this.httpServer.close(() => resolve());
+      } else {
+        resolve();
+      }
+    });
+  }
+}
