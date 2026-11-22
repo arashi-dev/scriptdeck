@@ -196,7 +196,8 @@
       .agy-script-list {
         padding: 6px 8px;
         overflow-y: auto;
-        max-height: 380px;
+        flex: 1;
+        min-height: 0;
         display: flex;
         flex-direction: column;
         gap: 4px;
@@ -498,6 +499,40 @@
     return popover;
   }
 
+  function computePopoverPlacement(anchorRect, viewportWidth, viewportHeight) {
+    const vWidth = typeof viewportWidth === 'number' ? viewportWidth : (typeof window !== 'undefined' ? window.innerWidth : 1024);
+    const vHeight = typeof viewportHeight === 'number' ? viewportHeight : (typeof window !== 'undefined' ? window.innerHeight : 768);
+    const popoverWidth = 330;
+
+    const spaceBelow = vHeight - anchorRect.bottom - 12;
+    const spaceAbove = anchorRect.top - 12;
+    const shouldFlipUp = spaceBelow < 320 && spaceAbove > spaceBelow;
+
+    const left = Math.max(10, Math.min(anchorRect.left, vWidth - popoverWidth - 10));
+
+    if (shouldFlipUp) {
+      const maxHeight = Math.max(160, Math.min(480, spaceAbove));
+      const bottom = vHeight - anchorRect.top + 6;
+      return {
+        isFlipped: true,
+        top: 'auto',
+        bottom: `${bottom}px`,
+        left: `${left}px`,
+        maxHeight: `${maxHeight}px`
+      };
+    } else {
+      const maxHeight = Math.max(160, Math.min(480, spaceBelow));
+      const top = anchorRect.bottom + 6;
+      return {
+        isFlipped: false,
+        top: `${top}px`,
+        bottom: 'auto',
+        left: `${left}px`,
+        maxHeight: `${maxHeight}px`
+      };
+    }
+  }
+
   function togglePopoverMenu(anchorBtn, project) {
     const popover = ensurePopoverExists();
 
@@ -521,9 +556,11 @@
     packageManager = null;
 
     const rect = anchorBtn.getBoundingClientRect();
-    const popoverWidth = 330;
-    popover.style.top = `${rect.bottom + 6}px`;
-    popover.style.left = `${Math.max(10, Math.min(rect.left, window.innerWidth - popoverWidth - 10))}px`;
+    const placement = computePopoverPlacement(rect);
+    popover.style.top = placement.top;
+    popover.style.bottom = placement.bottom;
+    popover.style.left = placement.left;
+    popover.style.maxHeight = placement.maxHeight;
     popover.style.display = 'flex';
 
     // Show immediate loading indicator with the correct project name
@@ -1411,7 +1448,8 @@
     },
     refresh: fetchScriptsAndRender,
     resolveOrStartDaemon,
-    updateDaemonPort
+    updateDaemonPort,
+    computePopoverPlacement
   };
 
   // 8. Lifecycle & Observers

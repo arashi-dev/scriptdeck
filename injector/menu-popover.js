@@ -1,5 +1,39 @@
 import { loadFavorites, toggleFavorite, sortScriptsWithFavorites } from './favorites.js';
 
+export function computePopoverPlacement(anchorRect, viewportWidth, viewportHeight) {
+  const vWidth = typeof viewportWidth === 'number' ? viewportWidth : (typeof window !== 'undefined' ? window.innerWidth : 1024);
+  const vHeight = typeof viewportHeight === 'number' ? viewportHeight : (typeof window !== 'undefined' ? window.innerHeight : 768);
+  const popoverWidth = 330;
+
+  const spaceBelow = vHeight - anchorRect.bottom - 12;
+  const spaceAbove = anchorRect.top - 12;
+  const shouldFlipUp = spaceBelow < 320 && spaceAbove > spaceBelow;
+
+  const left = Math.max(10, Math.min(anchorRect.left, vWidth - popoverWidth - 10));
+
+  if (shouldFlipUp) {
+    const maxHeight = Math.max(160, Math.min(480, spaceAbove));
+    const bottom = vHeight - anchorRect.top + 6;
+    return {
+      isFlipped: true,
+      top: 'auto',
+      bottom: `${bottom}px`,
+      left: `${left}px`,
+      maxHeight: `${maxHeight}px`
+    };
+  } else {
+    const maxHeight = Math.max(160, Math.min(480, spaceBelow));
+    const top = anchorRect.bottom + 6;
+    return {
+      isFlipped: false,
+      top: `${top}px`,
+      bottom: 'auto',
+      left: `${left}px`,
+      maxHeight: `${maxHeight}px`
+    };
+  }
+}
+
 /**
  * Renders the glassmorphic scripts popover with star icon toggle, script name,
  * run/stop button, status indicator badge, and logs launcher button.
