@@ -2,6 +2,12 @@ import { spawn, execFile } from 'child_process';
 import { EventEmitter } from 'events';
 import { buildScriptCommand } from './pm-detector.js';
 
+let pty = null;
+try {
+  const ptyModule = await import('node-pty');
+  pty = ptyModule.default || ptyModule;
+} catch {}
+
 /**
  * In-memory circular ring buffer for script logs
  */
@@ -42,6 +48,7 @@ export class ProcessManager extends EventEmitter {
     super();
     this.workspaceDir = workspaceDir;
     this.scripts = new Map(); // scriptKey -> ScriptState
+    this.nodePty = null;
     this.promptHooks = [
       /(?:\?|\[[yY]\/[nN]\]|\([yY]\/[nN]\)|password:|confirm:|select:|choose:)\s*$/i
     ];
@@ -111,6 +118,8 @@ export class ProcessManager extends EventEmitter {
         status: 'idle',
         pid: null,
         childProcess: null,
+        ptyProcess: null,
+        isPty: false,
         stdin: null,
         startedAt: null,
         endedAt: null,
@@ -169,16 +178,30 @@ export class ProcessManager extends EventEmitter {
    * @param {object} pm - Package manager info (from detectPackageManager)
    * @param {string} [customCwd] - Optional directory override
    * @param {string} [project] - Optional project identifier
+   * @param {object} [options] - Optional run options (args, discoveredScript)
    */
-  runScript(scriptName, pm, customCwd = null, project = null) {
+  runScript(scriptName, pm, customCwd = null, project = null, options = {}) {
     const state = this.getOrCreateScriptState(scriptName, project);
 
     // If already running, do not re-spawn
-    if ((state.status === 'running' || state.status === 'needs_interaction') && state.childProcess) {
+    if ((state.status === 'running' || state.status === 'needs_interaction') && (state.childProcess || state.ptyProcess)) {
       return state;
     }
 
-    const execCmd = buildScriptCommand(pm, scriptName);
+    let execCmd;
+    if (options.discoveredScript && options.discoveredScript.command) {
+      const parts = options.discoveredScript.command.split(' ');
+      execCmd = {
+        command: parts[0],
+        args: parts.slice(1)
+      };
+    } else {
+      execCmd = buildScriptCommand(pm, scriptName);
+    }
+
+    if (Array.isArray(options.args) && options.args.length > 0) {
+      execCmd.args = [...execCmd.args, ...options.args];
+    }
     state.command = execCmd.command;
     state.args = execCmd.args;
     state.status = 'running';
@@ -202,6 +225,78 @@ export class ProcessManager extends EventEmitter {
       status: 'running',
       startedAt: state.startedAt
     }, project);
+
+    if (options.usePty && pty) {
+      try {
+        const isWin = process.platform === 'win32';
+        const file = isWin ? (process.env.COMSPEC || 'cmd.exe') : (process.env.SHELL || '/bin/sh');
+        const ptyArgs = isWin
+          ? ['/d', '/s', '/c', `${execCmd.command} ${execCmd.args.join(' ')}`.trim()]
+          : ['-c', `${execCmd.command} ${execCmd.args.join(' ')}`.trim()];
+
+        const ptyProcess = pty.spawn(file, ptyArgs, {
+          name: 'xterm-256color',
+          cols: options.cols || 80,
+          rows: options.rows || 24,
+          cwd: workingDir,
+          useConpty: false,
+          env: {
+            ...process.env,
+            FORCE_COLOR: '1',
+            TERM: 'xterm-256color'
+          }
+        });
+
+        state.pid = ptyProcess.pid;
+        state.ptyProcess = ptyProcess;
+        state.childProcess = null;
+        state.stdin = null;
+        state.isPty = true;
+
+        ptyProcess.onData((data) => {
+          const text = data.toString();
+          const entry = state.logBuffer.append(text, 'stdout');
+          this.emit('log', scriptName, entry, project);
+          this.emit('pty_data', scriptName, text, project);
+          this.evaluatePromptHooks(scriptName, text, state, project);
+        });
+
+        ptyProcess.onExit(({ exitCode }) => {
+          state.endedAt = Date.now();
+          state.durationMs = state.endedAt - state.startedAt;
+          state.exitCode = exitCode;
+          try { ptyProcess.kill(); } catch {}
+          state.ptyProcess = null;
+
+          if (state.status !== 'stopped') {
+            state.status = exitCode === 0 ? 'success' : 'failed';
+          }
+
+          const endNotice = state.logBuffer.append(
+            `[antigravity-runner] Process finished with exit code ${exitCode} (${(state.durationMs / 1000).toFixed(1)}s)\n`,
+            'system'
+          );
+          this.emit('log', scriptName, endNotice, project);
+
+          const statusInfo = {
+            name: scriptName,
+            project,
+            status: state.status,
+            startedAt: state.startedAt,
+            endedAt: state.endedAt,
+            durationMs: state.durationMs,
+            exitCode
+          };
+
+          this.emit('status', scriptName, statusInfo, project);
+          this.emit('exit', scriptName, statusInfo, project);
+        });
+
+        return state;
+      } catch (ptyErr) {
+        console.warn(`[ProcessManager] PTY spawn failed, falling back to standard spawn:`, ptyErr.message);
+      }
+    }
 
     try {
       const child = spawn(execCmd.command, execCmd.args, {
@@ -296,8 +391,26 @@ export class ProcessManager extends EventEmitter {
     const key = this.getScriptKey(scriptName, project);
     const state = this.scripts.get(key) || this.scripts.get(scriptName);
 
-    if (!state || (state.status !== 'running' && state.status !== 'needs_interaction') || !state.childProcess) {
+    if (!state || (state.status !== 'running' && state.status !== 'needs_interaction') || (!state.childProcess && !state.ptyProcess)) {
       throw new Error(`Cannot send input: script '${scriptName}' is not running`);
+    }
+
+    if (state.ptyProcess) {
+      state.ptyProcess.write(data);
+      if (state.status === 'needs_interaction') {
+        state.status = 'running';
+        this.emit('status', scriptName, {
+          name: scriptName,
+          project,
+          status: 'running',
+          startedAt: state.startedAt
+        }, project);
+      }
+      const entry = state.logBuffer.append(`❯ ${data.trimEnd()}\n`, 'stdin');
+      const inputEvent = { text: data, raw: data, timestamp: Date.now() };
+      this.emit('input', scriptName, inputEvent, project);
+      this.emit('log', scriptName, entry, project);
+      return true;
     }
 
     const stdin = state.stdin || state.childProcess.stdin;
@@ -333,6 +446,21 @@ export class ProcessManager extends EventEmitter {
   }
 
   /**
+   * Resizes a running PTY session.
+   */
+  resizePty(scriptName, cols, rows, project = null) {
+    const key = this.getScriptKey(scriptName, project);
+    const state = this.scripts.get(key) || this.scripts.get(scriptName);
+    if (state && state.ptyProcess && typeof state.ptyProcess.resize === 'function') {
+      try {
+        state.ptyProcess.resize(Number(cols) || 80, Number(rows) || 24);
+        return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  /**
    * Terminates a running script and its full process tree.
    */
   stopScript(scriptName, project = null) {
@@ -344,6 +472,10 @@ export class ProcessManager extends EventEmitter {
 
     state.status = 'stopped';
     const pid = state.pid;
+    if (state.ptyProcess) {
+      try { state.ptyProcess.kill(); } catch {}
+      state.ptyProcess = null;
+    }
 
     return new Promise((resolve) => {
       if (process.platform === 'win32') {

@@ -5,16 +5,18 @@ import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ProjectResolver } from './project-resolver.js';
 import { FavoritesStore } from './favorites-store.js';
+import { ScriptDiscoveryRegistry } from './discovery/registry.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export class ScriptRunnerServer {
-  constructor({ packageWatcher, processManager, notificationService, projectResolver = null, favoritesStore = null, port = 54321 }) {
+  constructor({ packageWatcher, processManager, notificationService, projectResolver = null, favoritesStore = null, discoveryRegistry = null, port = 54321 }) {
     this.packageWatcher = packageWatcher;
     this.processManager = processManager;
     this.notificationService = notificationService;
     this.projectResolver = projectResolver || new ProjectResolver(packageWatcher.workspaceDir);
     this.favoritesStore = favoritesStore || new FavoritesStore();
+    this.discoveryRegistry = discoveryRegistry || new ScriptDiscoveryRegistry();
     this.desiredPort = port;
     this.actualPort = null;
     this.httpServer = null;
@@ -31,6 +33,16 @@ export class ScriptRunnerServer {
         scriptName,
         project,
         entry
+      });
+    });
+
+    // Forward raw PTY data to WebSocket clients for live terminal attach
+    this.processManager.on('pty_data', (scriptName, data, project) => {
+      this.broadcast({
+        type: 'pty_data',
+        scriptName,
+        project,
+        data
       });
     });
 
@@ -120,6 +132,23 @@ export class ScriptRunnerServer {
           return;
         }
 
+        // REST API: Stop daemon
+        if (url.pathname === '/api/daemon/stop' && req.method === 'POST') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, message: 'Daemon shutting down' }));
+          setImmediate(async () => {
+            try {
+              await this.processManager.stopAll();
+              await this.stop();
+            } finally {
+              if (process.env.NODE_ENV !== 'test') {
+                process.exit(0);
+              }
+            }
+          });
+          return;
+        }
+
         // REST API: Discovered projects list
         if (url.pathname === '/api/projects' && req.method === 'GET') {
           const projects = this.projectResolver.listProjects();
@@ -132,21 +161,54 @@ export class ScriptRunnerServer {
         if (url.pathname === '/api/scripts' && req.method === 'GET') {
           const targetDir = resolveTargetDir();
           const pkgData = this.packageWatcher.getPackageDataForDir(targetDir);
-          const scripts = pkgData.scripts;
           const pm = pkgData.packageManager;
           const statuses = this.processManager.getAllScriptStatuses(projectParam);
           const favorites = this.favoritesStore.getFavorites(projectParam, targetDir);
 
-          const list = Object.entries(scripts).map(([name, command]) => ({
-            name,
-            command,
-            status: statuses[name]?.status || 'idle',
-            durationMs: statuses[name]?.durationMs || null,
-            exitCode: statuses[name]?.exitCode ?? null,
-            pid: statuses[name]?.pid || null,
-            isFavorite: favorites.has(name),
-            prompt: statuses[name]?.prompt || null
-          }));
+          const scriptMap = new Map();
+
+          // 1. Multi-ecosystem discovered scripts (Node, Rust, Python, etc.)
+          const discovered = this.discoveryRegistry.discover(targetDir);
+          for (const item of discovered) {
+            scriptMap.set(item.name, {
+              name: item.name,
+              command: item.command,
+              rawCommand: item.rawCommand || item.command,
+              runner: item.runner,
+              source: item.source,
+              status: statuses[item.name]?.status || 'idle',
+              durationMs: statuses[item.name]?.durationMs || null,
+              exitCode: statuses[item.name]?.exitCode ?? null,
+              pid: statuses[item.name]?.pid || null,
+              isFavorite: favorites.has(item.name),
+              prompt: statuses[item.name]?.prompt || null,
+              metadata: item.metadata || null
+            });
+          }
+
+          // 2. Fallback for mock or packageWatcher memory cache
+          if (pkgData && pkgData.scripts) {
+            for (const [name, command] of Object.entries(pkgData.scripts)) {
+              if (!scriptMap.has(name)) {
+                scriptMap.set(name, {
+                  name,
+                  command: `${pm?.command || 'npm'} ${[...(pm?.runArgs || ['run']), name].join(' ')}`.trim(),
+                  rawCommand: command,
+                  runner: pm?.name || 'npm',
+                  source: 'package.json',
+                  status: statuses[name]?.status || 'idle',
+                  durationMs: statuses[name]?.durationMs || null,
+                  exitCode: statuses[name]?.exitCode ?? null,
+                  pid: statuses[name]?.pid || null,
+                  isFavorite: favorites.has(name),
+                  prompt: statuses[name]?.prompt || null,
+                  metadata: { packageManager: pm }
+                });
+              }
+            }
+          }
+
+          const list = Array.from(scriptMap.values());
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -260,18 +322,39 @@ export class ScriptRunnerServer {
         if (runMatch && req.method === 'POST') {
           const scriptName = decodeURIComponent(runMatch[1]);
           const targetDir = resolveTargetDir();
-          const pkgData = this.packageWatcher.getPackageDataForDir(targetDir);
-          const pm = pkgData.packageManager;
-          const state = this.processManager.runScript(scriptName, pm, targetDir, projectParam);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            ok: true,
-            script: scriptName,
-            project: projectParam,
-            dir: targetDir,
-            status: state.status,
-            pid: state.pid
-          }));
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', () => {
+            let runOptions = {};
+            try {
+              if (body) runOptions = JSON.parse(body);
+            } catch {}
+
+            const discoveredScript = this.discoveryRegistry.findScript(targetDir, scriptName);
+            const pkgData = this.packageWatcher.getPackageDataForDir(targetDir);
+            const pm = discoveredScript?.metadata?.packageManager || pkgData?.packageManager;
+
+            const state = this.processManager.runScript(
+              scriptName,
+              pm,
+              targetDir,
+              projectParam,
+              {
+                ...runOptions,
+                discoveredScript
+              }
+            );
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              script: scriptName,
+              project: projectParam,
+              dir: targetDir,
+              status: state.status,
+              pid: state.pid
+            }));
+          });
           return;
         }
 
@@ -420,7 +503,7 @@ export class ScriptRunnerServer {
             if (data.action === 'set_focus') {
               this.notificationService.setWindowFocused(data.focused);
             }
-            if (data.type === 'input' || data.action === 'input') {
+            if (data.type === 'input' || data.action === 'input' || data.type === 'pty_input') {
               const scriptName = data.scriptName;
               const inputData = data.data ?? data.input ?? '';
               const project = data.project || null;
@@ -436,13 +519,22 @@ export class ScriptRunnerServer {
                 }
               }
             }
+            if (data.type === 'pty_resize' || data.action === 'resize') {
+              const scriptName = data.scriptName;
+              const cols = Number(data.cols) || 80;
+              const rows = Number(data.rows) || 24;
+              const project = data.project || null;
+              if (scriptName) {
+                this.processManager.resizePty(scriptName, cols, rows, project);
+              }
+            }
           } catch {}
         });
       });
 
       const tryListen = (portToTry) => {
         this.httpServer.listen(portToTry, '127.0.0.1', () => {
-          this.actualPort = portToTry;
+          this.actualPort = this.httpServer.address().port;
           resolve(this.actualPort);
         });
 

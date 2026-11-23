@@ -18,11 +18,23 @@ importers:
         specifier: workspace:*
         version: link:../../packages/shared
 
+  apps/cli:
+    dependencies:
+      '@scriptdeck/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      ws:
+        specifier: ^8.18.0
+        version: 8.23.0
+
   apps/core:
     dependencies:
       '@scriptdeck/shared':
         specifier: workspace:*
         version: link:../../packages/shared
+      node-pty:
+        specifier: ^1.1.0
+        version: 1.1.0
       ws:
         specifier: ^8.18.0
         version: 8.23.0
@@ -61,6 +73,12 @@ packages:
     cpu: [arm64]
     os: [win32]
 
+  node-addon-api@7.1.1:
+    resolution: {integrity: sha512-5m3bsyrjFWE1xf7nz7YXdN4udnVtXK6/Yfgn5qnahL6bCkf2yKt4k3nuTKAtT4r3IG8JNR2ncsIMdZuAzJjHQQ==}
+
+  node-pty@1.1.0:
+    resolution: {integrity: sha512-20JqtutY6JPXTUnL0ij1uad7Qe1baT46lyolh2sSENDd4sTzKZ4nmAFkeAARDKwmlLjPx6XKRlwRUxwjOy+lUg==}
+
   turbo@2.11.13:
     resolution: {integrity: sha512-2EZ8StW6tqaj71HGF60oUOmJrPQHidmZ5dcwv2VORofya9JthVrfZhxbzRMx/QxjPwYi754i2h5RFsZSDzpnaQ==}
     hasBin: true
@@ -96,6 +114,12 @@ snapshots:
 
   '@turbo/windows-arm64@2.11.13':
     optional: true
+
+  node-addon-api@7.1.1: {}
+
+  node-pty@1.1.0:
+    dependencies:
+      node-addon-api: 7.1.1
 
   turbo@2.11.13:
     optionalDependencies:
