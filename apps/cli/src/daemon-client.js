@@ -1,15 +1,48 @@
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { DEFAULT_PORT, getApiBaseUrl } from '@scriptdeck/shared';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+export function discoverDaemonPort(explicitPort = null) {
+  if (explicitPort && Number(explicitPort) > 0) {
+    return Number(explicitPort);
+  }
+  if (process.env.SCRIPTDECK_PORT) {
+    const p = parseInt(process.env.SCRIPTDECK_PORT, 10);
+    if (!isNaN(p) && p > 0) return p;
+  }
+  if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
+    const p = parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
+    if (!isNaN(p) && p > 0) return p;
+  }
+
+  const candidateFiles = [
+    path.join(os.homedir(), '.gemini', 'config', 'sidecars', 'scriptdeck', 'daemon.json'),
+    path.join(os.homedir(), '.scriptdeck', 'daemon.json')
+  ];
+
+  for (const file of candidateFiles) {
+    if (fs.existsSync(file)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (data && data.port && Number(data.port) > 0) {
+          return Number(data.port);
+        }
+      } catch {}
+    }
+  }
+
+  return DEFAULT_PORT;
+}
+
 export class DaemonClient {
-  constructor(port = DEFAULT_PORT) {
-    this.port = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.SCRIPTDECK_PORT || port);
+  constructor(port = null) {
+    this.port = discoverDaemonPort(port);
     this.baseUrl = getApiBaseUrl(this.port);
   }
 

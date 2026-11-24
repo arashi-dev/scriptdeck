@@ -35,8 +35,12 @@ try {
     console.log('Cleaned up legacy antigravity-script-menu plugin directory.');
   }
   if (fs.existsSync(legacySidecarDir)) {
-    fs.rmSync(legacySidecarDir, { recursive: true, force: true });
-    console.log('Cleaned up legacy antigravity-script-menu sidecar directory.');
+    try {
+      fs.rmSync(legacySidecarDir, { recursive: true, force: true });
+      console.log('Cleaned up legacy antigravity-script-menu sidecar directory.');
+    } catch {
+      console.log('Legacy sidecar directory locked; skipping cleanup.');
+    }
   }
 
   // 2. Manage plugin link in ~/.gemini/config/plugins
@@ -112,6 +116,16 @@ try {
         }
       } catch {}
     }
+  }
+
+  // 5. Link CLI globally into system PATH
+  try {
+    const cliDir = path.join(monorepoRoot, 'apps', 'cli');
+    const { execSync } = await import('child_process');
+    execSync('npm link', { cwd: cliDir, stdio: 'pipe' });
+    console.log('✅ Linked `scriptdeck` CLI globally into PATH.');
+  } catch (err) {
+    console.warn('⚠️ Could not link CLI globally:', err.message);
   }
 
   console.log('\n🚀 Antigravity will now automatically launch and supervise ScriptDeck.');

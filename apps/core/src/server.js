@@ -379,10 +379,13 @@ export class ScriptRunnerServer {
         if (logsMatch && req.method === 'GET') {
           const scriptName = decodeURIComponent(logsMatch[1]);
           const logs = this.processManager.getLogs(scriptName, projectParam);
+          const state = this.processManager.scripts.get(this.processManager.getScriptKey(scriptName, projectParam));
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             script: scriptName,
             project: projectParam,
+            isPty: Boolean(state?.isPty),
+            status: state?.status || 'idle',
             logs
           }));
           return;
@@ -507,9 +510,10 @@ export class ScriptRunnerServer {
               const scriptName = data.scriptName;
               const inputData = data.data ?? data.input ?? '';
               const project = data.project || null;
+              const isRaw = data.type === 'pty_input';
               if (scriptName) {
                 try {
-                  this.processManager.sendInput(scriptName, inputData, project);
+                  this.processManager.sendInput(scriptName, inputData, project, { raw: isRaw });
                 } catch (err) {
                   ws.send(JSON.stringify({
                     type: 'error',

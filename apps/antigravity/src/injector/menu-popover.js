@@ -85,10 +85,23 @@ export function renderPopover(popoverEl, {
           </div>
           <div class="agy-script-actions">
             ${isRunning
-              ? `<button class="agy-btn-action stop" data-action="stop" data-name="${s.name}">⏹ Stop</button>`
-              : `<button class="agy-btn-action run" data-action="run" data-name="${s.name}">▶ Run</button>`
+              ? `<button class="agy-btn-action stop icon-btn" data-action="stop" data-name="${s.name}" title="Stop script" aria-label="Stop ${s.name}">
+                   <svg class="agy-action-icon" viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
+                     <rect x="5" y="5" width="14" height="14" rx="2"></rect>
+                   </svg>
+                 </button>`
+              : `<button class="agy-btn-action run icon-btn" data-action="run" data-name="${s.name}" title="Run script" aria-label="Run ${s.name}">
+                   <svg class="agy-action-icon" viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
+                     <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                   </svg>
+                 </button>`
             }
-            <button class="agy-btn-action" data-action="logs" data-name="${s.name}">Logs</button>
+            <button class="agy-btn-action terminal-btn icon-btn" data-action="logs" data-name="${s.name}" title="${isRunning ? 'Attach in terminal' : 'View logs in terminal'}" aria-label="Terminal logs for ${s.name}">
+              <svg class="agy-action-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="4 17 10 11 4 5"></polyline>
+                <line x1="12" y1="19" x2="20" y2="19"></line>
+              </svg>
+            </button>
           </div>
         </div>
       `;

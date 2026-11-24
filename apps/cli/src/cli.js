@@ -18,55 +18,74 @@ const RESERVED_COMMANDS = new Set([
 ]);
 
 export async function runCli(argv = process.argv.slice(2), clientOverride = null) {
-  const client = clientOverride || new DaemonClient();
+  let port = null;
+  let project = null;
+  const filteredArgv = [];
 
-  if (argv.length === 0 || argv[0] === 'help' || argv[0] === '--help' || argv[0] === '-h') {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if ((a === '--port' || a === '-p') && i + 1 < argv.length) {
+      port = parseInt(argv[++i], 10);
+    } else if (a.startsWith('--port=')) {
+      port = parseInt(a.slice(7), 10);
+    } else if (a === '--project' && i + 1 < argv.length) {
+      project = argv[++i];
+    } else if (a.startsWith('--project=')) {
+      project = a.slice(10);
+    } else {
+      filteredArgv.push(a);
+    }
+  }
+
+  const client = clientOverride || new DaemonClient(port);
+
+  if (filteredArgv.length === 0 || filteredArgv[0] === 'help' || filteredArgv[0] === '--help' || filteredArgv[0] === '-h') {
     printHelp();
     return;
   }
 
-  if (argv[0] === '--version' || argv[0] === '-v') {
+  if (filteredArgv[0] === '--version' || filteredArgv[0] === '-v') {
     console.log('scriptdeck v1.0.0');
     return;
   }
 
-  const firstArg = argv[0];
+  const firstArg = filteredArgv[0];
 
   // 1. Check if first arg is a known subcommand or an implicit script run
   if (!RESERVED_COMMANDS.has(firstArg)) {
     // Treat as implicit `scriptdeck run <script> [args...]`
-    await handleRun(client, argv, false);
+    await handleRun(client, filteredArgv, false, project);
     return;
   }
 
   switch (firstArg) {
     case 'ls':
     case 'list':
-      await handleLs(client, argv.slice(1));
+      await handleLs(client, filteredArgv.slice(1), project);
       break;
     case 'ps':
-      await handlePs(client, argv.slice(1));
+      await handlePs(client, filteredArgv.slice(1), project);
       break;
     case 'run':
-      await handleRun(client, argv.slice(1), true);
+      await handleRun(client, filteredArgv.slice(1), true, project);
       break;
     case 'logs':
-      await handleLogs(client, argv.slice(1));
+      await handleLogs(client, filteredArgv.slice(1), project);
       break;
     case 'stop':
-      await handleStop(client, argv.slice(1));
+      await handleStop(client, filteredArgv.slice(1), project);
       break;
     case 'attach':
-      await handleAttach(client, argv.slice(1));
+      await handleAttach(client, filteredArgv.slice(1), project);
       break;
     case 'exec':
-      await handleExec(client, argv.slice(1));
+      await handleExec(client, filteredArgv.slice(1));
       break;
     case 'send':
-      await handleSend(client, argv.slice(1));
+      await handleSend(client, filteredArgv.slice(1), project);
       break;
     case 'daemon':
-      await handleDaemon(client, argv.slice(1));
+      await handleDaemon(client, filteredArgv.slice(1));
       break;
     default:
       printHelp();
@@ -90,15 +109,17 @@ Commands:
   daemon [status|stop]     Inspect or manage the background daemon
 
 Flags:
+  --project <name>         Target a specific project in multi-project workspaces
+  -p, --port <port>        Explicit daemon port (default: auto-detected or 54321)
   --json                   Output machine-readable JSON (agent friendly)
   --no-color               Strip ANSI escape codes from output
   -d, --detach             Run script in the background daemon and exit immediately
 `);
 }
 
-async function handleLs(client, args) {
+async function handleLs(client, args, project = null) {
   const isJson = args.includes('--json');
-  const res = await client.getScripts();
+  const res = await client.getScripts(project);
   const scripts = res.scripts || [];
 
   if (isJson) {
@@ -109,7 +130,7 @@ async function handleLs(client, args) {
   console.log(formatLsTable(scripts));
 }
 
-async function handlePs(client, args) {
+async function handlePs(client, args, project = null) {
   const isJson = args.includes('--json');
   const isAll = args.includes('-a') || args.includes('--all');
   const noColor = args.includes('--no-color');
@@ -132,11 +153,11 @@ async function handlePs(client, args) {
       const results = await Promise.all(scriptPromises);
       scripts = results.flat();
     } catch {
-      const res = await client.getScripts();
+      const res = await client.getScripts(project);
       scripts = (res.scripts || []).map(s => ({ ...s, dir: res.dir || process.cwd() }));
     }
   } else {
-    const res = await client.getScripts();
+    const res = await client.getScripts(project);
     scripts = res.scripts || [];
   }
 
@@ -151,7 +172,7 @@ async function handlePs(client, args) {
   console.log(formatPsTable(executed, isAll, noColor));
 }
 
-async function handleRun(client, args, explicitRun = false) {
+async function handleRun(client, args, explicitRun = false, project = null) {
   let isDetached = false;
   let isJson = false;
   let usePty = true;
@@ -189,7 +210,7 @@ async function handleRun(client, args, explicitRun = false) {
     usePty
   };
 
-  const res = await client.runScript(scriptName, runPayload);
+  const res = await client.runScript(scriptName, runPayload, project);
 
   if (isDetached) {
     if (isJson) {
@@ -201,10 +222,10 @@ async function handleRun(client, args, explicitRun = false) {
   }
 
   // Foreground attached mode: follow logs until process exit
-  await attachLogStream(client, scriptName, isJson);
+  await attachLogStream(client, scriptName, isJson, project);
 }
 
-async function handleLogs(client, args) {
+async function handleLogs(client, args, project = null) {
   let follow = false;
   let noColor = false;
   let tail = null;
@@ -228,7 +249,7 @@ async function handleLogs(client, args) {
     process.exit(1);
   }
 
-  const res = await client.getLogs(scriptName);
+  const res = await client.getLogs(scriptName, project);
   let lines = (res.logs || []).map(l => l.text);
 
   if (tail && tail > 0) {
@@ -242,11 +263,11 @@ async function handleLogs(client, args) {
   process.stdout.write(text);
 
   if (follow) {
-    await streamLogs(client, scriptName, noColor);
+    await streamLogs(client, scriptName, noColor, project);
   }
 }
 
-async function handleStop(client, args) {
+async function handleStop(client, args, project = null) {
   const force = args.includes('-f') || args.includes('--force');
   const scriptName = args.find(a => !a.startsWith('-'));
 
@@ -255,19 +276,19 @@ async function handleStop(client, args) {
     process.exit(1);
   }
 
-  await client.stopScript(scriptName);
+  await client.stopScript(scriptName, project);
   console.log(`\x1b[32m[scriptdeck]\x1b[0m Stopped '${scriptName}'`);
 }
 
-async function handleAttach(client, args) {
+async function handleAttach(client, args, project = null) {
   const scriptName = args.find(a => !a.startsWith('-'));
   if (!scriptName) {
     console.error('Error: Script name required to attach.');
     process.exit(1);
   }
 
-  console.log(`\x1b[36m[scriptdeck]\x1b[0m Attaching to '${scriptName}' (Press Ctrl+P, Ctrl+Q to detach)...`);
-  await attachInteractivePty(client, scriptName);
+  console.log(`\x1b[36m[scriptdeck]\x1b[0m Attaching to '${scriptName}'${project ? ` [${project}]` : ''} (Press Ctrl+P, Ctrl+Q to detach)...`);
+  await attachInteractivePty(client, scriptName, project);
 }
 
 async function handleExec(client, args) {
@@ -295,7 +316,7 @@ async function handleExec(client, args) {
   });
 }
 
-async function handleSend(client, args) {
+async function handleSend(client, args, project = null) {
   const scriptName = args[0];
   const input = args[1];
 
@@ -304,7 +325,7 @@ async function handleSend(client, args) {
     process.exit(1);
   }
 
-  await client.sendInput(scriptName, input);
+  await client.sendInput(scriptName, input, project);
   console.log(`\x1b[32m[scriptdeck]\x1b[0m Input sent to '${scriptName}'`);
 }
 
@@ -322,7 +343,7 @@ async function handleDaemon(client, args) {
   } else if (sub === 'stop') {
     try {
       await client.stopDaemon();
-      console.log('\x1b[32m[scriptdeck daemon]\x1b[0m Daemon stopped.');
+      console.log(`\x1b[32m[scriptdeck daemon]\x1b[0m Daemon stopped.`);
     } catch {
       console.log('Daemon was not running.');
     }
@@ -331,16 +352,22 @@ async function handleDaemon(client, args) {
   }
 }
 
-function streamLogs(client, scriptName, noColor = false) {
+function streamLogs(client, scriptName, noColor = false, project = null) {
   return new Promise((resolve) => {
     const wsUrl = getWsStreamUrl(client.port);
     const ws = new WebSocket(wsUrl);
+
+    ws.on('error', (err) => {
+      console.error(`\x1b[31m[scriptdeck error]\x1b[0m Could not connect to daemon stream on port ${client.port}: ${err.message}`);
+      resolve();
+    });
 
     ws.on('open', () => {});
     ws.on('message', (msg) => {
       try {
         const parsed = JSON.parse(msg.toString());
-        if (parsed.type === 'log' && parsed.scriptName === scriptName) {
+        const matchProject = !project || !parsed.project || parsed.project === project;
+        if (parsed.type === 'log' && parsed.scriptName === scriptName && matchProject) {
           let text = parsed.entry?.text || '';
           if (noColor) {
             text = text.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
@@ -351,27 +378,33 @@ function streamLogs(client, scriptName, noColor = false) {
     });
 
     process.on('SIGINT', () => {
-      ws.close();
+      try { ws.close(); } catch {}
       resolve();
     });
   });
 }
 
-function attachLogStream(client, scriptName, isJson = false) {
+function attachLogStream(client, scriptName, isJson = false, project = null) {
   return new Promise((resolve) => {
     const wsUrl = getWsStreamUrl(client.port);
     const ws = new WebSocket(wsUrl);
+
+    ws.on('error', (err) => {
+      console.error(`\x1b[31m[scriptdeck error]\x1b[0m Log stream error on port ${client.port}: ${err.message}`);
+      resolve();
+    });
 
     ws.on('open', () => {});
     ws.on('message', (msg) => {
       try {
         const parsed = JSON.parse(msg.toString());
-        if (parsed.type === 'log' && parsed.scriptName === scriptName) {
+        const matchProject = !project || !parsed.project || parsed.project === project;
+        if (parsed.type === 'log' && parsed.scriptName === scriptName && matchProject) {
           process.stdout.write(parsed.entry?.text || '');
-        } else if (parsed.type === 'status' && parsed.scriptName === scriptName) {
+        } else if (parsed.type === 'status' && parsed.scriptName === scriptName && matchProject) {
           const status = parsed.statusInfo?.status;
           if (status === 'success' || status === 'failed' || status === 'stopped') {
-            ws.close();
+            try { ws.close(); } catch {}
             resolve();
           }
         }
@@ -379,19 +412,37 @@ function attachLogStream(client, scriptName, isJson = false) {
     });
 
     process.on('SIGINT', () => {
-      ws.close();
+      try { ws.close(); } catch {}
       resolve();
     });
   });
 }
 
-function attachInteractivePty(client, scriptName) {
+async function attachInteractivePty(client, scriptName, project = null) {
+  let isPty = false;
+  // 1. Fetch script info and only print existing scrollback buffer if NOT a running PTY session
+  try {
+    const res = await client.getLogs(scriptName, project);
+    isPty = Boolean(res.isPty);
+    const isRunning = res.status === 'running' || res.status === 'needs_interaction';
+
+    // In a running PTY session, ConPTY paints the active screen upon initial resize;
+    // dumping thousands of past redraw lines into the terminal would garble the TUI layout.
+    if ((!isPty || !isRunning) && res.logs && res.logs.length > 0) {
+      const existing = res.logs.map(l => l.text).join('');
+      if (existing) {
+        process.stdout.write(existing);
+      }
+    }
+  } catch {}
+
   return new Promise((resolve) => {
     const wsUrl = getWsStreamUrl(client.port);
     const ws = new WebSocket(wsUrl);
 
     let isDetaching = false;
     let lastCharWasCtrlP = false;
+    let hasReceivedPtyData = false;
 
     if (process.stdin.isTTY) {
       process.stdin.setRawMode(true);
@@ -400,21 +451,27 @@ function attachInteractivePty(client, scriptName) {
 
     const cleanup = () => {
       if (process.stdin.isTTY) {
-        process.stdin.setRawMode(false);
-        process.stdin.pause();
+        try { process.stdin.setRawMode(false); } catch {}
+        try { process.stdin.pause(); } catch {}
       }
-      ws.close();
+      try { ws.close(); } catch {}
       resolve();
     };
 
+    ws.on('error', (err) => {
+      console.error(`\x1b[31m[scriptdeck error]\x1b[0m Could not connect to daemon on port ${client.port}: ${err.message}`);
+      cleanup();
+    });
+
     ws.on('open', () => {
-      // Send initial resize
+      // Send initial resize to sync terminal geometry and trigger clean screen redraw
       if (process.stdout.isTTY) {
         ws.send(JSON.stringify({
           type: 'pty_resize',
           scriptName,
-          cols: process.stdout.columns || 80,
-          rows: process.stdout.rows || 24
+          project,
+          cols: process.stdout.columns || 120,
+          rows: process.stdout.rows || 30
         }));
       }
     });
@@ -422,10 +479,16 @@ function attachInteractivePty(client, scriptName) {
     ws.on('message', (msg) => {
       try {
         const parsed = JSON.parse(msg.toString());
-        if (parsed.type === 'pty_data' && parsed.scriptName === scriptName) {
+        const matchProject = !project || !parsed.project || parsed.project === project;
+        if (!matchProject || parsed.scriptName !== scriptName) return;
+
+        if (parsed.type === 'pty_data') {
+          hasReceivedPtyData = true;
           process.stdout.write(parsed.data || '');
-        } else if (parsed.type === 'status' && parsed.scriptName === scriptName) {
-          if (parsed.statusInfo?.status === 'success' || parsed.statusInfo?.status === 'failed') {
+        } else if (parsed.type === 'log' && !isPty && !hasReceivedPtyData) {
+          process.stdout.write(parsed.entry?.text || '');
+        } else if (parsed.type === 'status') {
+          if (parsed.statusInfo?.status === 'success' || parsed.statusInfo?.status === 'failed' || parsed.statusInfo?.status === 'stopped') {
             cleanup();
           }
         }
@@ -452,6 +515,7 @@ function attachInteractivePty(client, scriptName) {
         ws.send(JSON.stringify({
           type: 'pty_input',
           scriptName,
+          project,
           data: str
         }));
       }
@@ -466,6 +530,7 @@ function attachInteractivePty(client, scriptName) {
           ws.send(JSON.stringify({
             type: 'pty_resize',
             scriptName,
+            project,
             cols: process.stdout.columns || 80,
             rows: process.stdout.rows || 24
           }));

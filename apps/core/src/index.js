@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
 import { fileURLToPath } from 'url';
 import { PackageWatcher } from './package-watcher.js';
 import { ProcessManager } from './process-manager.js';
@@ -50,6 +51,19 @@ async function main() {
 
   const actualPort = await server.start();
   console.log(`[scriptdeck] IPC server listening on http://127.0.0.1:${actualPort} (configured: ${configuredPort})`);
+
+  // Persist active port and PID for CLI discovery
+  try {
+    const sidecarStateDir = path.join(os.homedir(), '.gemini', 'config', 'sidecars', 'scriptdeck');
+    if (!fs.existsSync(sidecarStateDir)) fs.mkdirSync(sidecarStateDir, { recursive: true });
+    fs.writeFileSync(path.join(sidecarStateDir, 'daemon.json'), JSON.stringify({
+      port: actualPort,
+      pid: process.pid,
+      updatedAt: Date.now()
+    }, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('[scriptdeck] Could not persist daemon state:', err.message);
+  }
 
   // 4. Inject UI Bundle into Antigravity desktop window via CDP
   const candidateBundlePaths = [

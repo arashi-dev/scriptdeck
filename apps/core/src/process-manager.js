@@ -1,3 +1,4 @@
+import fs from 'fs';
 import { spawn, execFile } from 'child_process';
 import { EventEmitter } from 'events';
 import { buildScriptCommand } from './pm-detector.js';
@@ -226,7 +227,9 @@ export class ProcessManager extends EventEmitter {
       startedAt: state.startedAt
     }, project);
 
-    if (options.usePty && pty) {
+    const shouldPty = (options.usePty !== false) && Boolean(pty);
+
+    if (shouldPty) {
       try {
         const isWin = process.platform === 'win32';
         const file = isWin ? (process.env.COMSPEC || 'cmd.exe') : (process.env.SHELL || '/bin/sh');
@@ -236,21 +239,31 @@ export class ProcessManager extends EventEmitter {
 
         const ptyProcess = pty.spawn(file, ptyArgs, {
           name: 'xterm-256color',
-          cols: options.cols || 80,
-          rows: options.rows || 24,
+          cols: options.cols || 120,
+          rows: options.rows || 30,
           cwd: workingDir,
-          useConpty: false,
+          useConpty: isWin,
           env: {
             ...process.env,
             FORCE_COLOR: '1',
-            TERM: 'xterm-256color'
+            TERM: 'xterm-256color',
+            TURBO_UI: 'tui'
           }
         });
 
         state.pid = ptyProcess.pid;
         state.ptyProcess = ptyProcess;
-        state.childProcess = null;
-        state.stdin = null;
+        state.childProcess = ptyProcess;
+        state.stdin = {
+          write: (chunk, enc, cb) => {
+            ptyProcess.write(chunk);
+            if (typeof enc === 'function') enc();
+            else if (typeof cb === 'function') cb();
+            return true;
+          },
+          writable: true,
+          end: () => {}
+        };
         state.isPty = true;
 
         ptyProcess.onData((data) => {
@@ -318,6 +331,7 @@ export class ProcessManager extends EventEmitter {
         const text = chunk.toString();
         const entry = state.logBuffer.append(text, 'stdout');
         this.emit('log', scriptName, entry, project);
+        this.emit('pty_data', scriptName, text, project);
         this.evaluatePromptHooks(scriptName, text, state, project);
       });
 
@@ -325,6 +339,7 @@ export class ProcessManager extends EventEmitter {
         const text = chunk.toString();
         const entry = state.logBuffer.append(text, 'stderr');
         this.emit('log', scriptName, entry, project);
+        this.emit('pty_data', scriptName, text, project);
         this.evaluatePromptHooks(scriptName, text, state, project);
       });
 
@@ -381,9 +396,10 @@ export class ProcessManager extends EventEmitter {
    * @param {string} scriptName - Target script name
    * @param {string} data - Input string to write to stdin
    * @param {string} [project] - Optional project identifier
+   * @param {object} [options] - Optional input options ({ raw: boolean })
    * @returns {boolean} Whether input was successfully written
    */
-  sendInput(scriptName, data, project = null) {
+  sendInput(scriptName, data, project = null, options = {}) {
     if (typeof data !== 'string') {
       throw new TypeError('Input data must be a string');
     }
@@ -395,8 +411,14 @@ export class ProcessManager extends EventEmitter {
       throw new Error(`Cannot send input: script '${scriptName}' is not running`);
     }
 
+    const isRaw = Boolean(options.raw);
+
     if (state.ptyProcess) {
-      state.ptyProcess.write(data);
+      const formattedData = isRaw
+        ? data
+        : (data.endsWith('\r\n') || data.endsWith('\n') || data.endsWith('\r') ? data : `${data}\r\n`);
+      state.ptyProcess.write(formattedData);
+
       if (state.status === 'needs_interaction') {
         state.status = 'running';
         this.emit('status', scriptName, {
@@ -406,10 +428,15 @@ export class ProcessManager extends EventEmitter {
           startedAt: state.startedAt
         }, project);
       }
-      const entry = state.logBuffer.append(`❯ ${data.trimEnd()}\n`, 'stdin');
-      const inputEvent = { text: data, raw: data, timestamp: Date.now() };
-      this.emit('input', scriptName, inputEvent, project);
-      this.emit('log', scriptName, entry, project);
+
+      // In interactive terminal sessions, raw keystrokes are echoed by the shell/TUI itself;
+      // only record line-based form inputs to the log buffer for audit trail
+      if (!isRaw) {
+        const entry = state.logBuffer.append(`❯ ${data.trimEnd()}\n`, 'stdin');
+        const inputEvent = { text: formattedData, raw: data, timestamp: Date.now() };
+        this.emit('input', scriptName, inputEvent, project);
+        this.emit('log', scriptName, entry, project);
+      }
       return true;
     }
 
@@ -418,7 +445,7 @@ export class ProcessManager extends EventEmitter {
       throw new Error(`Cannot send input: stdin for script '${scriptName}' is not writable`);
     }
 
-    const formattedData = data.endsWith('\n') ? data : `${data}\n`;
+    const formattedData = isRaw ? data : (data.endsWith('\n') ? data : `${data}\n`);
     stdin.write(formattedData, 'utf-8');
 
     if (state.status === 'needs_interaction') {
@@ -431,16 +458,17 @@ export class ProcessManager extends EventEmitter {
       }, project);
     }
 
-    const inputEvent = {
-      text: formattedData,
-      raw: data,
-      timestamp: Date.now()
-    };
+    if (!isRaw) {
+      const inputEvent = {
+        text: formattedData,
+        raw: data,
+        timestamp: Date.now()
+      };
 
-    // Append to logBuffer with 'stdin' stream type for audit trail
-    const entry = state.logBuffer.append(`❯ ${data.trimEnd()}\n`, 'stdin');
-    this.emit('input', scriptName, inputEvent, project);
-    this.emit('log', scriptName, entry, project);
+      const entry = state.logBuffer.append(`❯ ${data.trimEnd()}\n`, 'stdin');
+      this.emit('input', scriptName, inputEvent, project);
+      this.emit('log', scriptName, entry, project);
+    }
 
     return true;
   }
