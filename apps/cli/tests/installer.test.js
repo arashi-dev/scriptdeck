@@ -8,8 +8,11 @@ import {
   registerMcpInCodexToml,
   getAgentConfigPaths,
   getMcpServerConfig,
-  copyDirRecursive
+  copyDirRecursive,
+  parseSetupArgs,
+  configureGlobalAgentRules
 } from '../../../scripts/setup-agent.js';
+import { readAgentRulesConfig, SCRIPTDECK_MARKER_START, SCRIPTDECK_MARKER_END } from '../src/agent-rules.js';
 
 test('installer: getAgentConfigPaths returns valid path structure', () => {
   const paths = getAgentConfigPaths();
@@ -113,5 +116,130 @@ test('installer: copyDirRecursive copies files while respecting exclusions', () 
     assert.ok(!fs.existsSync(path.join(destDir, 'mcp_config.json')));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('installer: parseSetupArgs handles flags and rejects conflicting combinations', () => {
+  assert.strictEqual(parseSetupArgs([]).globalRule, null);
+  assert.strictEqual(parseSetupArgs(['--', '--global-rule']).globalRule, true);
+  assert.strictEqual(parseSetupArgs(['-y']).globalRule, true);
+  assert.strictEqual(parseSetupArgs(['--yes']).globalRule, true);
+  assert.strictEqual(parseSetupArgs(['--no-global-rule']).globalRule, false);
+  assert.strictEqual(parseSetupArgs(['-n']).globalRule, false);
+  assert.strictEqual(parseSetupArgs(['--no']).globalRule, false);
+
+  assert.throws(
+    () => parseSetupArgs(['--global-rule', '--no-global-rule']),
+    /Cannot combine/
+  );
+  assert.throws(() => parseSetupArgs(['-y', '-n']), /Cannot combine/);
+});
+
+test('installer: configureGlobalAgentRules prompts on first TTY run, persists choice, and honors opt-out on re-runs', async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-setup-rules-'));
+  fs.mkdirSync(path.join(homeDir, '.gemini'), { recursive: true });
+  fs.mkdirSync(path.join(homeDir, '.codex'), { recursive: true });
+
+  try {
+    // 1. First TTY run declining prompt -> persists false, does not prompt on re-run
+    let promptCount = 0;
+    const declined = await configureGlobalAgentRules({
+      homeDir,
+      platform: 'linux',
+      appDataDir: '',
+      isTTY: true,
+      promptFn: async () => {
+        promptCount++;
+        return false;
+      }
+    });
+    assert.strictEqual(promptCount, 1);
+    assert.strictEqual(declined.decision, 'disabled_by_prompt');
+    assert.strictEqual(readAgentRulesConfig({ homeDir }).globalRulesEnabled, false);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), false);
+
+    // 2. Subsequent run without flags honors saved opt-out without prompting
+    const rerunSkipped = await configureGlobalAgentRules({
+      homeDir,
+      platform: 'linux',
+      appDataDir: '',
+      isTTY: true,
+      promptFn: async () => {
+        promptCount++;
+        return true;
+      }
+    });
+    assert.strictEqual(promptCount, 1);
+    assert.strictEqual(rerunSkipped.decision, 'skipped_saved_opt_out');
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), false);
+
+    // 3. Explicit --global-rule overrides saved opt-out and updates preference
+    const flagEnabled = await configureGlobalAgentRules({
+      homeDir,
+      platform: 'linux',
+      appDataDir: '',
+      argv: ['--global-rule'],
+      isTTY: false
+    });
+    assert.strictEqual(flagEnabled.decision, 'enabled_by_flag');
+    assert.strictEqual(readAgentRulesConfig({ homeDir }).globalRulesEnabled, true);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), true);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.codex', 'AGENTS.md')), true);
+
+    // 4. Subsequent re-run updates stale marker block automatically when saved true
+    const geminiPath = path.join(homeDir, '.gemini', 'GEMINI.md');
+    fs.writeFileSync(geminiPath, `${SCRIPTDECK_MARKER_START}\nstale\n${SCRIPTDECK_MARKER_END}\n`, 'utf8');
+    const rerunApplied = await configureGlobalAgentRules({
+      homeDir,
+      platform: 'linux',
+      appDataDir: '',
+      isTTY: false
+    });
+    assert.strictEqual(rerunApplied.decision, 'reapplied_saved_opt_in');
+    assert.ok(!fs.readFileSync(geminiPath, 'utf8').includes('stale'));
+
+    // 5. Explicit --no-global-rule removes blocks and persists false
+    const flagDisabled = await configureGlobalAgentRules({
+      homeDir,
+      platform: 'linux',
+      appDataDir: '',
+      argv: ['--no-global-rule'],
+      isTTY: false
+    });
+    assert.strictEqual(flagDisabled.decision, 'disabled_by_flag');
+    assert.strictEqual(readAgentRulesConfig({ homeDir }).globalRulesEnabled, false);
+    assert.strictEqual(fs.existsSync(geminiPath), false);
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('installer: non-TTY first setup without flags skips safely without locking in opt-out', async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-setup-nontty-'));
+  fs.mkdirSync(path.join(homeDir, '.gemini'), { recursive: true });
+  const logs = [];
+
+  try {
+    let promptCalled = false;
+    const res = await configureGlobalAgentRules({
+      homeDir,
+      platform: 'linux',
+      appDataDir: '',
+      isTTY: false,
+      promptFn: async () => {
+        promptCalled = true;
+        return true;
+      },
+      log: (msg) => logs.push(msg)
+    });
+
+    assert.strictEqual(promptCalled, false);
+    assert.strictEqual(res.decision, 'skipped_non_tty');
+    assert.strictEqual(res.globalRulesEnabled, null);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), false);
+    assert.strictEqual(readAgentRulesConfig({ homeDir }).globalRulesEnabled, null);
+    assert.ok(logs.some(l => l.includes('scriptdeck rules enable --global')));
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });

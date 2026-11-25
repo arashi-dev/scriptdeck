@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
 import { formatTimeAgo, formatDuration, formatStatus, buildTable, formatPsTable, formatLsTable } from '../src/formatter.js';
 import { runCli } from '../src/cli.js';
 
@@ -117,5 +120,86 @@ test('cli: runCli handles ls and ps with mock client', async () => {
     assert.ok(capturedLog.includes('"pid": 4444'));
   } finally {
     console.log = originalLog;
+  }
+});
+
+test('cli: rules subcommand manages project and global rules with JSON, dry-run, and cleanup', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-cli-rules-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const repoDir = path.join(tmpRoot, 'repo');
+  fs.mkdirSync(path.join(homeDir, '.gemini'), { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const runtimeOpts = { homeDir, platform: 'linux', appDataDir: '', cwd: repoDir };
+  const dummyClient = {};
+
+  let capturedLog = '';
+  const originalLog = console.log;
+  console.log = (msg) => { capturedLog += msg + '\n'; };
+
+  try {
+    // 1. rules --help
+    await runCli(['rules', '--help'], dummyClient, runtimeOpts);
+    assert.ok(capturedLog.includes('Usage: scriptdeck rules'));
+
+    // 2. project enable (default -> AGENTS.md)
+    capturedLog = '';
+    await runCli(['rules', 'enable', '--json'], dummyClient, runtimeOpts);
+    const enableProj = JSON.parse(capturedLog);
+    assert.strictEqual(enableProj.scope, 'project');
+    assert.strictEqual(enableProj.results[0].label, 'AGENTS.md');
+    assert.strictEqual(fs.existsSync(path.join(repoDir, 'AGENTS.md')), true);
+
+    // 3. project status using --project flag before --json (ensuring --project does not swallow --json)
+    capturedLog = '';
+    await runCli(['rules', 'status', '--project', '--json'], dummyClient, runtimeOpts);
+    const projStatus = JSON.parse(capturedLog);
+    assert.strictEqual(projStatus.scope, 'project');
+    assert.strictEqual(projStatus.targets[0].status, 'installed');
+
+    // 4. global enable --global --json persists preference and updates ~/.gemini/GEMINI.md
+    capturedLog = '';
+    await runCli(['rules', 'enable', '--global', '--json'], dummyClient, runtimeOpts);
+    const enableGlobal = JSON.parse(capturedLog);
+    assert.strictEqual(enableGlobal.scope, 'global');
+    assert.strictEqual(enableGlobal.globalRulesEnabled, true);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), true);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.scriptdeck', 'config.json')), true);
+
+    // 5. combined status --json reports both global and project
+    capturedLog = '';
+    await runCli(['rules', '--json'], dummyClient, runtimeOpts);
+    const combinedStatus = JSON.parse(capturedLog);
+    assert.strictEqual(combinedStatus.global.globalRulesEnabled, true);
+    assert.strictEqual(combinedStatus.project.targets[0].status, 'installed');
+
+    // 6. project disable via 'remove' alias deletes empty AGENTS.md
+    capturedLog = '';
+    await runCli(['rules', 'remove', '--project', repoDir], dummyClient, runtimeOpts);
+    assert.strictEqual(fs.existsSync(path.join(repoDir, 'AGENTS.md')), false);
+    assert.ok(capturedLog.includes('deleted'));
+
+    // 7. global disable --dry-run does not mutate disk
+    capturedLog = '';
+    await runCli(['rules', 'disable', '-g', '--dry-run', '--json'], dummyClient, runtimeOpts);
+    const dryDisable = JSON.parse(capturedLog);
+    assert.strictEqual(dryDisable.dryRun, true);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), true);
+
+    // 8. global disable removes GEMINI.md and saves globalRulesEnabled=false
+    capturedLog = '';
+    await runCli(['rules', 'disable', '-g', '--json'], dummyClient, runtimeOpts);
+    const realDisable = JSON.parse(capturedLog);
+    assert.strictEqual(realDisable.globalRulesEnabled, false);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), false);
+
+    // 9. conflicting --global and --project rejects cleanly
+    await assert.rejects(
+      () => runCli(['rules', 'status', '--global', '--project'], dummyClient, runtimeOpts),
+      /Cannot combine --global and --project/
+    );
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

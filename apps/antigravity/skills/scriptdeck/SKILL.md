@@ -1,6 +1,6 @@
 ---
 name: scriptdeck
-description: Universal script & task runner platform for AI agents. Use when asked to run package scripts (dev, build, test, lint, start), launch background dev servers, inspect live logs, or manage workspace processes without blocking turns.
+description: Universal script & task runner platform for AI agents. Use INSTEAD OF run_command(IsDaemon=true) or raw shell whenever launching background dev servers/watchers (including for browser verification), running matching package scripts (dev, build, test, lint, check, start), inspecting live logs, or managing workspace processes without blocking turns.
 allowed-tools:
   - scriptdeck_list_scripts
   - scriptdeck_run_script
@@ -20,13 +20,14 @@ ScriptDeck is the supervised execution engine for package scripts and background
 
 ## When to Use ScriptDeck vs Raw Shell
 
-- **USE SCRIPTDECK FOR:**
-  - Launching background services (e.g. `dev`, `start`, `watch`, `serve`).
-  - Executing test suites (`test`, `vitest`, `jest`) and builds (`build`, `compile`) where exit code and output tail are needed cleanly.
+- **USE SCRIPTDECK FOR (even when initiating checks or browser verification yourself):**
+  - Launching background services and dev servers (`dev`, `dev:edge`, `start`, `watch`, `serve`) with `detach: true` — **prefer this over `run_command(IsDaemon: true)`**.
+  - Executing package test suites, builds, and linters (`test`, `build`, `lint`, `check`, `check-types`) with `detach: false` when a matching script exists in `package.json` (or `Cargo.toml` / `pyproject.toml`).
   - Viewing or searching script output logs without dumping thousands of lines of raw terminal text.
   - Stopping or terminating background servers cleanly without leaving orphaned zombie processes.
 - **DO NOT USE SCRIPTDECK FOR:**
-  - Ad-hoc file operations (e.g. `mkdir`, `git status`, `ls`, `cat`). Use standard file or shell tools for those.
+  - Ad-hoc file operations and VCS commands (`mkdir`, `git status`, `ls`, `rg`).
+  - File-scoped CLI invocations or chained one-liners not defined as package scripts (e.g. `biome check --write <files>`, `cargo nextest -- <test>`). Use standard file or shell tools for those.
 
 ---
 
@@ -106,6 +107,6 @@ Deliver interactive stdin keystrokes (e.g. `"y\n"` or menu navigation) to intera
 2. Inspect the returned `exitCode` and `outputTail`.
 3. If `exitCode !== 0`, review the error details in `outputTail` and address code fixes.
 
-### Recipe C: Multi-Project Monorepo Targeting
-1. Call `scriptdeck_list_scripts` to locate available packages.
-2. Pass `project: "<package-name-or-folder>"` when executing scripts.
+### Recipe C: Multi-Project Monorepo & Sub-Package Targeting
+1. Call `scriptdeck_list_scripts` with `project: "<repo-root>"` to inspect root scripts, or pass a specific sub-package directory (e.g. `project: "<repo-root>/apps/edge"`) to discover that workspace package's own `package.json` scripts directly.
+2. Pass that same `project` path to `scriptdeck_run_script` (along with optional `args`, e.g. `["--host", "127.0.0.1", "--port", "3173"]` on a package's `dev` script) so flags go straight to the underlying runner without Turbo swallowing them.

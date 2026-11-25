@@ -2,8 +2,10 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import http from 'http';
+import readline from 'readline/promises';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import { applyRules, readAgentRulesConfig } from '../apps/cli/src/agent-rules.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -165,11 +167,152 @@ export function installSkillToRoot(sourceSkillPath, agentEnvDir, skillRelativeDi
 }
 
 /**
+ * Parses setup-agent CLI flags for global agent rule installation.
+ */
+export function parseSetupArgs(argv = []) {
+  let sawYes = false;
+  let sawNo = false;
+
+  for (const arg of argv) {
+    if (arg === '--') continue;
+    if (arg === '--global-rule' || arg === '-y' || arg === '--yes') {
+      sawYes = true;
+    } else if (arg === '--no-global-rule' || arg === '-n' || arg === '--no') {
+      sawNo = true;
+    }
+  }
+
+  if (sawYes && sawNo) {
+    throw new Error('Cannot combine --global-rule/-y/--yes with --no-global-rule/-n/--no.');
+  }
+
+  return {
+    globalRule: sawYes ? true : (sawNo ? false : null)
+  };
+}
+
+async function defaultPromptGlobalRule(question) {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout
+  });
+  try {
+    const answer = await rl.question(question);
+    const trimmed = answer.trim().toLowerCase();
+    return trimmed === '' || trimmed === 'y' || trimmed === 'yes';
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * Configures optional global agent rules according to CLI flags, persisted user
+ * preference (~/.scriptdeck/config.json), or an interactive first-setup prompt.
+ */
+export async function configureGlobalAgentRules(options = {}) {
+  const log = options.log || (() => {});
+  const parsed = parseSetupArgs(options.argv || []);
+  const explicitChoice =
+    typeof options.globalRule === 'boolean' ? options.globalRule : parsed.globalRule;
+
+  const ruleOpts = {
+    homeDir: options.homeDir,
+    appDataDir: options.appDataDir,
+    configPath: options.configPath,
+    platform: options.platform,
+    dryRun: Boolean(options.dryRun)
+  };
+
+  if (explicitChoice !== null) {
+    const res = applyRules({
+      ...ruleOpts,
+      scope: 'global',
+      action: explicitChoice ? 'enable' : 'disable',
+      persistConfig: true
+    });
+    log(
+      explicitChoice
+        ? `   ✅ Global agent rules enabled (${res.results.length} detected client(s)).`
+        : '   ℹ️ Global agent rules disabled (saved preference).'
+    );
+    return {
+      decision: explicitChoice ? 'enabled_by_flag' : 'disabled_by_flag',
+      ...res
+    };
+  }
+
+  const saved = readAgentRulesConfig(ruleOpts);
+  if (saved.globalRulesEnabled === true) {
+    const res = applyRules({
+      ...ruleOpts,
+      scope: 'global',
+      action: 'enable',
+      persistConfig: false
+    });
+    log(`   ✅ Global agent rules updated (${res.results.length} detected client(s), saved preference).`);
+    return {
+      decision: 'reapplied_saved_opt_in',
+      ...res
+    };
+  }
+
+  if (saved.globalRulesEnabled === false) {
+    log('   ℹ️ Global agent rules skipped (saved opt-out in ~/.scriptdeck/config.json).');
+    return {
+      decision: 'skipped_saved_opt_out',
+      globalRulesEnabled: false,
+      configPath: saved.configPath,
+      results: []
+    };
+  }
+
+  const isTTY =
+    options.isTTY !== undefined
+      ? Boolean(options.isTTY)
+      : Boolean(process.stdin.isTTY && process.stdout.isTTY);
+
+  if (!isTTY) {
+    log('   ℹ️ Non-interactive setup detected: skipping global agent rule installation.');
+    log('      Enable globally anytime: scriptdeck rules enable --global (or pass --global-rule)');
+    log('      Enable per-project:      scriptdeck rules enable');
+    return {
+      decision: 'skipped_non_tty',
+      globalRulesEnabled: null,
+      configPath: saved.configPath,
+      results: []
+    };
+  }
+
+  const promptFn = options.promptFn || defaultPromptGlobalRule;
+  const accepted = await promptFn(
+    '   Install global ScriptDeck agent rule so AI tools prefer ScriptDeck across all projects? [Y/n] '
+  );
+  const res = applyRules({
+    ...ruleOpts,
+    scope: 'global',
+    action: accepted ? 'enable' : 'disable',
+    persistConfig: true
+  });
+  log(
+    accepted
+      ? `   ✅ Global agent rules enabled (${res.results.length} detected client(s)).`
+      : '   ℹ️ Global agent rules declined (enable later with `scriptdeck rules enable --global` or per-project with `scriptdeck rules enable`).'
+  );
+  return {
+    decision: accepted ? 'enabled_by_prompt' : 'disabled_by_prompt',
+    ...res
+  };
+}
+
+/**
  * Executes full agent-first setup across CLI, Antigravity, and AI assistants
  */
 export async function setupAgent(options = {}) {
   const silent = Boolean(options.silent);
   const log = (...args) => { if (!silent) console.log(...args); };
+  const argv = options.argv || process.argv.slice(2);
+  parseSetupArgs(argv);
+
   const mcpServerConfig = getMcpServerConfig();
   const home = os.homedir();
 
@@ -295,7 +438,18 @@ export async function setupAgent(options = {}) {
     }
   }
 
-  // 5. Notify running Antigravity Language Server (if active)
+  // 5. Configure optional global AI agent rules (ask once on first interactive setup)
+  log('\n5. Configuring global ScriptDeck agent rules...');
+  await configureGlobalAgentRules({
+    argv,
+    globalRule: options.globalRule,
+    isTTY: options.isTTY,
+    promptFn: options.promptFn,
+    dryRun: options.dryRun,
+    log
+  });
+
+  // 6. Notify running Antigravity Language Server (if active)
   try {
     const daemonDir = path.join(home, '.gemini', 'antigravity', 'daemon');
     if (fs.existsSync(daemonDir)) {
@@ -329,7 +483,7 @@ export async function setupAgent(options = {}) {
   } catch {}
 
   log('\n🎉 Setup complete! Antigravity and all detected AI agents now have ScriptDeck MCP & Skills.');
-  log('   Target repositories require ZERO config files (no AGENTS.md needed).\n');
+  log('   Manage rules anytime via `scriptdeck rules enable|disable [--global]`.\n');
   return true;
 }
 

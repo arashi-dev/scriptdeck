@@ -3,6 +3,7 @@ import { DaemonClient } from './daemon-client.js';
 import { formatLsTable, formatPsTable } from './formatter.js';
 import { getWsStreamUrl } from '@scriptdeck/shared';
 import { runMcpServer } from './mcp-server.js';
+import { applyRules } from './agent-rules.js';
 
 const RESERVED_COMMANDS = new Set([
   'ls', 'list',
@@ -15,13 +16,15 @@ const RESERVED_COMMANDS = new Set([
   'send',
   'daemon',
   'mcp',
+  'rules',
   'help', '--help', '-h',
   '--version', '-v'
 ]);
 
-export async function runCli(argv = process.argv.slice(2), clientOverride = null) {
+export async function runCli(argv = process.argv.slice(2), clientOverride = null, runtimeOptions = {}) {
   let port = null;
   let project = null;
+  let explicitProjectFlag = false;
   const filteredArgv = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -30,9 +33,13 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
       port = parseInt(argv[++i], 10);
     } else if (a.startsWith('--port=')) {
       port = parseInt(a.slice(7), 10);
-    } else if (a === '--project' && i + 1 < argv.length) {
-      project = argv[++i];
+    } else if (a === '--project') {
+      explicitProjectFlag = true;
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
+        project = argv[++i];
+      }
     } else if (a.startsWith('--project=')) {
+      explicitProjectFlag = true;
       project = a.slice(10);
     } else {
       filteredArgv.push(a);
@@ -51,7 +58,7 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
     return;
   }
 
-  const resolvedProject = project || process.cwd();
+  const resolvedProject = project || runtimeOptions.cwd || process.cwd();
 
   const firstArg = filteredArgv[0];
 
@@ -94,6 +101,9 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
     case 'mcp':
       await handleMcp(client, filteredArgv.slice(1));
       break;
+    case 'rules':
+      await handleRules(filteredArgv.slice(1), resolvedProject, explicitProjectFlag, runtimeOptions);
+      break;
     default:
       printHelp();
   }
@@ -115,6 +125,7 @@ Commands:
   send <script> "<input>"  Send standard input to a running script
   daemon [status|stop]     Inspect or manage the background daemon
   mcp                      Start Model Context Protocol (MCP) server over stdio
+  rules [enable|disable|status] Manage AI agent rules globally or per project
 
 Flags:
   --project <name>         Target a specific project in multi-project workspaces
@@ -123,6 +134,138 @@ Flags:
   --no-color               Strip ANSI escape codes from output
   -d, --detach             Run script in the background daemon and exit immediately
 `);
+}
+
+function printRulesHelp() {
+  console.log(`
+Usage: scriptdeck rules <enable|disable|status> [options]
+       scriptdeck rules <add|remove> [options]
+
+Manage ScriptDeck agent instruction blocks (<!-- scriptdeck:start/end -->)
+globally across detected AI agents or per project (AGENTS.md by default).
+
+Subcommands:
+  enable, add              Install or update the ScriptDeck rule block
+  disable, remove          Remove the ScriptDeck rule block (deletes file if empty)
+  status                   Show rule status and global preference (default)
+
+Options:
+  -g, --global             Apply to detected global agent files (~/.gemini/GEMINI.md,
+                           ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, OpenCode, Windsurf, Zed)
+  --project [dir]          Apply to project directory (default for enable/disable)
+  --target <list>          Comma-separated target filter (project: agents,gemini,claude,all;
+                           global: gemini,claude,codex,opencode,windsurf,zed,all)
+  --dry-run                Preview planned file changes without writing to disk
+  --json                   Output machine-readable JSON
+  -h, --help               Show this help message
+`);
+}
+
+function formatRuleReport(report) {
+  const lines = [];
+  if (report.scope === 'global') {
+    lines.push(`Global ScriptDeck rules (${report.action}${report.dryRun ? ', dry-run' : ''}):`);
+    if (report.globalRulesEnabled !== undefined) {
+      const prefLabel = report.globalRulesEnabled === null ? 'unset' : String(report.globalRulesEnabled);
+      lines.push(`  Preference (${report.configPath}): globalRulesEnabled=${prefLabel}`);
+    }
+  } else {
+    lines.push(`Project ScriptDeck rules (${report.action}${report.dryRun ? ', dry-run' : ''}) [${report.projectDir}]:`);
+  }
+
+  const items = report.targets || report.results || [];
+  if (items.length === 0) {
+    lines.push('  (no detected targets)');
+  } else {
+    for (const item of items) {
+      const state = item.action || item.status;
+      lines.push(`  - ${item.label}: ${state} (${item.path})`);
+      if (item.warning) {
+        lines.push(`    warning: ${item.warning}`);
+      }
+    }
+  }
+  return lines.join('\n');
+}
+
+async function handleRules(args, resolvedProject, explicitProjectFlag, runtimeOptions = {}) {
+  if (args.includes('--help') || args.includes('-h')) {
+    printRulesHelp();
+    return;
+  }
+
+  let isGlobal = false;
+  let isProject = explicitProjectFlag;
+  let isDryRun = false;
+  let isJson = false;
+  let target = null;
+  let subcommand = null;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--global' || a === '-g') {
+      isGlobal = true;
+    } else if (a === '--dry-run') {
+      isDryRun = true;
+    } else if (a === '--json') {
+      isJson = true;
+    } else if (a === '--target' && i + 1 < args.length) {
+      target = args[++i];
+    } else if (a.startsWith('--target=')) {
+      target = a.slice(9);
+    } else if (!a.startsWith('-') && subcommand === null) {
+      subcommand = a.toLowerCase();
+    } else if (a.startsWith('-')) {
+      throw new Error(`Unknown option for 'rules': ${a}`);
+    }
+  }
+
+  if (isGlobal && isProject) {
+    throw new Error('Cannot combine --global and --project flags.');
+  }
+
+  const actionMap = {
+    enable: 'enable',
+    add: 'enable',
+    disable: 'disable',
+    remove: 'disable',
+    status: 'status'
+  };
+  const actionKey = subcommand || 'status';
+  const action = actionMap[actionKey];
+  if (!action) {
+    throw new Error(`Unknown rules subcommand '${subcommand}'. Use enable, disable, or status.`);
+  }
+
+  const sharedOpts = {
+    action,
+    target,
+    dryRun: isDryRun,
+    projectDir: resolvedProject,
+    homeDir: runtimeOptions.homeDir,
+    appDataDir: runtimeOptions.appDataDir,
+    configPath: runtimeOptions.configPath,
+    platform: runtimeOptions.platform
+  };
+
+  if (action === 'status' && !isGlobal && !isProject) {
+    const globalReport = applyRules({ ...sharedOpts, scope: 'global' });
+    const projectReport = applyRules({ ...sharedOpts, scope: 'project' });
+    if (isJson) {
+      console.log(JSON.stringify({ global: globalReport, project: projectReport }, null, 2));
+      return;
+    }
+    console.log(`${formatRuleReport(globalReport)}\n\n${formatRuleReport(projectReport)}`);
+    return;
+  }
+
+  const scope = isGlobal ? 'global' : 'project';
+  const report = applyRules({ ...sharedOpts, scope });
+  if (isJson) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  console.log(formatRuleReport(report));
 }
 
 async function handleMcp(client, args) {
