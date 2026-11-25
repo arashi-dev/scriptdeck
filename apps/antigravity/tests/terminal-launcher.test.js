@@ -311,3 +311,35 @@ test('TerminalLauncher proc.onExit callback purges tracked terminal key', async 
   // Key should be purged immediately
   assert.strictEqual(launcher.getTrackedTerminalId('build', null), null);
 });
+
+test('formatTerminalCommand treats needs_interaction as attachable and quotes unsafe args', () => {
+  assert.strictEqual(
+    formatTerminalCommand('setup', 'my-proj', 'needs_interaction'),
+    'scriptdeck attach setup --project my-proj'
+  );
+  assert.strictEqual(
+    formatTerminalCommand('build:prod', 'My App', 'running'),
+    'scriptdeck attach build:prod --project "My App"'
+  );
+});
+
+test('TerminalLauncher re-probes services when stale and invokes onError fallback when unavailable', async () => {
+  let forceRefreshCalls = 0;
+  let errorPayload = null;
+
+  const launcher = new TerminalLauncher({
+    getServices: (forceRefresh) => {
+      if (forceRefresh) forceRefreshCalls++;
+      return { commandsService: null, terminalService: null };
+    },
+    onError: (err) => { errorPayload = err; },
+    delayMs: 1
+  });
+
+  const res = await launcher.openScriptTerminal('dev', 'my-app', 'running');
+  assert.strictEqual(forceRefreshCalls, 1);
+  assert.strictEqual(res.action, 'failed');
+  assert.strictEqual(res.command, 'scriptdeck attach dev --project my-app');
+  assert.ok(errorPayload);
+  assert.strictEqual(errorPayload.command, 'scriptdeck attach dev --project my-app');
+});

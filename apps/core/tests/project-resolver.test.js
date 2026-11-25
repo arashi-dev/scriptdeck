@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { ProjectResolver } from '../src/project-resolver.js';
+import { pathToFileURL } from 'url';
+import { ProjectResolver, canonicalizeDiskPath } from '../src/project-resolver.js';
 import { PackageWatcher } from '../src/package-watcher.js';
 import { ProcessManager } from '../src/process-manager.js';
 import { NotificationService } from '../src/notification-service.js';
@@ -113,5 +114,76 @@ test('ScriptRunnerServer: handles multi-project queries and scoped execution', a
     try {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     } catch {}
+  }
+});
+
+test('canonicalizeDiskPath & ProjectResolver: restores canonical casing and parses file:// URIs', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-casing-'));
+  const mixedDir = path.join(tmpRoot, 'MixedCaseProject');
+  fs.mkdirSync(mixedDir);
+
+  try {
+    const resolver = new ProjectResolver(tmpRoot);
+
+    if (process.platform === 'win32') {
+      const canonical = fs.realpathSync.native(mixedDir);
+      const lowerPath = canonical.toLowerCase();
+      const lowerDriveFileUri = `file:///${lowerPath.replace(/\\/g, '/').replace(/^([a-z]):/i, (_, d) => `${d.toLowerCase()}%3A`)}`;
+
+      // Existing path from lowercase string or lowercase file:// URI recovers canonical OS casing
+      assert.equal(canonicalizeDiskPath(lowerPath), canonical);
+      assert.equal(resolver.normalizeDiskPath(lowerDriveFileUri), canonical);
+      assert.equal(resolver.resolveProject(lowerPath), canonical);
+      assert.equal(resolver.resolveProject(lowerDriveFileUri), canonical);
+
+      // Non-existent Windows path falls back to uppercase drive letter
+      assert.equal(
+        canonicalizeDiskPath('e:\\nonexistent-scriptdeck-dir\\sub'),
+        'E:\\nonexistent-scriptdeck-dir\\sub'
+      );
+
+      // listProjects deduplicates entries differing only by Windows casing
+      resolver.projectMap.set('mixed-upper', canonical);
+      resolver.projectMap.set('mixed-lower', lowerPath);
+      const list = resolver.listProjects();
+      const matching = list.filter(p => p.dir.toLowerCase() === canonical.toLowerCase());
+      assert.equal(matching.length, 1);
+    } else {
+      const fileUri = pathToFileURL(mixedDir).href;
+      assert.equal(canonicalizeDiskPath(fileUri), path.normalize(mixedDir));
+      assert.equal(resolver.resolveProject(fileUri), path.normalize(mixedDir));
+      assert.equal(canonicalizeDiskPath('file:///tmp/scriptdeck-nonexistent'), '/tmp/scriptdeck-nonexistent');
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('ProjectResolver.resolveProjectMeta: returns canonical dir and all alias labels', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-meta-'));
+  const projDir = path.join(tmpRoot, 'MyCoolRepo');
+  fs.mkdirSync(projDir);
+
+  try {
+    const resolver = new ProjectResolver(projDir);
+    const canonical = resolver.normalizeDiskPath(projDir);
+    resolver._addProjectAlias('Cool Display Name', canonical);
+
+    const byPath = resolver.resolveProjectMeta(canonical.toLowerCase());
+    assert.equal(byPath.dir, canonical);
+    assert.ok(byPath.labels.includes('MyCoolRepo'));
+    assert.ok(byPath.labels.includes('Cool Display Name'));
+
+    const byLabel = resolver.resolveProjectMeta('Cool Display Name');
+    assert.equal(byLabel.dir, canonical);
+    assert.ok(byLabel.labels.includes('MyCoolRepo'));
+    assert.ok(byLabel.labels.includes('Cool Display Name'));
+
+    const listed = resolver.listProjects().find(p => p.dir === canonical);
+    assert.ok(listed);
+    assert.ok(Array.isArray(listed.labels));
+    assert.ok(listed.labels.includes('Cool Display Name'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

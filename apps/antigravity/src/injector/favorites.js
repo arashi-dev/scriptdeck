@@ -1,8 +1,9 @@
-/**
- * Favorite Scripts manager for Antigravity Script Menu
- */
+import { sortScriptsWithFavorites } from '@scriptdeck/shared';
+
 export const STORAGE_PREFIX = 'agy_favorite_scripts_';
 const memoryFallbackMap = new Map();
+
+export { sortScriptsWithFavorites };
 
 /**
  * Returns the storage key for a project.
@@ -86,7 +87,7 @@ export async function toggleFavoriteRemote(scriptName, project, apiBase = 'http:
 }
 
 /**
- * Migrates any legacy localStorage favorites to the daemon.
+ * Migrates any legacy localStorage favorites for a specific project to the daemon.
  */
 export async function migrateLegacyFavorites(project, apiBase, storage = (typeof window !== 'undefined' ? window.localStorage : null)) {
   if (!storage) return;
@@ -109,23 +110,22 @@ export async function migrateLegacyFavorites(project, apiBase, storage = (typeof
 }
 
 /**
- * Sorts scripts:
- * 1. Favorited scripts first
- * 2. Non-favorited scripts next
- * 3. Within each group: alphanumeric order (localeCompare with numeric: true)
+ * Migrates all legacy localStorage favorite keys across projects to the daemon.
  */
-export function sortScriptsWithFavorites(scripts, favoritesSet = null) {
-  if (!Array.isArray(scripts)) return [];
-  const favs = favoritesSet instanceof Set
-    ? favoritesSet
-    : (favoritesSet ? new Set(favoritesSet) : null);
-
-  return [...scripts].sort((a, b) => {
-    const aFav = favs ? favs.has(a.name) : Boolean(a.isFavorite);
-    const bFav = favs ? favs.has(b.name) : Boolean(b.isFavorite);
-    if (aFav !== bFav) {
-      return aFav ? -1 : 1;
+export async function migrateAllLegacyFavorites(apiBase, storage = (typeof window !== 'undefined' ? window.localStorage : null)) {
+  if (!storage || typeof storage.length !== 'number' || typeof storage.key !== 'function') return;
+  try {
+    const keysToMigrate = [];
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (k && k.startsWith(STORAGE_PREFIX)) {
+        keysToMigrate.push(k);
+      }
     }
-    return (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' });
-  });
+    for (const k of keysToMigrate) {
+      const projKey = k.slice(STORAGE_PREFIX.length);
+      const proj = projKey === '__default__' ? null : projKey;
+      await migrateLegacyFavorites(proj, apiBase, storage);
+    }
+  } catch {}
 }

@@ -1,25 +1,42 @@
 /**
  * TerminalLauncher discovers Antigravity's internal command & terminal services
- * and launches native integrated terminals for running ('scriptdeck attach')
- * or stopped ('scriptdeck logs') scripts, with Option B session tracking & re-use.
+ * and launches native integrated terminals for active ('scriptdeck attach')
+ * or non-running ('scriptdeck logs') scripts, with session tracking, Fiber
+ * re-discovery, cross-platform argument quoting, and failure toast fallback.
  */
 
 export function getScriptTerminalKey(scriptName, project = null) {
   return project ? `${project}::${scriptName}` : scriptName;
 }
 
-export function formatTerminalCommand(scriptName, project = null, isRunning = false) {
-  const safeScript = scriptName.includes(' ') ? `"${scriptName}"` : scriptName;
-  const projectArg = project ? ` --project ${project.includes(' ') ? `"${project}"` : project}` : '';
+function quoteShellArg(val) {
+  const str = String(val || '');
+  if (!str) return '""';
+  if (/^[a-zA-Z0-9._:/@-]+$/.test(str)) {
+    return str;
+  }
+  return `"${str.replace(/"/g, '\\"')}"`;
+}
 
-  if (isRunning) {
+export function formatTerminalCommand(scriptName, project = null, statusOrIsRunning = false) {
+  const safeScript = quoteShellArg(scriptName);
+  const projectArg = project ? ` --project ${quoteShellArg(project)}` : '';
+  const isAttachable =
+    statusOrIsRunning === true ||
+    statusOrIsRunning === 'running' ||
+    statusOrIsRunning === 'needs_interaction';
+
+  if (isAttachable) {
     return `scriptdeck attach ${safeScript}${projectArg}`;
   }
   return `scriptdeck logs ${safeScript}${projectArg}`;
 }
 
-export function discoverAntigravityServices(doc = (typeof document !== 'undefined' ? document : null)) {
-  if (typeof window !== 'undefined') {
+export function discoverAntigravityServices(
+  doc = (typeof document !== 'undefined' ? document : null),
+  forceRefresh = false
+) {
+  if (!forceRefresh && typeof window !== 'undefined') {
     if (window.__AGY_COMMANDS_SERVICE__ && window.__AGY_TERMINAL_SERVICE__) {
       return {
         commandsService: window.__AGY_COMMANDS_SERVICE__,
@@ -42,7 +59,7 @@ export function discoverAntigravityServices(doc = (typeof document !== 'undefine
   }
 
   for (const el of allElements) {
-    const fiberKey = Object.keys(el || {}).find(k => k.startsWith('__reactFiber'));
+    const fiberKey = Object.keys(el || {}).find((k) => k.startsWith('__reactFiber'));
     if (!fiberKey) continue;
 
     let root = el[fiberKey];
@@ -138,8 +155,9 @@ export class TerminalLauncher {
   constructor(options = {}) {
     this.scriptToTerminalMap = new Map();
     this.inFlightOpens = new Map();
-    this.getServices = options.getServices || (() => discoverAntigravityServices());
+    this.getServices = options.getServices || ((forceRefresh = false) => discoverAntigravityServices(undefined, forceRefresh));
     this.delayMs = options.delayMs !== undefined ? options.delayMs : 200;
+    this.onError = options.onError || null;
   }
 
   getTrackedTerminalId(scriptName, project = null) {
@@ -151,14 +169,14 @@ export class TerminalLauncher {
     return isTerminalAlive(terminalId, terminalService);
   }
 
-  async openScriptTerminal(scriptName, project = null, isRunning = false) {
+  async openScriptTerminal(scriptName, project = null, statusOrIsRunning = false) {
     const key = getScriptTerminalKey(scriptName, project);
 
     if (this.inFlightOpens.has(key)) {
       return this.inFlightOpens.get(key);
     }
 
-    const openPromise = this._executeOpenScriptTerminal(scriptName, project, isRunning, key);
+    const openPromise = this._executeOpenScriptTerminal(scriptName, project, statusOrIsRunning, key);
     this.inFlightOpens.set(key, openPromise);
 
     try {
@@ -168,10 +186,19 @@ export class TerminalLauncher {
     }
   }
 
-  async _executeOpenScriptTerminal(scriptName, project, isRunning, key) {
-    const { commandsService, terminalService } = this.getServices();
+  async _executeOpenScriptTerminal(scriptName, project, statusOrIsRunning, key) {
+    const cmd = formatTerminalCommand(scriptName, project, statusOrIsRunning);
 
-    // Option B: Check if an active terminal is already tracked for this script
+    let services = this.getServices(false) || {};
+    let { commandsService, terminalService } = services;
+
+    if (!commandsService || !terminalService) {
+      services = this.getServices(true) || {};
+      commandsService = services.commandsService;
+      terminalService = services.terminalService;
+    }
+
+    // Check if an active terminal is already tracked for this script
     if (this.scriptToTerminalMap.has(key)) {
       const existingId = this.scriptToTerminalMap.get(key);
       const isStillAlive = this.isTerminalAlive(existingId, terminalService);
@@ -197,59 +224,92 @@ export class TerminalLauncher {
       this.scriptToTerminalMap.delete(key);
     }
 
-    // Capture existing terminal IDs before opening a new tab
-    const existingIds = new Set(terminalService?.processesById ? Array.from(terminalService.processesById.keys()) : []);
-
-    // Open native terminal tab in Antigravity
-    if (commandsService && typeof commandsService.executeCommand === 'function') {
-      await commandsService.executeCommand('openNewTerminalTab');
+    if (!commandsService || typeof commandsService.executeCommand !== 'function') {
+      const reason = 'Antigravity terminal service unavailable';
+      this.onError?.({ scriptName, project, command: cmd, reason });
+      return {
+        action: 'failed',
+        terminalId: null,
+        command: cmd,
+        reused: false,
+        error: reason
+      };
     }
 
-    // Wait and find the newly created terminalId
-    let newTerminalId = null;
-    let proc = null;
-    const maxAttempts = 15;
-    const pollInterval = 50;
+    const trySpawnTab = async (cmdSvc, termSvc) => {
+      const existingIds = new Set(termSvc?.processesById ? Array.from(termSvc.processesById.keys()) : []);
+      await cmdSvc.executeCommand('openNewTerminalTab');
 
-    for (let i = 0; i < maxAttempts; i++) {
-      if (terminalService?.processesById) {
-        for (const [id, p] of terminalService.processesById.entries()) {
-          if (!existingIds.has(id)) {
-            newTerminalId = id;
-            proc = p;
-            break;
+      let newTerminalId = null;
+      let proc = null;
+      const maxAttempts = 15;
+      const pollInterval = 50;
+
+      for (let i = 0; i < maxAttempts; i++) {
+        if (termSvc?.processesById) {
+          for (const [id, p] of termSvc.processesById.entries()) {
+            if (!existingIds.has(id)) {
+              newTerminalId = id;
+              proc = p;
+              break;
+            }
           }
         }
+        if (newTerminalId) break;
+        await new Promise((r) => setTimeout(r, pollInterval));
       }
-      if (newTerminalId) break;
-      await new Promise(r => setTimeout(r, pollInterval));
-    }
+      return { newTerminalId, proc };
+    };
 
-    // Format command to dispatch
-    const cmd = formatTerminalCommand(scriptName, project, isRunning);
-
-    if (newTerminalId) {
-      this.scriptToTerminalMap.set(key, newTerminalId);
-
-      // Listen for process exit / tab close to immediately clean tracking map
-      if (proc && typeof proc.onExit === 'function') {
+    let spawnRes = { newTerminalId: null, proc: null };
+    try {
+      spawnRes = await trySpawnTab(commandsService, terminalService);
+    } catch {
+      // Cached commandsService might have gone stale; re-probe Fiber once and retry
+      const refreshed = this.getServices(true) || {};
+      commandsService = refreshed.commandsService;
+      terminalService = refreshed.terminalService;
+      if (commandsService && typeof commandsService.executeCommand === 'function') {
         try {
-          proc.onExit(() => {
-            if (this.scriptToTerminalMap.get(key) === newTerminalId) {
-              this.scriptToTerminalMap.delete(key);
-            }
-          });
+          spawnRes = await trySpawnTab(commandsService, terminalService);
         } catch {}
       }
+    }
 
-      // Wait a tick for shell prompt initialization
-      if (this.delayMs > 0) {
-        await new Promise(r => setTimeout(r, this.delayMs));
-      }
+    const { newTerminalId, proc } = spawnRes;
 
-      if (proc && typeof proc.input === 'function') {
-        await proc.input(`${cmd}\r\n`);
-      }
+    if (!newTerminalId) {
+      const reason = 'Could not spawn integrated terminal tab';
+      this.onError?.({ scriptName, project, command: cmd, reason });
+      return {
+        action: 'failed',
+        terminalId: null,
+        command: cmd,
+        reused: false,
+        error: reason
+      };
+    }
+
+    this.scriptToTerminalMap.set(key, newTerminalId);
+
+    // Listen for process exit / tab close to immediately clean tracking map
+    if (proc && typeof proc.onExit === 'function') {
+      try {
+        proc.onExit(() => {
+          if (this.scriptToTerminalMap.get(key) === newTerminalId) {
+            this.scriptToTerminalMap.delete(key);
+          }
+        });
+      } catch {}
+    }
+
+    // Wait a tick for shell prompt initialization
+    if (this.delayMs > 0) {
+      await new Promise((r) => setTimeout(r, this.delayMs));
+    }
+
+    if (proc && typeof proc.input === 'function') {
+      await proc.input(`${cmd}\r\n`);
     }
 
     return {

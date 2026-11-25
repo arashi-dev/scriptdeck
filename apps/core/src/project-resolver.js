@@ -1,6 +1,44 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { fileURLToPath } from 'url';
+
+/**
+ * Decodes a file:// URI or filesystem path and returns an OS-canonical path.
+ * On Windows, restores canonical drive-letter and directory casing via realpathSync.native
+ * (falling back to uppercasing the drive letter if the path does not exist on disk).
+ */
+export function canonicalizeDiskPath(uriOrPath) {
+  if (!uriOrPath || typeof uriOrPath !== 'string') return null;
+  let clean = uriOrPath.trim();
+  if (!clean) return null;
+
+  if (clean.startsWith('file://')) {
+    try {
+      clean = fileURLToPath(clean);
+    } catch {
+      clean = decodeURIComponent(clean.replace(/^file:\/\//i, ''));
+      if (/^\/[a-zA-Z]:/.test(clean)) {
+        clean = clean.slice(1);
+      }
+    }
+  }
+
+  clean = path.normalize(clean);
+
+  if (process.platform === 'win32') {
+    if (fs.existsSync(clean)) {
+      try {
+        return fs.realpathSync.native(clean);
+      } catch {}
+    }
+    if (/^[a-zA-Z]:/.test(clean)) {
+      clean = clean[0].toUpperCase() + clean.slice(1);
+    }
+  }
+
+  return clean;
+}
 
 /**
  * Resolves project labels to absolute local filesystem directories
@@ -8,34 +46,46 @@ import os from 'os';
  */
 export class ProjectResolver {
   constructor(defaultCwd = process.cwd()) {
-    this.defaultCwd = this.normalizeDiskPath(defaultCwd);
+    this.defaultCwd = this.normalizeDiskPath(path.resolve(defaultCwd));
     this.geminiDir = path.join(
       process.env.USERPROFILE || process.env.HOME || os.homedir(),
       '.gemini'
     );
     this.configProjectsDir = path.join(this.geminiDir, 'config', 'projects');
     this.projectsJsonPath = path.join(this.geminiDir, 'projects.json');
-    this.projectMap = new Map(); // normalized project label -> absolute directory path
+    this.projectMap = new Map(); // normalized project label -> canonical directory path
+    this.dirLabelsMap = new Map(); // normalized directory key -> Set of label strings
     this.refresh();
   }
 
+  _dirDedupKey(dir) {
+    if (!dir) return '';
+    return process.platform === 'win32' ? dir.toLowerCase() : dir;
+  }
+
+  _addProjectAlias(label, diskPath) {
+    if (!diskPath) return;
+    const dedupKey = this._dirDedupKey(diskPath);
+    if (!this.dirLabelsMap.has(dedupKey)) {
+      this.dirLabelsMap.set(dedupKey, new Set());
+    }
+    const labelSet = this.dirLabelsMap.get(dedupKey);
+    const baseName = path.basename(diskPath);
+    if (baseName) {
+      labelSet.add(baseName);
+    }
+    if (label && typeof label === 'string' && label.trim()) {
+      const trimmed = label.trim();
+      labelSet.add(trimmed);
+      this.projectMap.set(trimmed.toLowerCase(), diskPath);
+    }
+  }
+
   /**
-   * Normalizes a file URI or path into a standard Windows/POSIX path.
+   * Normalizes a file URI or path into a canonical local filesystem path.
    */
   normalizeDiskPath(uriOrPath) {
-    if (!uriOrPath) return null;
-    let clean = uriOrPath;
-
-    if (clean.startsWith('file:///')) {
-      clean = decodeURIComponent(clean.replace(/^file:\/\/\/?/, ''));
-    }
-
-    clean = path.normalize(clean);
-    // Standardize drive letter on Windows to lowercase
-    if (/^[a-zA-Z]:[/\\]/.test(clean)) {
-      clean = clean[0].toLowerCase() + clean.slice(1);
-    }
-    return clean;
+    return canonicalizeDiskPath(uriOrPath);
   }
 
   /**
@@ -43,11 +93,13 @@ export class ProjectResolver {
    */
   refresh() {
     this.projectMap.clear();
+    this.dirLabelsMap.clear();
 
     // 1. Add default workspace
     if (this.defaultCwd) {
       const baseName = path.basename(this.defaultCwd).toLowerCase();
       this.projectMap.set(baseName, this.defaultCwd);
+      this._addProjectAlias(path.basename(this.defaultCwd), this.defaultCwd);
     }
 
     // 2. Read ~/.gemini/projects.json
@@ -59,7 +111,7 @@ export class ProjectResolver {
           for (const [projPath, label] of Object.entries(data.projects)) {
             const diskPath = this.normalizeDiskPath(projPath);
             if (diskPath && fs.existsSync(diskPath)) {
-              if (label) this.projectMap.set(label.toLowerCase().trim(), diskPath);
+              this._addProjectAlias(label, diskPath);
               const folderName = path.basename(diskPath).toLowerCase().trim();
               if (!this.projectMap.has(folderName)) {
                 this.projectMap.set(folderName, diskPath);
@@ -96,15 +148,16 @@ export class ProjectResolver {
 
             if (diskPath && fs.existsSync(diskPath)) {
               if (data.name) {
-                this.projectMap.set(data.name.toLowerCase().trim(), diskPath);
+                this._addProjectAlias(data.name, diskPath);
               }
               if (data.id) {
-                this.projectMap.set(data.id.toLowerCase().trim(), diskPath);
+                this._addProjectAlias(data.id, diskPath);
               }
               const folderName = path.basename(diskPath).toLowerCase().trim();
               if (!this.projectMap.has(folderName)) {
                 this.projectMap.set(folderName, diskPath);
               }
+              this._addProjectAlias(null, diskPath);
             }
           } catch {}
         }
@@ -125,6 +178,9 @@ export class ProjectResolver {
     }
 
     const trimmed = projectIdentifier.trim();
+    if (!trimmed) {
+      return this.defaultCwd;
+    }
     const lower = trimmed.toLowerCase();
 
     // Check directly in cache
@@ -132,9 +188,10 @@ export class ProjectResolver {
       return this.projectMap.get(lower);
     }
 
-    // Check if it's already an existing directory
-    const normalized = this.normalizeDiskPath(path.resolve(trimmed));
-    if (fs.existsSync(normalized) && fs.statSync(normalized).isDirectory()) {
+    // Check if it's already an existing directory (including file:// URIs)
+    const decoded = trimmed.startsWith('file://') ? this.normalizeDiskPath(trimmed) : trimmed;
+    const normalized = decoded ? this.normalizeDiskPath(path.resolve(decoded)) : null;
+    if (normalized && fs.existsSync(normalized) && fs.statSync(normalized).isDirectory()) {
       return normalized;
     }
 
@@ -156,6 +213,49 @@ export class ProjectResolver {
   }
 
   /**
+   * Resolves canonical directory path and all known alias labels for a project identifier or directory.
+   */
+  resolveProjectMeta(projectIdentifier = null, explicitDir = null) {
+    const resolvedDir = explicitDir
+      ? (this.normalizeDiskPath(explicitDir) || this.resolveProject(projectIdentifier))
+      : this.resolveProject(projectIdentifier);
+    const dedupKey = this._dirDedupKey(resolvedDir);
+    const labels = new Set();
+
+    if (resolvedDir) {
+      const base = path.basename(resolvedDir);
+      if (base) labels.add(base);
+    }
+
+    const mappedLabels = this.dirLabelsMap.get(dedupKey);
+    if (mappedLabels) {
+      for (const lbl of mappedLabels) {
+        labels.add(lbl);
+      }
+    }
+
+    // Include any label entries in projectMap manually registered for this dir
+    for (const [key, mappedDir] of this.projectMap.entries()) {
+      if (this._dirDedupKey(mappedDir) === dedupKey && key) {
+        labels.add(key);
+      }
+    }
+
+    if (projectIdentifier && typeof projectIdentifier === 'string') {
+      const trimmed = projectIdentifier.trim();
+      const isPath = trimmed.includes('/') || trimmed.includes('\\') || trimmed.startsWith('file:');
+      if (trimmed && !isPath) {
+        labels.add(trimmed);
+      }
+    }
+
+    return {
+      dir: resolvedDir,
+      labels: Array.from(labels)
+    };
+  }
+
+  /**
    * Returns list of all known projects.
    */
   listProjects() {
@@ -163,12 +263,15 @@ export class ProjectResolver {
     const seenDirs = new Set();
 
     for (const [label, dir] of this.projectMap.entries()) {
-      if (seenDirs.has(dir)) continue;
-      seenDirs.add(dir);
+      const dedupKey = this._dirDedupKey(dir);
+      if (seenDirs.has(dedupKey)) continue;
+      seenDirs.add(dedupKey);
       const pkgPath = path.join(dir, 'package.json');
+      const meta = this.resolveProjectMeta(label, dir);
       list.push({
         label,
         dir,
+        labels: meta.labels,
         hasPackageJson: fs.existsSync(pkgPath)
       });
     }

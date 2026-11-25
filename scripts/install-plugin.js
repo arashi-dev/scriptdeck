@@ -75,17 +75,7 @@ try {
     restart_policy: 'always',
     display_name: 'ScriptDeck Daemon',
     description: 'Background script runner, package watcher, and command deck for ScriptDeck.',
-    has_web_ui: true,
-    ui_config: {
-      display_name: 'ScriptDeck Logs',
-      views: [
-        {
-          path: '/',
-          entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
-          title: 'ScriptDeck Logs'
-        }
-      ]
-    }
+    has_web_ui: false
   };
 
   const sidecarJsonPath = path.join(targetSidecarDir, 'sidecar.json');

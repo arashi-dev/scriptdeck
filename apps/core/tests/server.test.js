@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import WebSocket from 'ws';
 import { PackageWatcher } from '../src/package-watcher.js';
 import { ProcessManager } from '../src/process-manager.js';
@@ -31,6 +31,10 @@ test('NotificationService: suppresses notification only when actively viewing', 
   notif.setActiveViewedScript('test');
   notif.setWindowFocused(true);
   assert.strictEqual(notif.shouldNotify('build'), true);
+
+  // 5. Manual stop ('stopped') should suppress completion notification
+  assert.strictEqual(notif.shouldNotify('build', null, 'stopped'), false);
+  assert.strictEqual(notif.notify('build', { status: 'stopped', durationMs: 500, exitCode: 1 }), false);
 });
 
 test('ScriptRunnerServer: exposes REST API for scripts and logs', async () => {
@@ -415,5 +419,195 @@ test('ScriptRunnerServer: shares script status, logs, and /api/ps across project
     pkgWatcher.stopWatching();
     await server.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ScriptRunnerServer: resolves canonical dir and tracks status across file:// URI and lowercased Windows path', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-uri-test-'));
+  const defaultDir = path.join(tmpRoot, 'DefaultHost');
+  const targetDir = path.join(tmpRoot, 'TargetApp');
+  fs.mkdirSync(defaultDir);
+  fs.mkdirSync(targetDir);
+
+  const sleepFixture = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'sleep.js');
+  fs.writeFileSync(path.join(defaultDir, 'package.json'), JSON.stringify({ name: 'default-host', scripts: {} }));
+  fs.writeFileSync(path.join(targetDir, 'package.json'), JSON.stringify({
+    name: 'target-app',
+    scripts: { dev: `node "${sleepFixture.replace(/\\/g, '/')}"` }
+  }));
+
+  const pkgWatcher = new PackageWatcher(defaultDir);
+  const procMgr = new ProcessManager(defaultDir);
+  const notif = new NotificationService();
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    port: 0
+  });
+  server.projectResolver.projectMap.set('target-app', server.projectResolver.normalizeDiskPath(targetDir));
+
+  const port = await server.start();
+  const expectedDir = process.platform === 'win32'
+    ? fs.realpathSync.native(targetDir)
+    : path.normalize(targetDir);
+  const fileUri = process.platform === 'win32'
+    ? `file:///${expectedDir.toLowerCase().replace(/\\/g, '/').replace(/^([a-z]):/i, (_, d) => `${d.toLowerCase()}%3A`)}`
+    : pathToFileURL(expectedDir).href;
+  const variantPath = process.platform === 'win32' ? expectedDir.toLowerCase() : expectedDir;
+
+  try {
+    // 1. Discover scripts via file:// URI and check canonical dir
+    const listUriRes = await fetch(`http://127.0.0.1:${port}/api/scripts?project=${encodeURIComponent(fileUri)}`);
+    assert.strictEqual(listUriRes.status, 200);
+    const listUriJson = await listUriRes.json();
+    assert.strictEqual(listUriJson.dir, expectedDir);
+    assert.ok(listUriJson.scripts.some(s => s.name === 'dev'));
+
+    // 2. Run via file:// URI
+    const runRes = await fetch(`http://127.0.0.1:${port}/api/scripts/dev/run?project=${encodeURIComponent(fileUri)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usePty: false })
+    });
+    assert.strictEqual(runRes.status, 200);
+    const runJson = await runRes.json();
+    assert.strictEqual(runJson.dir, expectedDir);
+    assert.strictEqual(runJson.status, 'running');
+
+    // 3. Query via lowercased path and label; both observe the same running PID
+    for (const alias of [variantPath, 'target-app']) {
+      const checkRes = await fetch(`http://127.0.0.1:${port}/api/scripts?project=${encodeURIComponent(alias)}`);
+      const checkJson = await checkRes.json();
+      assert.strictEqual(checkJson.dir, expectedDir);
+      const devItem = checkJson.scripts.find(s => s.name === 'dev');
+      assert.strictEqual(devItem.status, 'running');
+      assert.strictEqual(devItem.pid, runJson.pid);
+    }
+
+    // 4. Stop via lowercased variant
+    const stopRes = await fetch(`http://127.0.0.1:${port}/api/scripts/dev/stop?project=${encodeURIComponent(variantPath)}`, {
+      method: 'POST'
+    });
+    const stopJson = await stopRes.json();
+    assert.strictEqual(stopJson.stopped, true);
+  } finally {
+    await procMgr.stopAll();
+    pkgWatcher.stopWatching();
+    await server.stop();
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    } catch {}
+  }
+});
+
+test('ScriptRunnerServer: emits WS sync snapshot, canonical dir/labels, and handles reset, restart, and stop-all', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ux-srv-'));
+  const projDir = path.join(tmpRoot, 'AlphaService');
+  fs.mkdirSync(projDir);
+  const sleepFixture = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'sleep.js');
+  const echoFixture = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'echo.js');
+
+  fs.writeFileSync(path.join(projDir, 'package.json'), JSON.stringify({
+    name: 'alpha-service',
+    scripts: {
+      dev: `node "${sleepFixture.replace(/\\/g, '/')}"`,
+      failTask: 'node -e "process.exit(2)"',
+      echoTask: `node "${echoFixture.replace(/\\/g, '/')}"`
+    }
+  }));
+
+  const pkgWatcher = new PackageWatcher(projDir);
+  const procMgr = new ProcessManager(projDir);
+  const notif = new NotificationService();
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    port: 0
+  });
+  const canonicalDir = server.projectResolver.normalizeDiskPath(projDir);
+  server.projectResolver._addProjectAlias('Alpha Display', canonicalDir);
+
+  const port = await server.start();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Trigger failTask via path (simulating CLI/MCP) and wait until it finishes failing
+    await fetch(`${baseUrl}/api/scripts/failTask/run?project=${encodeURIComponent(projDir)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usePty: false })
+    });
+    for (let i = 0; i < 40; i++) {
+      const checkRes = await fetch(`${baseUrl}/api/scripts?project=${encodeURIComponent(projDir)}`);
+      const checkJson = await checkRes.json();
+      const item = checkJson.scripts.find(s => s.name === 'failTask');
+      if (item && item.status === 'failed') break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+
+    // 2. New WS connection must receive sync snapshot containing canonical dir and alias labels
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/stream`);
+    const msgs = [];
+    ws.on('message', d => {
+      try { msgs.push(JSON.parse(d.toString())); } catch {}
+    });
+    await new Promise(r => ws.on('open', r));
+    await new Promise(r => setTimeout(r, 100));
+
+    const syncMsg = msgs.find(m => m.type === 'sync');
+    assert.ok(syncMsg, 'WS must send initial sync snapshot');
+    assert.ok(Array.isArray(syncMsg.projects));
+    const failedEntry = syncMsg.statuses.find(s => s.name === 'failTask');
+    assert.ok(failedEntry, 'sync snapshot must include failed script');
+    assert.strictEqual(failedEntry.dir, canonicalDir);
+    assert.ok(failedEntry.labels.includes('Alpha Display'));
+
+    // 3. Reset failed script status back to idle and verify WS broadcast
+    const resetRes = await fetch(`${baseUrl}/api/scripts/failTask/reset?project=${encodeURIComponent('Alpha Display')}`, {
+      method: 'POST'
+    });
+    const resetJson = await resetRes.json();
+    assert.strictEqual(resetJson.reset, true);
+    await new Promise(r => setTimeout(r, 80));
+    const resetBroadcast = msgs.find(m => m.type === 'status' && m.scriptName === 'failTask' && m.statusInfo?.status === 'idle');
+    assert.ok(resetBroadcast, 'reset must broadcast idle status');
+    assert.ok(resetBroadcast.labels.includes('Alpha Display'));
+
+    // 4. Start dev and test atomic restart + stop-all
+    const runRes = await fetch(`${baseUrl}/api/scripts/dev/run?project=${encodeURIComponent(projDir)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usePty: false })
+    });
+    const runJson = await runRes.json();
+    await new Promise(r => setTimeout(r, 150));
+
+    const restartRes = await fetch(`${baseUrl}/api/scripts/dev/restart?project=${encodeURIComponent(projDir)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usePty: false })
+    });
+    const restartJson = await restartRes.json();
+    assert.strictEqual(restartJson.status, 'running');
+    assert.notStrictEqual(restartJson.pid, runJson.pid);
+
+    await new Promise(r => setTimeout(r, 150));
+    const stopAllRes = await fetch(`${baseUrl}/api/stop-all?project=${encodeURIComponent('Alpha Display')}`, {
+      method: 'POST'
+    });
+    const stopAllJson = await stopAllRes.json();
+    assert.strictEqual(stopAllJson.ok, true);
+    assert.ok(stopAllJson.stoppedScripts.includes('dev'));
+
+    ws.close();
+  } finally {
+    await procMgr.stopAll();
+    pkgWatcher.stopWatching();
+    await server.stop();
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    } catch {}
   }
 });

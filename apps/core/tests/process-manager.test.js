@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import path from 'path';
+import fs from 'fs';
+import os from 'os';
 import { fileURLToPath } from 'url';
 import { RingBuffer, ProcessManager } from '../src/process-manager.js';
+import { normalizeProjectKey } from '../src/favorites-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const echoFixture = path.join(__dirname, 'fixtures', 'echo.js');
@@ -235,4 +238,134 @@ test('ProcessManager: filters getAllScriptStatuses cleanly across multiple proje
 
   const betaByPath = mgr.getAllScriptStatuses('e:\\projects\\beta-app', 'e:\\projects\\beta-app', true);
   assert.strictEqual(betaByPath.dev.status, 'failed');
+});
+
+test('ProcessManager: spawns child processes with canonical cwd when given lowercase Windows paths', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cwd-case-'));
+  const mixedDir = path.join(tmpRoot, 'MixedCwdProject');
+  const printCwdScript = path.join(tmpRoot, 'print-cwd.mjs');
+  fs.mkdirSync(mixedDir);
+  fs.writeFileSync(printCwdScript, 'console.log("CWD:" + process.cwd());\n');
+
+  const expectedCwd = process.platform === 'win32'
+    ? fs.realpathSync.native(mixedDir)
+    : path.normalize(mixedDir);
+  const inputDir = process.platform === 'win32' ? expectedCwd.toLowerCase() : expectedCwd;
+  const stripTerminalNoise = (s) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07/g, '').replace(/\r/g, '');
+
+  try {
+    const mgr = new ProcessManager(inputDir);
+    assert.strictEqual(mgr.workspaceDir, expectedCwd);
+
+    const runAndCaptureCwd = (scriptName, customCwd, usePty) => new Promise((resolve, reject) => {
+      const handler = (name, info) => {
+        if (name === scriptName) {
+          mgr.off('exit', handler);
+          const rawOut = mgr.getLogs(scriptName, inputDir, expectedCwd, true).map(l => l.text).join('');
+          if (info.exitCode !== 0) {
+            reject(new Error(`Script ${scriptName} exited with code ${info.exitCode}:\n${rawOut}`));
+            return;
+          }
+          resolve(stripTerminalNoise(rawOut));
+        }
+      };
+      mgr.on('exit', handler);
+      mgr.runScript(
+        scriptName,
+        { name: 'node', command: 'node', runArgs: [printCwdScript] },
+        customCwd,
+        inputDir,
+        { authoritativeDir: true, usePty }
+      );
+    });
+
+    const spawnOutput = await runAndCaptureCwd('cwd-spawn', inputDir, false);
+    assert.ok(spawnOutput.includes(`CWD:${expectedCwd}`), `Expected canonical cwd "${expectedCwd}" in spawn output:\n${spawnOutput}`);
+
+    const defaultOutput = await runAndCaptureCwd('cwd-default', null, false);
+    assert.ok(defaultOutput.includes(`CWD:${expectedCwd}`), `Expected canonical default cwd "${expectedCwd}" in output:\n${defaultOutput}`);
+
+    if (process.platform === 'win32') {
+      const ptyOutput = await runAndCaptureCwd('cwd-pty', inputDir, true);
+      assert.ok(ptyOutput.includes(`CWD:${expectedCwd}`), `Expected canonical cwd "${expectedCwd}" in PTY output:\n${ptyOutput}`);
+    }
+
+    const state = mgr.findScriptState('cwd-spawn', inputDir, expectedCwd, true);
+    assert.ok(state);
+    assert.strictEqual(state.projectDir, normalizeProjectKey(expectedCwd));
+  } finally {
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    } catch {}
+  }
+});
+
+test('ProcessManager: resetStatus clears non-running state to idle while preserving logs', async () => {
+  const mgr = new ProcessManager();
+  const state = mgr.getOrCreateScriptState('broken', 'proj-a');
+  state.status = 'failed';
+  state.exitCode = 1;
+  state.durationMs = 1234;
+  state.lastPrompt = 'Continue?';
+  state.logBuffer.append('error line\n', 'stderr');
+
+  const statusEvents = [];
+  mgr.on('status', (name, info, proj) => statusEvents.push({ name, info, proj }));
+
+  const resetOk = mgr.resetStatus('broken', 'proj-a');
+  assert.strictEqual(resetOk, true);
+  assert.strictEqual(state.status, 'idle');
+  assert.strictEqual(state.exitCode, null);
+  assert.strictEqual(state.lastPrompt, null);
+  assert.strictEqual(state.logBuffer.getLineCount(), 1);
+  assert.strictEqual(statusEvents.length, 1);
+  assert.strictEqual(statusEvents[0].info.status, 'idle');
+
+  // Active running process cannot be reset while child exists
+  const runningState = mgr.getOrCreateScriptState('live', 'proj-a');
+  runningState.status = 'running';
+  runningState.childProcess = { pid: 999 };
+  assert.strictEqual(mgr.resetStatus('live', 'proj-a'), false);
+  assert.strictEqual(runningState.status, 'running');
+});
+
+test('ProcessManager: restartScript stops active process and launches new run', async () => {
+  const mgr = new ProcessManager();
+  mgr.runScript('sleeper-restart', {
+    name: 'node',
+    command: 'node',
+    runArgs: [sleepFixture]
+  }, null, 'proj-r', { usePty: false });
+
+  await new Promise(r => setTimeout(r, 120));
+  const firstPid = mgr.findScriptState('sleeper-restart', 'proj-r').pid;
+  assert.ok(firstPid);
+
+  const restarted = await mgr.restartScript('sleeper-restart', {
+    name: 'node',
+    command: 'node',
+    runArgs: [echoFixture]
+  }, null, 'proj-r', { usePty: false });
+
+  assert.strictEqual(restarted.status, 'running');
+  assert.notStrictEqual(restarted.pid, firstPid);
+
+  await new Promise(r => setTimeout(r, 300));
+  assert.strictEqual(mgr.findScriptState('sleeper-restart', 'proj-r').status, 'success');
+});
+
+test('ProcessManager: stopAll supports project-scoped termination', async () => {
+  const mgr = new ProcessManager();
+  mgr.runScript('s1', { name: 'node', command: 'node', runArgs: [sleepFixture] }, null, 'proj-1', { usePty: false });
+  mgr.runScript('s2', { name: 'node', command: 'node', runArgs: [sleepFixture] }, null, 'proj-2', { usePty: false });
+
+  await new Promise(r => setTimeout(r, 150));
+
+  const stoppedProj1 = await mgr.stopAll('proj-1');
+  assert.deepStrictEqual(stoppedProj1, ['s1']);
+  assert.strictEqual(mgr.findScriptState('s1', 'proj-1').status, 'stopped');
+  assert.strictEqual(mgr.findScriptState('s2', 'proj-2').status, 'running');
+
+  await mgr.stopAll();
+  assert.strictEqual(mgr.findScriptState('s2', 'proj-2').status, 'stopped');
 });

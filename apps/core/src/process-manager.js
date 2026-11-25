@@ -4,6 +4,7 @@ import { spawn, execFile } from 'child_process';
 import { EventEmitter } from 'events';
 import { buildScriptCommand } from './pm-detector.js';
 import { normalizeProjectKey } from './favorites-store.js';
+import { canonicalizeDiskPath } from './project-resolver.js';
 
 function isPathLike(val) {
   return typeof val === 'string' && (val.includes('/') || val.includes('\\') || val.startsWith('file:'));
@@ -53,9 +54,10 @@ export class RingBuffer {
 export class ProcessManager extends EventEmitter {
   constructor(workspaceDir = process.cwd()) {
     super();
-    this.workspaceDir = workspaceDir;
+    this.workspaceDir = canonicalizeDiskPath(path.resolve(workspaceDir)) || path.resolve(workspaceDir);
     this.scripts = new Map(); // scriptKey -> ScriptState
     this.nodePty = null;
+    this._runSeq = 0;
     this.promptHooks = [
       /(?:\?|\[[yY]\/[nN]\]|\([yY]\/[nN]\)|password:|confirm:|select:|choose:)\s*$/i
     ];
@@ -99,8 +101,10 @@ export class ProcessManager extends EventEmitter {
       this.emit('status', scriptName, {
         name: scriptName,
         project,
+        dir: state.canonicalDir || state.projectDir || null,
         status: 'needs_interaction',
         startedAt: state.startedAt,
+        durationMs: state.startedAt ? Date.now() - state.startedAt : 0,
         prompt: clean
       }, project);
       return true;
@@ -173,6 +177,9 @@ export class ProcessManager extends EventEmitter {
       if (projectDir && !existing.projectDir) {
         existing.projectDir = normalizeProjectKey(projectDir);
       }
+      if (projectDir && !existing.canonicalDir) {
+        existing.canonicalDir = canonicalizeDiskPath(path.resolve(projectDir)) || projectDir;
+      }
       return existing;
     }
 
@@ -182,6 +189,7 @@ export class ProcessManager extends EventEmitter {
       name: scriptName,
       project: project || null,
       projectDir: projectDir ? normalizeProjectKey(projectDir) : null,
+      canonicalDir: projectDir ? (canonicalizeDiskPath(path.resolve(projectDir)) || projectDir) : null,
       status: 'idle',
       pid: null,
       childProcess: null,
@@ -192,6 +200,8 @@ export class ProcessManager extends EventEmitter {
       endedAt: null,
       durationMs: null,
       exitCode: null,
+      lastPrompt: null,
+      activeRunId: 0,
       logBuffer: new RingBuffer(10000),
       command: null,
       args: []
@@ -217,7 +227,7 @@ export class ProcessManager extends EventEmitter {
       const info = {
         name: state.name,
         project: state.project,
-        dir: state.projectDir || null,
+        dir: state.canonicalDir || state.projectDir || null,
         status: state.status,
         pid: state.pid,
         startedAt: state.startedAt,
@@ -246,7 +256,8 @@ export class ProcessManager extends EventEmitter {
    * @param {object} [options] - Optional run options (args, discoveredScript)
    */
   runScript(scriptName, pm, customCwd = null, project = null, options = {}) {
-    const workingDir = customCwd || this.workspaceDir;
+    const rawWorkingDir = customCwd || this.workspaceDir;
+    const workingDir = canonicalizeDiskPath(path.resolve(rawWorkingDir)) || rawWorkingDir;
     const state = this.getOrCreateScriptState(scriptName, project, workingDir, Boolean(options.authoritativeDir));
 
     // If already running, do not re-spawn
@@ -275,8 +286,11 @@ export class ProcessManager extends EventEmitter {
     state.status = 'running';
     state.startedAt = Date.now();
     state.endedAt = null;
-    state.durationMs = null;
+    state.durationMs = 0;
     state.exitCode = null;
+    state.lastPrompt = null;
+    const runId = ++this._runSeq;
+    state.activeRunId = runId;
 
     // Append system start message to logs
     const startNotice = state.logBuffer.append(
@@ -288,8 +302,10 @@ export class ProcessManager extends EventEmitter {
     this.emit('status', scriptName, {
       name: scriptName,
       project: eventProject,
+      dir: state.canonicalDir || state.projectDir || null,
       status: 'running',
-      startedAt: state.startedAt
+      startedAt: state.startedAt,
+      durationMs: 0
     }, eventProject);
 
     const shouldPty = (options.usePty !== false) && Boolean(pty);
@@ -340,11 +356,14 @@ export class ProcessManager extends EventEmitter {
         });
 
         ptyProcess.onExit(({ exitCode }) => {
+          try { ptyProcess.kill(); } catch {}
+          if (state.activeRunId !== runId) return;
           state.endedAt = Date.now();
           state.durationMs = state.endedAt - state.startedAt;
           state.exitCode = exitCode;
-          try { ptyProcess.kill(); } catch {}
           state.ptyProcess = null;
+          state.childProcess = null;
+          state.stdin = null;
 
           if (state.status !== 'stopped') {
             state.status = exitCode === 0 ? 'success' : 'failed';
@@ -359,6 +378,7 @@ export class ProcessManager extends EventEmitter {
           const statusInfo = {
             name: scriptName,
             project: eventProject,
+            dir: state.canonicalDir || state.projectDir || null,
             status: state.status,
             startedAt: state.startedAt,
             endedAt: state.endedAt,
@@ -414,6 +434,7 @@ export class ProcessManager extends EventEmitter {
       });
 
       child.on('close', (code) => {
+        if (state.activeRunId !== runId) return;
         state.endedAt = Date.now();
         state.durationMs = state.endedAt - state.startedAt;
         state.exitCode = code;
@@ -433,6 +454,7 @@ export class ProcessManager extends EventEmitter {
         const statusInfo = {
           name: scriptName,
           project: eventProject,
+          dir: state.canonicalDir || state.projectDir || null,
           status: state.status,
           startedAt: state.startedAt,
           endedAt: state.endedAt,
@@ -444,12 +466,13 @@ export class ProcessManager extends EventEmitter {
         this.emit('exit', scriptName, statusInfo, eventProject);
       });
     } catch (err) {
+      if (state.activeRunId !== runId) return state;
       state.status = 'failed';
       state.endedAt = Date.now();
       state.durationMs = state.endedAt - state.startedAt;
       const entry = state.logBuffer.append(`[antigravity-runner] Failed to launch: ${err.message}\n`, 'stderr');
       this.emit('log', scriptName, entry, eventProject);
-      this.emit('status', scriptName, { name: scriptName, project: eventProject, status: 'failed', error: err.message }, eventProject);
+      this.emit('status', scriptName, { name: scriptName, project: eventProject, dir: state.canonicalDir || state.projectDir || null, status: 'failed', error: err.message }, eventProject);
     }
 
     return state;
@@ -486,11 +509,14 @@ export class ProcessManager extends EventEmitter {
 
       if (state.status === 'needs_interaction') {
         state.status = 'running';
+        state.lastPrompt = null;
         this.emit('status', scriptName, {
           name: scriptName,
           project: eventProject,
+          dir: state.canonicalDir || state.projectDir || null,
           status: 'running',
-          startedAt: state.startedAt
+          startedAt: state.startedAt,
+          durationMs: state.startedAt ? Date.now() - state.startedAt : 0
         }, eventProject);
       }
 
@@ -515,11 +541,14 @@ export class ProcessManager extends EventEmitter {
 
     if (state.status === 'needs_interaction') {
       state.status = 'running';
+      state.lastPrompt = null;
       this.emit('status', scriptName, {
         name: scriptName,
         project: eventProject,
+        dir: state.canonicalDir || state.projectDir || null,
         status: 'running',
-        startedAt: state.startedAt
+        startedAt: state.startedAt,
+        durationMs: state.startedAt ? Date.now() - state.startedAt : 0
       }, eventProject);
     }
 
@@ -613,16 +642,96 @@ export class ProcessManager extends EventEmitter {
   }
 
   /**
-   * Stops all running processes (e.g. on shutdown).
+   * Resets a non-running script's status back to 'idle' while preserving logs.
    */
-  async stopAll() {
+  resetStatus(scriptName, project = null, projectDir = null, authoritativeDir = false) {
+    const state = this.findScriptState(scriptName, project, projectDir, authoritativeDir);
+    if (!state) return false;
+    if ((state.status === 'running' || state.status === 'needs_interaction') && (state.childProcess || state.ptyProcess)) {
+      return false;
+    }
+
+    state.status = 'idle';
+    state.pid = null;
+    state.startedAt = null;
+    state.endedAt = null;
+    state.durationMs = null;
+    state.exitCode = null;
+    state.lastPrompt = null;
+
+    const eventProject = state.project || project;
+    this.emit('status', scriptName, {
+      name: state.name,
+      project: eventProject,
+      dir: state.canonicalDir || state.projectDir || null,
+      status: 'idle',
+      startedAt: null,
+      endedAt: null,
+      durationMs: null,
+      exitCode: null,
+      prompt: null
+    }, eventProject);
+
+    return true;
+  }
+
+  /**
+   * Cleanly stops a running script (if active) and restarts it with the provided options.
+   */
+  async restartScript(scriptName, pm, customCwd = null, project = null, options = {}) {
+    const rawWorkingDir = customCwd || this.workspaceDir;
+    const workingDir = canonicalizeDiskPath(path.resolve(rawWorkingDir)) || rawWorkingDir;
+    const existing = this.findScriptState(scriptName, project, workingDir, Boolean(options.authoritativeDir));
+
+    if (existing && (existing.status === 'running' || existing.status === 'needs_interaction')) {
+      const exitPromise = new Promise((resolve) => {
+        if (!existing.childProcess && !existing.ptyProcess) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          this.off('exit', onExit);
+          resolve();
+        }, 2000);
+        const onExit = (name, _info, proj) => {
+          if (name === existing.name && (!existing.project || !proj || proj === existing.project)) {
+            clearTimeout(timer);
+            this.off('exit', onExit);
+            resolve();
+          }
+        };
+        this.on('exit', onExit);
+      });
+
+      await this.stopScript(scriptName, project, workingDir, Boolean(options.authoritativeDir));
+      await exitPromise;
+      // Clear stale handle in case timeout elapsed before OS handle closed
+      existing.ptyProcess = null;
+      existing.childProcess = null;
+      existing.stdin = null;
+    }
+
+    return this.runScript(scriptName, pm, customCwd, project, options);
+  }
+
+  /**
+   * Stops all running processes (optionally scoped to a project).
+   * Returns the array of script names that were signaled to stop.
+   */
+  async stopAll(project = null, projectDir = null, authoritativeDir = false) {
     const promises = [];
-    for (const [key, state] of this.scripts.entries()) {
+    const stoppedScripts = [];
+    for (const [_key, state] of this.scripts.entries()) {
+      if ((project || projectDir) && !this._matchesProject(state, project, projectDir, authoritativeDir)) {
+        continue;
+      }
       if (state.status === 'running' || state.status === 'needs_interaction') {
-        promises.push(this.stopScript(state.name, state.project));
+        stoppedScripts.push(state.name);
+        promises.push(this.stopScript(state.name, state.project, state.canonicalDir || state.projectDir, Boolean(authoritativeDir)));
       }
     }
     await Promise.all(promises);
+    return stoppedScripts;
   }
 }
 

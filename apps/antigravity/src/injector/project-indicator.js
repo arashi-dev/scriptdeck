@@ -1,5 +1,5 @@
 /**
- * Project Running Tasks Indicator Badge & Hover Status Popover
+ * Project Running Tasks Indicator Badge & Interactive Hover Status Mini-Deck.
  * Injects into Antigravity 2.0 sidebar project headers.
  */
 
@@ -12,6 +12,8 @@ export function deriveProjectStatusSummary(tasks) {
   let interactionCount = 0;
   let failedCount = 0;
   let finishedCount = 0;
+  let stoppedCount = 0;
+  const actionableTasks = [];
 
   for (const t of taskList) {
     if (!t) continue;
@@ -20,16 +22,25 @@ export function deriveProjectStatusSummary(tasks) {
 
     if (status === 'needs_interaction') {
       interactionCount++;
+      actionableTasks.push(t);
     } else if (status === 'running') {
       healthyRunningCount++;
-    } else if (status === 'failed' || (exitCode !== null && exitCode !== undefined && exitCode !== 0)) {
+      actionableTasks.push(t);
+    } else if (status === 'stopped') {
+      stoppedCount++;
+    } else if (
+      status === 'failed' ||
+      (status !== 'success' && status !== 'idle' && exitCode !== null && exitCode !== undefined && exitCode !== 0)
+    ) {
       failedCount++;
+      actionableTasks.push(t);
     } else if (status === 'success' || exitCode === 0) {
       finishedCount++;
     }
   }
 
   const runningCount = healthyRunningCount + interactionCount;
+  const badgeCount = runningCount + failedCount;
 
   let colorType = 'running';
   if (failedCount > 0) {
@@ -42,18 +53,34 @@ export function deriveProjectStatusSummary(tasks) {
 
   return {
     runningCount,
+    badgeCount,
     healthyRunningCount,
     interactionCount,
     failedCount,
     finishedCount,
+    stoppedCount,
     colorType,
-    isVisible: runningCount > 0
+    isVisible: badgeCount > 0,
+    tasks: actionableTasks
   };
 }
 
-export function formatStatusBreakdown(projectLabel, summary) {
+function formatShortDuration(task) {
+  const ms = (task.status === 'running' || task.status === 'needs_interaction') && task.startedAt
+    ? Math.max(0, Date.now() - task.startedAt)
+    : task.durationMs;
+  if (!ms || ms < 1000) return '';
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  return `${min}m ${sec % 60}s`;
+}
+
+export function formatStatusBreakdown(projectLabel, summary, tasks = null) {
   const title = projectLabel || 'Project';
-  const runningText = `${summary.runningCount} ${summary.runningCount === 1 ? 'task' : 'tasks'} running`;
+  const runningText = summary.runningCount > 0
+    ? `${summary.runningCount} ${summary.runningCount === 1 ? 'task' : 'tasks'} running`
+    : `${summary.failedCount} ${summary.failedCount === 1 ? 'task' : 'tasks'} failed`;
 
   const items = [];
   if (summary.healthyRunningCount > 0) {
@@ -89,16 +116,50 @@ export function formatStatusBreakdown(projectLabel, summary) {
     `);
   }
 
+  const list = Array.isArray(tasks) ? tasks : (Array.isArray(summary.tasks) ? summary.tasks : []);
+  const encodedProject = encodeURIComponent(projectLabel || '');
+  let taskRowsHtml = '';
+  if (list.length > 0) {
+    const rows = list.slice(0, 6).map((t) => {
+      const isAct = t.status === 'running' || t.status === 'needs_interaction';
+      const dotClass = t.status === 'needs_interaction'
+        ? 'agy-dot-warning'
+        : (t.status === 'running' ? 'agy-dot-running' : 'agy-dot-error');
+      const dur = formatShortDuration(t);
+      const badgeText = t.status === 'failed'
+        ? `exit ${t.exitCode ?? 1}`
+        : (t.status === 'needs_interaction' ? 'input' : dur);
+      const safeName = escapeHtml(t.name);
+      return `
+        <div class="agy-mini-task-row">
+          <span class="${dotClass}"></span>
+          <span class="agy-mini-task-name" title="${safeName}">${safeName}</span>
+          ${badgeText ? `<span class="agy-script-meta ${t.status === 'failed' ? 'error' : ''}">${escapeHtml(badgeText)}</span>` : ''}
+          <div class="agy-mini-task-actions">
+            ${isAct
+              ? `<button class="agy-btn-action stop icon-btn" data-badge-action="stop" data-script="${safeName}" data-project="${encodedProject}" title="Stop ${safeName}">■</button>`
+              : `<button class="agy-btn-action restart-btn icon-btn" data-badge-action="restart" data-script="${safeName}" data-project="${encodedProject}" title="Retry ${safeName}">↻</button>
+                 <button class="agy-btn-action dismiss-btn icon-btn" data-badge-action="reset" data-script="${safeName}" data-project="${encodedProject}" title="Dismiss ${safeName}">×</button>`
+            }
+            <button class="agy-btn-action terminal-btn icon-btn" data-badge-action="attach" data-script="${safeName}" data-project="${encodedProject}" title="${isAct ? 'Attach terminal' : 'View logs'}">&gt;_</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+    taskRowsHtml = `<div class="agy-mini-tasks-list">${rows}</div>`;
+  }
+
   return `
     <div class="agy-popover-project-name">${escapeHtml(title)}</div>
     <div class="agy-popover-running-header">${runningText}</div>
     <div class="agy-popover-breakdown-row">
       ${items.join('')}
     </div>
+    ${taskRowsHtml}
   `;
 }
 
-export function computeStatusPopoverPlacement(anchorRect, popoverWidth = 220, popoverHeight = 110) {
+export function computeStatusPopoverPlacement(anchorRect, popoverWidth = 260, popoverHeight = 140) {
   const vWidth = typeof window !== 'undefined' ? window.innerWidth : 1024;
   const vHeight = typeof window !== 'undefined' ? window.innerHeight : 768;
 
@@ -120,8 +181,9 @@ export function computeStatusPopoverPlacement(anchorRect, popoverWidth = 220, po
 
 let activePopoverEl = null;
 let popoverHideTimer = null;
+let activeHoverContext = null;
 
-export function getOrCreateStatusPopover(doc = (typeof document !== 'undefined' ? document : null)) {
+export function getOrCreateStatusPopover(doc = (typeof document !== 'undefined' ? document : null), onAction = null) {
   if (!doc) return null;
   let pop = doc.getElementById ? doc.getElementById('agy-project-status-popover') : null;
   if (!pop && doc.createElement) {
@@ -142,17 +204,36 @@ export function getOrCreateStatusPopover(doc = (typeof document !== 'undefined' 
       hideStatusPopover(pop);
     });
   }
+
+  if (pop && onAction && !pop.__actionClickBound__) {
+    pop.__actionClickBound__ = true;
+    pop.addEventListener('click', (e) => {
+      const btn = e.target?.closest ? e.target.closest('[data-badge-action]') : null;
+      if (!btn) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const action = btn.getAttribute('data-badge-action');
+      const scriptName = btn.getAttribute('data-script');
+      const rawProj = btn.getAttribute('data-project');
+      const projectLabel = rawProj ? decodeURIComponent(rawProj) : '';
+      pop.__onBadgeAction__?.(action, scriptName, projectLabel);
+    });
+  }
+  if (pop && onAction) {
+    pop.__onBadgeAction__ = onAction;
+  }
+
   return pop;
 }
 
-export function showStatusPopover(popoverEl, anchorEl, projectLabel, summary) {
+export function showStatusPopover(popoverEl, anchorEl, projectLabel, summary, tasks = null) {
   if (!popoverEl || !anchorEl) return;
   if (popoverHideTimer) {
     clearTimeout(popoverHideTimer);
     popoverHideTimer = null;
   }
 
-  popoverEl.innerHTML = formatStatusBreakdown(projectLabel, summary);
+  popoverEl.innerHTML = formatStatusBreakdown(projectLabel, summary, tasks);
   popoverEl.style.display = 'block';
 
   const anchorRect = anchorEl.getBoundingClientRect();
@@ -160,9 +241,28 @@ export function showStatusPopover(popoverEl, anchorEl, projectLabel, summary) {
   popoverEl.style.top = placement.top;
   popoverEl.style.left = placement.left;
   activePopoverEl = popoverEl;
+  activeHoverContext = { popoverEl, anchorEl, projectLabel };
 }
 
-export function hideStatusPopover(popoverEl, delayMs = 120) {
+export function refreshOpenStatusPopover(resolveTasksFn) {
+  if (!activeHoverContext || !activePopoverEl || activePopoverEl.style.display === 'none') {
+    return;
+  }
+  const { popoverEl, anchorEl, projectLabel } = activeHoverContext;
+  if (anchorEl.isConnected === false) {
+    hideStatusPopover(popoverEl, 0);
+    return;
+  }
+  const tasks = typeof resolveTasksFn === 'function' ? resolveTasksFn(projectLabel) : [];
+  const summary = deriveProjectStatusSummary(tasks);
+  if (!summary.isVisible) {
+    hideStatusPopover(popoverEl, 0);
+    return;
+  }
+  popoverEl.innerHTML = formatStatusBreakdown(projectLabel, summary, summary.tasks);
+}
+
+export function hideStatusPopover(popoverEl, delayMs = 140) {
   if (!popoverEl) popoverEl = activePopoverEl;
   if (!popoverEl) return;
 
@@ -171,9 +271,11 @@ export function hideStatusPopover(popoverEl, delayMs = 120) {
     popoverHideTimer = setTimeout(() => {
       popoverEl.style.display = 'none';
       popoverHideTimer = null;
+      activeHoverContext = null;
     }, delayMs);
   } else {
     popoverEl.style.display = 'none';
+    activeHoverContext = null;
   }
 }
 
@@ -194,7 +296,7 @@ export function createOrUpdateProjectBadge(headerElement, projectLabel, summary,
 
   let badge = iconContainer.querySelector('.agy-project-task-badge');
 
-  // Auto-hide rule: If count is 0, hide or remove badge
+  // Auto-hide rule: If count is 0, hide badge
   if (!summary || !summary.isVisible) {
     if (badge && badge.style.display !== 'none') {
       badge.style.display = 'none';
@@ -209,30 +311,45 @@ export function createOrUpdateProjectBadge(headerElement, projectLabel, summary,
 
     badge.addEventListener('mouseenter', (e) => {
       e.stopPropagation();
-      const popover = getOrCreateStatusPopover(doc);
+      const popover = getOrCreateStatusPopover(doc, badge.__onBadgeAction__);
       const curSummary = badge.__currentSummary__ || summary;
-      showStatusPopover(popover, badge, projectLabel, curSummary);
+      const curLabel = badge.__projectLabel__ ?? projectLabel;
+      showStatusPopover(popover, badge, curLabel, curSummary, curSummary.tasks || null);
     });
 
     badge.addEventListener('mouseleave', () => {
-      const popover = getOrCreateStatusPopover(doc);
+      const popover = getOrCreateStatusPopover(doc, badge.__onBadgeAction__);
       hideStatusPopover(popover);
+    });
+
+    badge.addEventListener('click', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      if (typeof badge.__onBadgeClick__ === 'function') {
+        badge.__onBadgeClick__(badge.__projectLabel__ ?? projectLabel, badge);
+      }
     });
   }
 
   badge.__currentSummary__ = summary;
+  badge.__projectLabel__ = projectLabel;
+  if (options.onBadgeClick) badge.__onBadgeClick__ = options.onBadgeClick;
+  if (options.onBadgeAction) badge.__onBadgeAction__ = options.onBadgeAction;
 
   const projAttr = projectLabel || '';
   if (badge.getAttribute('data-project') !== projAttr) {
     badge.setAttribute('data-project', projAttr);
   }
 
-  const ariaLabel = `${summary.runningCount} tasks running`;
+  const displayCount = summary.badgeCount !== undefined ? summary.badgeCount : summary.runningCount;
+  const ariaLabel = summary.failedCount > 0
+    ? `${summary.runningCount} running, ${summary.failedCount} failed tasks`
+    : `${displayCount} tasks running`;
   if (badge.getAttribute('aria-label') !== ariaLabel) {
     badge.setAttribute('aria-label', ariaLabel);
   }
 
-  const countStr = String(summary.runningCount);
+  const countStr = String(displayCount);
   if (badge.textContent !== countStr) {
     badge.textContent = countStr;
   }
@@ -249,10 +366,14 @@ export function createOrUpdateProjectBadge(headerElement, projectLabel, summary,
   return badge;
 }
 
-export function mountProjectIndicators(projectTasksMap, options = {}) {
+export function mountProjectIndicators(projectTasksSource, options = {}) {
   const doc = options.document || document;
   const headers = doc.querySelectorAll('[data-testid="project-header"]');
   const mounted = [];
+
+  const getTasks = typeof projectTasksSource === 'function'
+    ? projectTasksSource
+    : (label) => (projectTasksSource && projectTasksSource.get(label)) || [];
 
   headers.forEach((header) => {
     const projectLabel =
@@ -260,12 +381,13 @@ export function mountProjectIndicators(projectTasksMap, options = {}) {
       header.querySelector('span.truncate')?.textContent?.trim() ||
       '';
 
-    const tasks = (projectTasksMap && projectTasksMap.get(projectLabel)) || [];
+    const tasks = getTasks(projectLabel);
     const summary = deriveProjectStatusSummary(tasks);
     const badge = createOrUpdateProjectBadge(header, projectLabel, summary, options);
     if (badge) mounted.push(badge);
   });
 
+  refreshOpenStatusPopover(getTasks);
   return mounted;
 }
 
@@ -314,79 +436,6 @@ export function getIndicatorStyles() {
       background-color: var(--agy-indicator-error-bg, var(--destructive, #ef4444));
       color: var(--agy-indicator-error-fg, var(--destructive-foreground, #FFFFFF));
       border: 1px solid var(--agy-indicator-error-border, rgba(255, 255, 255, 0.2));
-    }
-
-    /* Hover Status Popover */
-    #agy-project-status-popover {
-      position: fixed;
-      z-index: 99999;
-      min-width: 200px;
-      max-width: 280px;
-      background: var(--agy-bg, rgba(13, 14, 18, 0.95));
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      border: 1px solid var(--agy-border, rgba(255, 255, 255, 0.1));
-      border-radius: 8px;
-      padding: 8px 10px;
-      font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
-      color: var(--agy-text-main, #f3f4f6);
-      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5), 0 0 1px 1px rgba(255, 255, 255, 0.05);
-      pointer-events: auto;
-      display: none;
-    }
-    .agy-popover-project-name {
-      font-size: 11px;
-      font-weight: 700;
-      color: var(--foreground, #fafafa);
-      margin-bottom: 2px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .agy-popover-running-header {
-      font-size: 10px;
-      font-weight: 600;
-      color: var(--muted-foreground, #94a3b8);
-      margin-bottom: 6px;
-    }
-    .agy-popover-breakdown-row {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      font-size: 11px;
-    }
-    .agy-status-item {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .agy-dot-running {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--primary, #2F71E3);
-      flex-shrink: 0;
-    }
-    .agy-dot-warning {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--warning, #eab308);
-      flex-shrink: 0;
-    }
-    .agy-dot-error {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--destructive, #ef4444);
-      flex-shrink: 0;
-    }
-    .agy-dot-finished {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: #10b981;
-      flex-shrink: 0;
     }
   `;
 }

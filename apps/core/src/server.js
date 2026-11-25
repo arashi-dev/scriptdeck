@@ -3,8 +3,9 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { WS_EVENT_TYPES } from '@scriptdeck/shared';
 import { ProjectResolver } from './project-resolver.js';
-import { FavoritesStore } from './favorites-store.js';
+import { FavoritesStore, normalizeProjectKey } from './favorites-store.js';
 import { ScriptDiscoveryRegistry } from './discovery/registry.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -25,11 +26,29 @@ export class ScriptRunnerServer {
     this.setupListeners();
   }
 
+  _resolveProjectMeta(project = null, explicitDir = null) {
+    if (typeof this.projectResolver.resolveProjectMeta === 'function') {
+      return this.projectResolver.resolveProjectMeta(project, explicitDir);
+    }
+    const dir = explicitDir || this.projectResolver.resolveProject(project);
+    const labels = dir ? [path.basename(dir)] : [];
+    return { dir, labels };
+  }
+
+  _enrichStatusInfo(info, projectOverride = null) {
+    const meta = this._resolveProjectMeta(projectOverride ?? info?.project ?? null, info?.dir || null);
+    return {
+      ...info,
+      dir: meta.dir || info?.dir || null,
+      labels: meta.labels || []
+    };
+  }
+
   setupListeners() {
     // Forward logs to WebSocket clients
     this.processManager.on('log', (scriptName, entry, project) => {
       this.broadcast({
-        type: 'log',
+        type: WS_EVENT_TYPES.LOG,
         scriptName,
         project,
         entry
@@ -39,7 +58,7 @@ export class ScriptRunnerServer {
     // Forward raw PTY data to WebSocket clients for live terminal attach
     this.processManager.on('pty_data', (scriptName, data, project) => {
       this.broadcast({
-        type: 'pty_data',
+        type: WS_EVENT_TYPES.PTY_DATA,
         scriptName,
         project,
         data
@@ -48,18 +67,21 @@ export class ScriptRunnerServer {
 
     // Forward status changes to WebSocket clients
     this.processManager.on('status', (scriptName, statusInfo, project) => {
+      const enriched = this._enrichStatusInfo(statusInfo, project);
       this.broadcast({
-        type: 'status',
+        type: WS_EVENT_TYPES.STATUS,
         scriptName,
         project,
-        statusInfo
+        dir: enriched.dir,
+        labels: enriched.labels,
+        statusInfo: enriched
       });
     });
 
     // Forward stdin input echo to WebSocket clients
     this.processManager.on('input', (scriptName, inputEvent, project) => {
       this.broadcast({
-        type: 'input_echo',
+        type: WS_EVENT_TYPES.INPUT_ECHO,
         scriptName,
         project,
         data: inputEvent.raw
@@ -71,11 +93,13 @@ export class ScriptRunnerServer {
       this.notificationService.notify(scriptName, { ...exitInfo, project });
     });
 
-    // Forward package.json updates
+    // Forward manifest/script updates
     this.packageWatcher.on('change', (updated, oldScripts, dir) => {
+      const meta = this._resolveProjectMeta(null, dir);
       this.broadcast({
-        type: 'scripts_changed',
-        dir,
+        type: WS_EVENT_TYPES.SCRIPTS_CHANGED,
+        dir: meta.dir || dir,
+        labels: meta.labels || [],
         scripts: updated.scripts,
         packageManager: updated.packageManager
       });
@@ -121,15 +145,22 @@ export class ScriptRunnerServer {
             return { targetDir: this.packageWatcher.workspaceDir, authoritativeDir: false };
           }
           const targetDir = this.projectResolver.resolveProject(proj);
-          const lower = proj.trim().toLowerCase();
+          const trimmed = proj.trim();
+          const lower = trimmed.toLowerCase();
           const normTarget = this.projectResolver.normalizeDiskPath(targetDir);
           const normDefault = this.projectResolver.normalizeDiskPath(this.packageWatcher.workspaceDir);
           let dirExists = false;
           try {
-            const resolved = path.resolve(proj);
-            dirExists = fs.existsSync(resolved) && fs.statSync(resolved).isDirectory();
+            const decoded = trimmed.startsWith('file://')
+              ? this.projectResolver.normalizeDiskPath(trimmed)
+              : trimmed;
+            const resolved = decoded ? path.resolve(decoded) : '';
+            dirExists = Boolean(resolved) && fs.existsSync(resolved) && fs.statSync(resolved).isDirectory();
           } catch {}
-          const isKnown = this.projectResolver.projectMap.has(lower) || dirExists || normTarget !== normDefault;
+          const isKnown =
+            this.projectResolver.projectMap.has(lower) ||
+            dirExists ||
+            normalizeProjectKey(normTarget) !== normalizeProjectKey(normDefault);
           return { targetDir, authoritativeDir: isKnown };
         };
         const resolveTargetDir = () => resolveTargetContext().targetDir;
@@ -173,8 +204,24 @@ export class ScriptRunnerServer {
         // REST API: Active/tracked script statuses across all projects
         if (url.pathname === '/api/ps' && req.method === 'GET') {
           const statuses = this.processManager.getAllScriptStatuses();
+          const enriched = Object.values(statuses).map(info => this._enrichStatusInfo(info));
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ scripts: Object.values(statuses) }));
+          res.end(JSON.stringify({ scripts: enriched }));
+          return;
+        }
+
+        // REST API: Stop all running scripts (optionally scoped by ?project=)
+        if (url.pathname === '/api/stop-all' && req.method === 'POST') {
+          const ctx = projectParam ? resolveTargetContext() : { targetDir: null, authoritativeDir: false };
+          this.processManager.stopAll(projectParam, ctx.targetDir, ctx.authoritativeDir).then((stoppedScripts) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              project: projectParam || null,
+              dir: ctx.targetDir,
+              stoppedScripts
+            }));
+          });
           return;
         }
 
@@ -230,11 +277,13 @@ export class ScriptRunnerServer {
           }
 
           const list = Array.from(scriptMap.values());
+          const meta = this._resolveProjectMeta(projectParam, targetDir);
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             project: projectParam,
             dir: targetDir,
+            labels: meta.labels,
             packageManager: pm,
             scripts: list
           }));
@@ -271,11 +320,13 @@ export class ScriptRunnerServer {
             } catch {}
 
             const updated = this.favoritesStore.setFavorites(scriptsArr, projectParam, targetDir);
+            const meta = this._resolveProjectMeta(projectParam, targetDir);
 
             this.broadcast({
-              type: 'favorites_changed',
+              type: WS_EVENT_TYPES.FAVORITES_CHANGED,
               project: projectParam,
-              dir: targetDir,
+              dir: meta.dir || targetDir,
+              labels: meta.labels,
               favorites: updated
             });
 
@@ -315,11 +366,13 @@ export class ScriptRunnerServer {
             } else {
               result = this.favoritesStore.toggleFavorite(scriptName, projectParam, targetDir);
             }
+            const meta = this._resolveProjectMeta(projectParam, targetDir);
 
             this.broadcast({
-              type: 'favorites_changed',
+              type: WS_EVENT_TYPES.FAVORITES_CHANGED,
               project: projectParam,
-              dir: targetDir,
+              dir: meta.dir || targetDir,
+              labels: meta.labels,
               scriptName,
               isFavorite: result.isFavorite,
               favorites: result.favorites
@@ -394,6 +447,65 @@ export class ScriptRunnerServer {
               stopped
             }));
           });
+          return;
+        }
+
+        // REST API: Restart script (atomic stop + run)
+        const restartMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/restart$/);
+        if (restartMatch && req.method === 'POST') {
+          const scriptName = decodeURIComponent(restartMatch[1]);
+          const { targetDir, authoritativeDir } = resolveTargetContext();
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', async () => {
+            let runOptions = {};
+            try {
+              if (body) runOptions = JSON.parse(body);
+            } catch {}
+
+            const discoveredScript = this.discoveryRegistry.findScript(targetDir, scriptName);
+            const pkgData = this.packageWatcher.getPackageDataForDir(targetDir);
+            const pm = discoveredScript?.metadata?.packageManager || pkgData?.packageManager;
+
+            const state = await this.processManager.restartScript(
+              scriptName,
+              pm,
+              targetDir,
+              projectParam,
+              {
+                ...runOptions,
+                authoritativeDir,
+                discoveredScript
+              }
+            );
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              script: scriptName,
+              project: projectParam,
+              dir: targetDir,
+              status: state.status,
+              pid: state.pid
+            }));
+          });
+          return;
+        }
+
+        // REST API: Reset non-running script status back to idle
+        const resetMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/reset$/);
+        if (resetMatch && req.method === 'POST') {
+          const scriptName = decodeURIComponent(resetMatch[1]);
+          const { targetDir, authoritativeDir } = resolveTargetContext();
+          const reset = this.processManager.resetStatus(scriptName, projectParam, targetDir, authoritativeDir);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            script: scriptName,
+            project: projectParam,
+            dir: targetDir,
+            reset
+          }));
           return;
         }
 
@@ -488,22 +600,6 @@ export class ScriptRunnerServer {
           return;
         }
 
-        // Serve Auxiliary Pane HTML file
-        if (url.pathname === '/' || url.pathname === '/aux-pane.html') {
-          const candidateAuxPaths = [
-            process.env.AGY_AUX_PANE_PATH,
-            path.join(__dirname, '..', '..', 'antigravity', 'src', 'web', 'aux-pane.html'),
-            path.join(__dirname, '..', '..', 'antigravity', 'web', 'aux-pane.html'),
-            path.join(__dirname, '..', 'web', 'aux-pane.html')
-          ].filter(Boolean);
-          const auxPath = candidateAuxPaths.find(p => fs.existsSync(p)) || candidateAuxPaths[0];
-          if (fs.existsSync(auxPath)) {
-            res.writeHead(200, { 'Content-Type': 'text/html' });
-            res.end(fs.readFileSync(auxPath));
-            return;
-          }
-        }
-
         res.writeHead(404);
         res.end('Not Found');
       });
@@ -511,19 +607,21 @@ export class ScriptRunnerServer {
       // WebSocket setup
       this.wss = new WebSocketServer({ server: this.httpServer, path: '/api/stream' });
       this.wss.on('connection', (ws) => {
-        // Send initial active script statuses to newly connected client
+        // Send initial project catalog and active/non-idle script statuses snapshot
         try {
+          const projects = typeof this.projectResolver.listProjects === 'function'
+            ? this.projectResolver.listProjects()
+            : [];
           const activeStatuses = this.processManager.getAllScriptStatuses();
-          for (const [key, info] of Object.entries(activeStatuses)) {
-            if (info.status === 'running' || info.status === 'needs_interaction' || info.status === 'failed') {
-              ws.send(JSON.stringify({
-                type: 'status',
-                scriptName: info.name,
-                project: info.project,
-                statusInfo: info
-              }));
-            }
-          }
+          const statuses = Object.values(activeStatuses)
+            .filter(info => info && info.status && info.status !== 'idle')
+            .map(info => this._enrichStatusInfo(info));
+
+          ws.send(JSON.stringify({
+            type: WS_EVENT_TYPES.SYNC,
+            projects,
+            statuses
+          }));
         } catch {}
 
         ws.on('message', (msg) => {

@@ -23,9 +23,11 @@ export class NotificationService {
 
   /**
    * Evaluates whether a completion notification should be sent.
-   * Notifications are sent ONLY when the user is not actively viewing that script's logs.
+   * Notifications are sent ONLY when the user is not actively viewing that script's logs
+   * and when the script did not exit from an intentional manual stop.
    */
-  shouldNotify(scriptName, project = null) {
+  shouldNotify(scriptName, project = null, status = null) {
+    if (status === 'stopped') return false;
     if (!this.isWindowFocused) return true;
     if (!this.activeViewedScript) return true;
     if (this.activeViewedScript !== scriptName) return true;
@@ -49,7 +51,7 @@ export class NotificationService {
    * Dispatches a notification if the condition is met.
    */
   notify(scriptName, { status, durationMs, exitCode, project = null }) {
-    if (!this.shouldNotify(scriptName, project)) {
+    if (!this.shouldNotify(scriptName, project, status)) {
       return false;
     }
 
@@ -67,14 +69,18 @@ export class NotificationService {
     if (this.cdpBridge?.isConnected) {
       const escapedTitle = JSON.stringify(title);
       const escapedBody = JSON.stringify(body);
+      const escapedScript = JSON.stringify(scriptName);
+      const escapedProject = JSON.stringify(project ? encodeURIComponent(project) : '');
       const script = `
         try {
           if (window.Notification && Notification.permission === 'granted') {
             const notif = new Notification(${escapedTitle}, { body: ${escapedBody} });
             notif.onclick = () => {
               window.focus();
-              if (window.__AGY_SCRIPTS__ && window.__AGY_SCRIPTS__.openLogDrawer) {
-                window.__AGY_SCRIPTS__.openLogDrawer('${scriptName}', '${project || ''}');
+              if (window.__AGY_SCRIPTS__ && window.__AGY_SCRIPTS__.openTerminal) {
+                window.__AGY_SCRIPTS__.openTerminal(${escapedScript}, ${escapedProject});
+              } else if (window.__AGY_SCRIPTS__ && window.__AGY_SCRIPTS__.openLogDrawer) {
+                window.__AGY_SCRIPTS__.openLogDrawer(${escapedScript}, ${escapedProject});
               }
             };
           } else if (window.Notification && Notification.permission !== 'denied') {
@@ -104,7 +110,7 @@ export class NotificationService {
       $textNodes.Item(0).AppendChild($template.CreateTextNode('${title.replace(/'/g, "''")}')) > $null
       $textNodes.Item(1).AppendChild($template.CreateTextNode('${body.replace(/'/g, "''")}')) > $null
       $toast = [Windows.UI.Notifications.ToastNotification]::new($template)
-      [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Antigravity Script Menu').Show($toast)
+      [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('ScriptDeck').Show($toast)
     `;
 
     execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], () => {});

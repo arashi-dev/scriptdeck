@@ -167,3 +167,224 @@ test('menu-popover: wires icon button clicks to callbacks', () => {
   logsBtn.click();
   assert.strictEqual(loggedScript, 'dev@demo');
 });
+
+test('menu-popover: renders needs_interaction Stop/Restart/prompt controls, Stop All, Dismiss, and mixed runner pills', () => {
+  const popoverEl = {
+    innerHTML: '',
+    querySelector() { return null; },
+    querySelectorAll() { return []; }
+  };
+
+  renderPopover(popoverEl, {
+    scripts: [
+      {
+        name: 'setup',
+        command: 'node setup.js',
+        runner: 'pnpm',
+        status: 'needs_interaction',
+        prompt: 'Continue setup? (y/n)'
+      },
+      {
+        name: 'check',
+        command: 'cargo check',
+        runner: 'cargo',
+        status: 'failed',
+        exitCode: 1
+      }
+    ],
+    project: 'hybrid-repo',
+    packageManager: 'pnpm'
+  });
+
+  // needs_interaction must show Stop, Restart, Attach, and Yes/No prompt chips
+  assert.ok(popoverEl.innerHTML.includes('data-action="stop" data-name="setup"'));
+  assert.ok(popoverEl.innerHTML.includes('data-action="restart" data-name="setup"'));
+  assert.ok(popoverEl.innerHTML.includes('Continue setup? (y/n)'));
+  assert.ok(popoverEl.innerHTML.includes('data-action="send-input" data-name="setup" data-value="y"'));
+  assert.ok(popoverEl.innerHTML.includes('data-action="send-input" data-name="setup" data-value="n"'));
+
+  // Stop All in header + Dismiss on failed + mixed runner pills
+  assert.ok(popoverEl.innerHTML.includes('id="agy-btn-popover-stop-all"'));
+  assert.ok(popoverEl.innerHTML.includes('data-action="reset" data-name="check"'));
+  assert.ok(popoverEl.innerHTML.includes('agy-runner-pill">cargo'));
+  assert.ok(popoverEl.innerHTML.includes('exit 1'));
+});
+
+test('menu-popover: search filtering and keyboard navigation actions work with ownerDocument incremental DOM', () => {
+  class MiniNode {
+    constructor(tag, doc) {
+      this.tagName = tag.toUpperCase();
+      this.ownerDocument = doc;
+      this.children = [];
+      this.parentElement = null;
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {};
+      this.value = '';
+      this.scrollTop = 0;
+      this._className = '';
+      this._innerHTML = '';
+    }
+    get className() { return this._className; }
+    set className(v) { this._className = v; }
+    get classList() {
+      return {
+        contains: (c) => this._className.split(/\s+/).includes(c)
+      };
+    }
+    get innerHTML() { return this._innerHTML; }
+    set innerHTML(v) {
+      this._innerHTML = v;
+      if (this.tagName === 'DIV' && v.includes('class="agy-script-list"')) {
+        // Parse shell placeholders for incremental test
+        this.children = [];
+        const header = new MiniNode('div', this.ownerDocument);
+        header.className = 'agy-popover-header';
+        const title = new MiniNode('span', this.ownerDocument);
+        title.className = 'project-title';
+        const pm = new MiniNode('span', this.ownerDocument);
+        pm.className = 'agy-pm-badge';
+        const stopAll = new MiniNode('button', this.ownerDocument);
+        stopAll.setAttribute('id', 'agy-btn-popover-stop-all');
+        const refresh = new MiniNode('button', this.ownerDocument);
+        refresh.setAttribute('id', 'agy-btn-popover-refresh');
+        header.appendChild(title);
+        header.appendChild(pm);
+        header.appendChild(stopAll);
+        header.appendChild(refresh);
+
+        const searchWrap = new MiniNode('div', this.ownerDocument);
+        const searchInput = new MiniNode('input', this.ownerDocument);
+        searchInput.className = 'agy-search-input';
+        searchWrap.appendChild(searchInput);
+
+        const list = new MiniNode('div', this.ownerDocument);
+        list.className = 'agy-script-list';
+
+        const footer = new MiniNode('div', this.ownerDocument);
+        const count = new MiniNode('span', this.ownerDocument);
+        count.className = 'agy-popover-count';
+        footer.appendChild(count);
+
+        this.appendChild(header);
+        this.appendChild(searchWrap);
+        this.appendChild(list);
+        this.appendChild(footer);
+      }
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) || null; }
+    appendChild(c) { c.parentElement = this; this.children.push(c); return c; }
+    insertBefore(node, ref) {
+      if (node.parentElement === this) {
+        this.children = this.children.filter((x) => x !== node);
+      }
+      node.parentElement = this;
+      if (!ref) this.children.push(node);
+      else {
+        const idx = this.children.indexOf(ref);
+        if (idx === -1) this.children.push(node);
+        else this.children.splice(idx, 0, node);
+      }
+      return node;
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+        this.parentElement = null;
+      }
+    }
+    addEventListener(evt, fn) {
+      if (!this.listeners.has(evt)) this.listeners.set(evt, []);
+      this.listeners.get(evt).push(fn);
+    }
+    dispatchEvent(evt) {
+      for (const fn of this.listeners.get(evt.type) || []) fn(evt);
+    }
+    querySelector(sel) {
+      const match = (el) => {
+        if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
+        if (sel.startsWith('#')) return el.getAttribute('id') === sel.slice(1);
+        return false;
+      };
+      const walk = (el) => {
+        for (const c of el.children) {
+          if (match(c)) return c;
+          const found = walk(c);
+          if (found) return found;
+        }
+        return null;
+      };
+      return walk(this);
+    }
+  }
+
+  const miniDoc = {
+    activeElement: null,
+    createElement: (tag) => new MiniNode(tag, miniDoc)
+  };
+  const pop = new MiniNode('div', miniDoc);
+
+  let ran = null;
+  let restarted = null;
+  let closed = false;
+
+  const baseOpts = {
+    scripts: [
+      { name: 'build', command: 'tsc', status: 'idle' },
+      { name: 'dev', command: 'vite', status: 'running' },
+      { name: 'test', command: 'vitest', status: 'idle' }
+    ],
+    project: 'web',
+    searchQuery: 'bu',
+    selectedIndex: 0,
+    onRun: (n) => { ran = n; },
+    onRestart: (n) => { restarted = n; },
+    onClose: () => { closed = true; }
+  };
+
+  renderPopover(pop, baseOpts);
+
+  const list = pop.querySelector('.agy-script-list');
+  assert.strictEqual(list.children.length, 1);
+  assert.strictEqual(list.children[0].getAttribute('data-script'), 'build');
+  assert.strictEqual(pop.querySelector('.agy-popover-count').textContent, '1/3');
+
+  // Re-render preserves search input DOM node instance
+  const searchElBefore = pop.querySelector('.agy-search-input');
+  renderPopover(pop, { ...baseOpts, searchQuery: '' });
+  const searchElAfter = pop.querySelector('.agy-search-input');
+  assert.strictEqual(searchElBefore, searchElAfter);
+  assert.strictEqual(list.children.length, 3);
+
+  // Keyboard Enter on selected idle row ('dev' is active first? No, non-idle 'dev' is index 0!)
+  // Wait: 'dev' is running -> non-idle -> index 0! Shift+Enter restarts 'dev'
+  pop.dispatchEvent({
+    type: 'keydown',
+    key: 'Enter',
+    shiftKey: true,
+    target: searchElAfter,
+    preventDefault() {}
+  });
+  assert.strictEqual(restarted, 'dev');
+
+  // Selecting index 1 ('build' idle) and pressing Enter runs 'build'
+  renderPopover(pop, { ...baseOpts, searchQuery: '', selectedIndex: 1 });
+  pop.dispatchEvent({
+    type: 'keydown',
+    key: 'Enter',
+    shiftKey: false,
+    target: searchElAfter,
+    preventDefault() {}
+  });
+  assert.strictEqual(ran, 'build');
+
+  // Escape closes
+  pop.dispatchEvent({
+    type: 'keydown',
+    key: 'Escape',
+    target: searchElAfter,
+    preventDefault() {}
+  });
+  assert.strictEqual(closed, true);
+});

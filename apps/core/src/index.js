@@ -7,7 +7,7 @@ import { ProcessManager } from './process-manager.js';
 import { NotificationService } from './notification-service.js';
 import { ScriptRunnerServer } from './server.js';
 import { CdpBridge } from './cdp-bridge.js';
-import { ProjectResolver } from './project-resolver.js';
+import { ProjectResolver, canonicalizeDiskPath } from './project-resolver.js';
 import { FavoritesStore } from './favorites-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -15,7 +15,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 async function main() {
   console.log('[scriptdeck] Initializing plugin daemon...');
 
-  const workspaceDir = process.env.WORKSPACE_ROOT || process.cwd();
+  const rawWorkspaceDir = process.env.WORKSPACE_ROOT || process.cwd();
+  const workspaceDir = canonicalizeDiskPath(path.resolve(rawWorkspaceDir)) || path.resolve(rawWorkspaceDir);
   console.log(`[scriptdeck] Workspace directory: ${workspaceDir}`);
 
   // 1. Initialize core services
@@ -28,8 +29,9 @@ async function main() {
   const knownProjects = projectResolver.listProjects();
   console.log(`[scriptdeck] Discovered ${knownProjects.length} projects across Antigravity workspaces`);
 
-  // 2. Start Package Watcher
+  // 2. Start Package Watcher across primary and known Antigravity projects
   packageWatcher.startWatching();
+  packageWatcher.watchProjects(knownProjects.map(p => p.dir));
   const initialScripts = packageWatcher.getScripts();
   const pm = packageWatcher.getPackageManager();
   console.log(`[scriptdeck] Default workspace scripts: ${Object.keys(initialScripts).length} using ${pm?.name || 'npm'}`);
@@ -103,6 +105,30 @@ async function main() {
     console.log('[scriptdeck] Disconnected from Antigravity CDP, awaiting reconnection...');
   });
 
+  // Watch UI bundle for rebuilds so plugin updates hot-reload into Antigravity without restarting the daemon
+  let bundleWatcher = null;
+  let bundleReloadTimer = null;
+  if (bundlePath) {
+    try {
+      const bundleDir = path.dirname(bundlePath);
+      const bundleFile = path.basename(bundlePath);
+      if (fs.existsSync(bundleDir)) {
+        bundleWatcher = fs.watch(bundleDir, (_evt, filename) => {
+          if (!filename || path.basename(String(filename)) === bundleFile) {
+            if (bundleReloadTimer) clearTimeout(bundleReloadTimer);
+            bundleReloadTimer = setTimeout(() => {
+              if (cdpBridge.isConnected && fs.existsSync(bundlePath)) {
+                console.log('[scriptdeck] UI bundle changed on disk, hot-reloading into Antigravity...');
+                injectUi();
+              }
+            }, 200);
+          }
+        });
+        bundleWatcher.on('error', () => {});
+      }
+    } catch {}
+  }
+
   // Attempt initial CDP connection
   const connected = await cdpBridge.connect();
   if (!connected) {
@@ -112,6 +138,10 @@ async function main() {
   // Graceful shutdown
   const shutdown = async () => {
     console.log('\n[scriptdeck] Shutting down daemon...');
+    if (bundleReloadTimer) clearTimeout(bundleReloadTimer);
+    if (bundleWatcher) {
+      try { bundleWatcher.close(); } catch {}
+    }
     packageWatcher.stopWatching();
     cdpBridge.disconnect();
     await processManager.stopAll();

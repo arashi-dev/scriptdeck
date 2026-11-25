@@ -45,14 +45,32 @@ test('deriveProjectStatusSummary: computes counts and visibility accurately', ()
   assert.strictEqual(s3.isVisible, true);
   assert.strictEqual(s3.runningCount, 2); // 1 running + 1 needs_interaction
   assert.strictEqual(s3.failedCount, 1);
+  assert.strictEqual(s3.badgeCount, 3);
   assert.strictEqual(s3.colorType, 'error');
+
+  // 4b. Only failed task (0 running) -> badge remains visible in red
+  const sFailedOnly = deriveProjectStatusSummary([
+    { name: 'build', status: 'failed', exitCode: 1 }
+  ]);
+  assert.strictEqual(sFailedOnly.isVisible, true);
+  assert.strictEqual(sFailedOnly.runningCount, 0);
+  assert.strictEqual(sFailedOnly.failedCount, 1);
+  assert.strictEqual(sFailedOnly.badgeCount, 1);
+  assert.strictEqual(sFailedOnly.colorType, 'error');
+
+  // 4c. Manual stopped task with non-zero exitCode does NOT count as failed
+  const sStopped = deriveProjectStatusSummary([
+    { name: 'dev', status: 'stopped', exitCode: 1 }
+  ]);
+  assert.strictEqual(sStopped.isVisible, false);
+  assert.strictEqual(sStopped.failedCount, 0);
 
   // 5. Success and finished tasks tracked
   const s4 = deriveProjectStatusSummary([
     { name: 'lint', status: 'success', exitCode: 0 },
     { name: 'test', exitCode: 0 }
   ]);
-  assert.strictEqual(s4.isVisible, false); // 0 running
+  assert.strictEqual(s4.isVisible, false); // 0 running and 0 failed
   assert.strictEqual(s4.finishedCount, 2);
 });
 
@@ -260,4 +278,79 @@ test('createOrUpdateProjectBadge: idempotent updates avoid redundant DOM propert
   createOrUpdateProjectBadge(header, 'my-proj', summaryUpdated, { document: mockDoc });
   assert.strictEqual(textContentSetCount, 2);
   assert.strictEqual(badge.textContent, '5');
+});
+
+test('createOrUpdateProjectBadge: clicking badge stops propagation and triggers onBadgeClick', () => {
+  class ClickMockElement {
+    constructor(tagName) {
+      this.tagName = tagName;
+      this.attributes = new Map();
+      this.style = {};
+      this.children = [];
+      this.listeners = new Map();
+      this.textContent = '';
+      this.className = '';
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) || null; }
+    appendChild(child) { child.parentElement = this; this.children.push(child); return child; }
+    addEventListener(evt, fn) {
+      if (!this.listeners.has(evt)) this.listeners.set(evt, []);
+      this.listeners.get(evt).push(fn);
+    }
+    querySelector(sel) {
+      if (sel.includes('relative')) return this.children.find((c) => c.className.includes('relative')) || null;
+      if (sel === '.agy-project-task-badge') return this.children.find((c) => c.className.includes('agy-project-task-badge')) || null;
+      return null;
+    }
+    getBoundingClientRect() { return { top: 0, bottom: 20, left: 0, right: 20 }; }
+  }
+
+  const mockDoc = {
+    createElement: (t) => new ClickMockElement(t),
+    body: new ClickMockElement('body'),
+    getElementById: () => null
+  };
+
+  const header = new ClickMockElement('button');
+  const iconContainer = new ClickMockElement('div');
+  iconContainer.className = 'relative inline-flex';
+  header.appendChild(iconContainer);
+
+  let clickedProj = null;
+  let stoppedProp = false;
+  let prevented = false;
+  const badge = createOrUpdateProjectBadge(
+    header,
+    'alpha',
+    { runningCount: 0, failedCount: 1, badgeCount: 1, colorType: 'error', isVisible: true },
+    {
+      document: mockDoc,
+      onBadgeClick: (proj) => { clickedProj = proj; }
+    }
+  );
+
+  for (const fn of badge.listeners.get('click') || []) {
+    fn({
+      stopPropagation: () => { stoppedProp = true; },
+      preventDefault: () => { prevented = true; }
+    });
+  }
+
+  assert.strictEqual(clickedProj, 'alpha');
+  assert.strictEqual(stoppedProp, true);
+  assert.strictEqual(prevented, true);
+});
+
+test('formatStatusBreakdown: includes interactive script rows with Stop/Restart/Attach/Dismiss actions', () => {
+  const summary = deriveProjectStatusSummary([
+    { name: 'dev', status: 'running', startedAt: Date.now() - 5000 },
+    { name: 'build', status: 'failed', exitCode: 2 }
+  ]);
+  const html = formatStatusBreakdown('my-app', summary, summary.tasks);
+  assert.ok(html.includes('data-badge-action="stop"'));
+  assert.ok(html.includes('data-badge-action="restart"'));
+  assert.ok(html.includes('data-badge-action="reset"'));
+  assert.ok(html.includes('data-badge-action="attach"'));
+  assert.ok(html.includes('exit 2'));
 });

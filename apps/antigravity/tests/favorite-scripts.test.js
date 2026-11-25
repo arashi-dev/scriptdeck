@@ -309,3 +309,35 @@ test('toggleFavoriteRemote: posts to daemon toggle endpoint', async () => {
   assert.strictEqual(requestedUrl, 'http://127.0.0.1:54321/api/scripts/dev/favorite?project=my-proj');
   assert.strictEqual(res.isFavorite, true);
 });
+
+test('sortScriptsWithFavorites: non-favorites order non-idle statuses before idle in alpha-numeric order', () => {
+  const scripts = [
+    { name: 'clean', status: 'idle' },
+    { name: 'test', status: 'running' },
+    { name: 'dev', status: 'idle' },
+    { name: 'build', status: 'failed' },
+    { name: 'check', status: 'success' },
+    { name: 'ask', status: 'needs_interaction' },
+    { name: 'preview', status: 'stopped' },
+    { name: 'alpha', status: 'idle' }
+  ];
+
+  const favorites = new Set(['dev']);
+  const sorted = sortScriptsWithFavorites(scripts, favorites);
+  assert.deepStrictEqual(
+    sorted.map((s) => s.name),
+    [
+      // Favorites first
+      'dev',
+      // Non-favorites non-idle (alpha-numeric)
+      'ask',
+      'build',
+      'check',
+      'preview',
+      'test',
+      // Non-favorites idle (alpha-numeric)
+      'alpha',
+      'clean'
+    ]
+  );
+});
