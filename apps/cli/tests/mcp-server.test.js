@@ -1,0 +1,330 @@
+import { test } from 'node:test';
+import assert from 'node:assert';
+import { EventEmitter } from 'events';
+import {
+  McpServer,
+  stripAnsi,
+  TOOLS,
+  handleListScripts,
+  handleRunScript,
+  handleGetLogs,
+  handleStopScript,
+  handleSendInput
+} from '../src/mcp-server.js';
+
+test('mcp-server: stripAnsi correctly strips ANSI color and escape codes', () => {
+  const colored = '\u001b[32mSUCCESS\u001b[39m: \u001b[1mServer ready\u001b[22m on port 3000';
+  assert.strictEqual(stripAnsi(colored), 'SUCCESS: Server ready on port 3000');
+  assert.strictEqual(stripAnsi('Plain text'), 'Plain text');
+  assert.strictEqual(stripAnsi(null), '');
+});
+
+test('mcp-server: initialize and tools/list protocol handling', async () => {
+  const sent = [];
+  const mockClient = {};
+  const server = new McpServer(mockClient, (res) => sent.push(res));
+
+  // 1. initialize
+  await server.handleMessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { clientInfo: { name: 'test-agent', version: '1.0' } }
+  });
+
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(sent[0].id, 1);
+  assert.strictEqual(sent[0].result.serverInfo.name, 'scriptdeck');
+  assert.ok(sent[0].result.capabilities.tools);
+
+  // 2. tools/list
+  await server.handleMessage({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/list',
+    params: {}
+  });
+
+  assert.strictEqual(sent.length, 2);
+  assert.strictEqual(sent[1].id, 2);
+  const toolNames = sent[1].result.tools.map(t => t.name);
+  assert.ok(toolNames.includes('scriptdeck_list_scripts'));
+  assert.ok(toolNames.includes('scriptdeck_run_script'));
+  assert.ok(toolNames.includes('scriptdeck_get_logs'));
+  assert.ok(toolNames.includes('scriptdeck_stop_script'));
+  assert.ok(toolNames.includes('scriptdeck_send_input'));
+});
+
+test('mcp-server: handleListScripts returns compact script metadata', async () => {
+  const mockClient = {
+    getScripts: async (project) => ({
+      scripts: [
+        {
+          name: 'build',
+          command: 'turbo run build',
+          runner: 'pnpm',
+          status: 'idle',
+          pid: null,
+          exitCode: 0,
+          isFavorite: true,
+          unwantedBloat: { huge: true }
+        },
+        {
+          name: 'dev',
+          command: 'vite',
+          runner: 'pnpm',
+          status: 'running',
+          pid: 4321,
+          exitCode: null,
+          isFavorite: false
+        }
+      ]
+    })
+  };
+
+  const res = await handleListScripts(mockClient, {});
+  assert.strictEqual(res.scripts.length, 2);
+  assert.strictEqual(res.scripts[0].name, 'build');
+  assert.strictEqual(res.scripts[0].status, 'idle');
+  assert.strictEqual(res.scripts[0].unwantedBloat, undefined);
+  assert.strictEqual(res.scripts[1].pid, 4321);
+});
+
+test('mcp-server: handleRunScript with detach: true returns immediately', async () => {
+  const mockClient = {
+    runScript: async (name, opts, project) => ({
+      status: 'running',
+      pid: 5678
+    }),
+    getScripts: async () => ({
+      scripts: [{ name: 'dev', status: 'running', pid: 5678 }]
+    })
+  };
+
+  const start = Date.now();
+  const res = await handleRunScript(mockClient, { script: 'dev', detach: true });
+  const duration = Date.now() - start;
+
+  assert.ok(duration < 600, `Expected duration under 600ms, took ${duration}ms`);
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(res.script, 'dev');
+  assert.strictEqual(res.status, 'running');
+  assert.strictEqual(res.pid, 5678);
+  assert.strictEqual(res.mode, 'detached');
+});
+
+test('mcp-server: handleRunScript with detach: false waits for exit and returns tail', async () => {
+  let callCount = 0;
+  const mockClient = {
+    runScript: async () => ({ status: 'running', pid: 9001 }),
+    getScripts: async () => {
+      callCount++;
+      return {
+        scripts: [
+          {
+            name: 'test',
+            status: callCount >= 2 ? 'exited' : 'running',
+            exitCode: 0,
+            durationMs: 500
+          }
+        ]
+      };
+    },
+    getLogs: async () => ({
+      status: 'exited',
+      logs: [
+        { text: 'Running test 1... PASS' },
+        { text: '\u001b[32mAll 42 tests passed\u001b[39m' }
+      ]
+    })
+  };
+
+  const res = await handleRunScript(mockClient, { script: 'test', detach: false });
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(res.status, 'exited');
+  assert.strictEqual(res.exitCode, 0);
+  assert.ok(res.outputTail.includes('All 42 tests passed'));
+  assert.ok(!res.outputTail.includes('\u001b[32m'), 'Output tail should be ANSI stripped');
+});
+
+test('mcp-server: handleGetLogs enforces max lines and strips ANSI', async () => {
+  const dummyLogs = [];
+  for (let i = 1; i <= 100; i++) {
+    dummyLogs.push({ text: `\u001b[33mLine ${i}\u001b[39m` });
+  }
+
+  const mockClient = {
+    getLogs: async () => ({
+      status: 'running',
+      logs: dummyLogs
+    })
+  };
+
+  // Request with limit 20
+  const res = await handleGetLogs(mockClient, { script: 'dev', lines: 20, strip_ansi: true });
+  assert.strictEqual(res.lineCount, 20);
+  assert.strictEqual(res.totalLines, 100);
+  assert.ok(res.logs.includes('Line 100'));
+  assert.ok(!res.logs.includes('\u001b[33m'));
+});
+
+test('mcp-server: handleStopScript and handleSendInput', async () => {
+  let stopped = false;
+  let sentInput = null;
+
+  const mockClient = {
+    stopScript: async (name) => {
+      stopped = true;
+      return true;
+    },
+    sendInput: async (name, input) => {
+      sentInput = input;
+      return true;
+    }
+  };
+
+  const stopRes = await handleStopScript(mockClient, { script: 'server' });
+  assert.strictEqual(stopRes.ok, true);
+  assert.strictEqual(stopped, true);
+
+  const inputRes = await handleSendInput(mockClient, { script: 'cli', input: 'y\n' });
+  assert.strictEqual(inputRes.ok, true);
+  assert.strictEqual(sentInput, 'y\n');
+});
+
+test('mcp-server: tools/call routing and error handling', async () => {
+  const sent = [];
+  const mockClient = {
+    getScripts: async () => ({
+      scripts: [{ name: 'lint', status: 'idle' }]
+    })
+  };
+
+  const server = new McpServer(mockClient, (res) => sent.push(res));
+
+  // Valid tool call
+  await server.handleMessage({
+    jsonrpc: '2.0',
+    id: 10,
+    method: 'tools/call',
+    params: {
+      name: 'scriptdeck_list_scripts',
+      arguments: {}
+    }
+  });
+
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(sent[0].id, 10);
+  assert.strictEqual(sent[0].result.isError, false);
+  const parsedContent = JSON.parse(sent[0].result.content[0].text);
+  assert.strictEqual(parsedContent.scripts[0].name, 'lint');
+
+  // Unknown tool call
+  await server.handleMessage({
+    jsonrpc: '2.0',
+    id: 11,
+    method: 'tools/call',
+    params: {
+      name: 'unknown_tool',
+      arguments: {}
+    }
+  });
+
+  assert.strictEqual(sent.length, 2);
+  assert.strictEqual(sent[1].id, 11);
+  assert.strictEqual(sent[1].result.isError, true);
+  assert.ok(sent[1].result.content[0].text.includes('Unknown tool'));
+});
+
+test('mcp-server: initialize captures workspace root and forwards to tool calls', async () => {
+  const sent = [];
+  let requestedProject = null;
+  const mockClient = {
+    getScripts: async (project) => {
+      requestedProject = project;
+      return { scripts: [{ name: 'test', status: 'idle' }] };
+    }
+  };
+
+  const server = new McpServer(mockClient, (res) => sent.push(res));
+  await server.handleMessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: {
+      rootPath: '/custom/workspace/root'
+    }
+  });
+
+  await server.handleMessage({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'scriptdeck_list_scripts',
+      arguments: {}
+    }
+  });
+
+  assert.strictEqual(requestedProject, '/custom/workspace/root');
+});
+
+test('mcp-server: handleListScripts returns knownProjects hint when default dir has no scripts', async () => {
+  const mockClient = {
+    getScripts: async () => ({ dir: '/home/user', scripts: [] }),
+    getProjects: async () => ({
+      projects: [{ label: 'my-app', dir: '/projects/my-app', hasPackageJson: true }]
+    })
+  };
+
+  const res = await handleListScripts(mockClient, { project: '/home/user' });
+  assert.strictEqual(res.scripts.length, 0);
+  assert.ok(res.hint.includes('project'));
+  assert.strictEqual(res.knownProjects.length, 1);
+  assert.strictEqual(res.knownProjects[0].label, 'my-app');
+});
+
+test('mcp-server: stripAnsi strips OSC window title sequences and handleGetLogs filters TUI padding', async () => {
+  const rawChunks = [
+    { text: '> turbo run dev\x1b]0;C:\\WINDOWS\\system32\\cmd.exe\x07\r\n' },
+    { text: '    @dahir/edge#dev     │\r\n                        │\r\n                        │\r\n' },
+    { text: '\r- Loading...\r\u001b[31mError: Port 3000 is already in use\u001b[39m\r\n' }
+  ];
+
+  const mockClient = {
+    getLogs: async () => ({ status: 'failed', logs: rawChunks })
+  };
+
+  const res = await handleGetLogs(mockClient, { script: 'dev', lines: 50, strip_ansi: true });
+  assert.ok(!res.logs.includes('0;C:\\WINDOWS'), 'OSC title payload must be stripped');
+  assert.ok(!res.logs.includes('                        │'), 'Empty TUI padding lines must be filtered');
+  assert.ok(!res.logs.includes('Loading...'), 'Carriage return spinner should resolve to final text');
+  assert.ok(res.logs.includes('Error: Port 3000 is already in use'));
+});
+
+test('mcp-server: handleRunScript recognizes ProcessManager failed and needs_interaction statuses', async () => {
+  const failedClient = {
+    runScript: async () => ({ status: 'running', pid: 100 }),
+    getScripts: async () => ({ scripts: [{ name: 'build', status: 'failed', exitCode: 2, durationMs: 300 }] }),
+    getLogs: async () => ({ status: 'failed', logs: [{ text: 'Compilation error\n' }] })
+  };
+
+  const failRes = await handleRunScript(failedClient, { script: 'build', detach: false });
+  assert.strictEqual(failRes.ok, false);
+  assert.strictEqual(failRes.status, 'failed');
+  assert.strictEqual(failRes.exitCode, 2);
+  assert.ok(failRes.outputTail.includes('Compilation error'));
+
+  const promptClient = {
+    runScript: async () => ({ status: 'running', pid: 101 }),
+    getScripts: async () => ({
+      scripts: [{ name: 'deploy', status: 'needs_interaction', prompt: 'Continue? [y/N]', durationMs: 250 }]
+    }),
+    getLogs: async () => ({ status: 'needs_interaction', logs: [{ text: 'Continue? [y/N]\n' }] })
+  };
+
+  const promptRes = await handleRunScript(promptClient, { script: 'deploy', detach: false });
+  assert.strictEqual(promptRes.ok, false);
+  assert.strictEqual(promptRes.status, 'needs_interaction');
+  assert.strictEqual(promptRes.prompt, 'Continue? [y/N]');
+});

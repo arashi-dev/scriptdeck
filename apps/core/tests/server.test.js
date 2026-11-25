@@ -350,3 +350,70 @@ test('ScriptRunnerServer: broadcasts needs_interaction status over WebSocket and
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('ScriptRunnerServer: shares script status, logs, and /api/ps across project label and absolute path', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-alias-test-'));
+  const projLabel = path.basename(tmpDir);
+  const sleepFixture = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'sleep.js');
+  fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({
+    name: projLabel,
+    scripts: { dev: `node "${sleepFixture.replace(/\\/g, '/')}"` }
+  }));
+
+  const pkgWatcher = new PackageWatcher(tmpDir);
+  const procMgr = new ProcessManager(tmpDir);
+  const notif = new NotificationService();
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    port: 58891
+  });
+  server.projectResolver.projectMap.set(projLabel.toLowerCase(), server.projectResolver.normalizeDiskPath(tmpDir));
+
+  const port = await server.start();
+
+  try {
+    // 1. UI launches script using project label
+    const runRes = await fetch(`http://127.0.0.1:${port}/api/scripts/dev/run?project=${encodeURIComponent(projLabel)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usePty: false })
+    });
+    assert.strictEqual(runRes.status, 200);
+    const runJson = await runRes.json();
+    assert.strictEqual(runJson.status, 'running');
+
+    // 2. MCP/CLI queries using absolute path and must observe running status & pid
+    const listRes = await fetch(`http://127.0.0.1:${port}/api/scripts?project=${encodeURIComponent(tmpDir)}`);
+    const listJson = await listRes.json();
+    const devItem = listJson.scripts.find(s => s.name === 'dev');
+    assert.ok(devItem);
+    assert.strictEqual(devItem.status, 'running');
+    assert.strictEqual(devItem.pid, runJson.pid);
+
+    // 3. Re-running via absolute path must NOT spawn duplicate process
+    const runDupRes = await fetch(`http://127.0.0.1:${port}/api/scripts/dev/run?project=${encodeURIComponent(tmpDir)}`, {
+      method: 'POST'
+    });
+    const runDupJson = await runDupRes.json();
+    assert.strictEqual(runDupJson.pid, runJson.pid);
+
+    // 4. GET /api/ps exposes the active script
+    const psRes = await fetch(`http://127.0.0.1:${port}/api/ps`);
+    const psJson = await psRes.json();
+    assert.ok(psJson.scripts.some(s => s.name === 'dev' && s.pid === runJson.pid));
+
+    // 5. Stopping via absolute path stops the UI-launched process
+    const stopRes = await fetch(`http://127.0.0.1:${port}/api/scripts/dev/stop?project=${encodeURIComponent(tmpDir)}`, {
+      method: 'POST'
+    });
+    const stopJson = await stopRes.json();
+    assert.strictEqual(stopJson.stopped, true);
+  } finally {
+    await procMgr.stopAll();
+    pkgWatcher.stopWatching();
+    await server.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

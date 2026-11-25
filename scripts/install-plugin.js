@@ -3,6 +3,7 @@ import path from 'path';
 import os from 'os';
 import http from 'http';
 import { fileURLToPath } from 'url';
+import { copyDirRecursive, getAgentConfigPaths, getMcpServerConfig, registerMcpInConfig } from './setup-agent.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,9 +55,13 @@ try {
     console.log('Cleaned up previous plugin directory.');
   }
 
-  const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
-  fs.symlinkSync(pluginDir, targetPluginDir, symlinkType);
-  console.log('✅ Linked plugin into Antigravity plugins directory.');
+  copyDirRecursive(pluginDir, targetPluginDir, new Set(['node_modules', '.turbo', 'tests', 'sidecars']));
+  console.log('✅ Installed plugin into Antigravity plugins directory.');
+
+  const { antigravityMcp } = getAgentConfigPaths();
+  if (registerMcpInConfig(antigravityMcp, 'scriptdeck', getMcpServerConfig())) {
+    console.log('✅ Registered ScriptDeck MCP server in Antigravity mcp_config.json.');
+  }
 
   // 3. Provision standalone sidecar in ~/.gemini/config/sidecars
   if (!fs.existsSync(targetSidecarDir)) {

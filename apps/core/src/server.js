@@ -115,11 +115,24 @@ export class ScriptRunnerServer {
         const url = new URL(req.url, `http://${req.headers.host}`);
         const projectParam = url.searchParams.get('project');
 
-        // Resolve working directory for this request
-        const resolveTargetDir = () => {
-          if (!projectParam) return this.packageWatcher.workspaceDir;
-          return this.projectResolver.resolveProject(projectParam);
+        // Resolve working directory and authority flag for this request
+        const resolveTargetContext = (proj = projectParam) => {
+          if (!proj) {
+            return { targetDir: this.packageWatcher.workspaceDir, authoritativeDir: false };
+          }
+          const targetDir = this.projectResolver.resolveProject(proj);
+          const lower = proj.trim().toLowerCase();
+          const normTarget = this.projectResolver.normalizeDiskPath(targetDir);
+          const normDefault = this.projectResolver.normalizeDiskPath(this.packageWatcher.workspaceDir);
+          let dirExists = false;
+          try {
+            const resolved = path.resolve(proj);
+            dirExists = fs.existsSync(resolved) && fs.statSync(resolved).isDirectory();
+          } catch {}
+          const isKnown = this.projectResolver.projectMap.has(lower) || dirExists || normTarget !== normDefault;
+          return { targetDir, authoritativeDir: isKnown };
         };
+        const resolveTargetDir = () => resolveTargetContext().targetDir;
 
         // REST API: Health check
         if ((url.pathname === '/health' || url.pathname === '/api/health') && req.method === 'GET') {
@@ -157,12 +170,20 @@ export class ScriptRunnerServer {
           return;
         }
 
+        // REST API: Active/tracked script statuses across all projects
+        if (url.pathname === '/api/ps' && req.method === 'GET') {
+          const statuses = this.processManager.getAllScriptStatuses();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ scripts: Object.values(statuses) }));
+          return;
+        }
+
         // REST API: Scripts list (with optional ?project=)
         if (url.pathname === '/api/scripts' && req.method === 'GET') {
-          const targetDir = resolveTargetDir();
+          const { targetDir, authoritativeDir } = resolveTargetContext();
           const pkgData = this.packageWatcher.getPackageDataForDir(targetDir);
           const pm = pkgData.packageManager;
-          const statuses = this.processManager.getAllScriptStatuses(projectParam);
+          const statuses = this.processManager.getAllScriptStatuses(projectParam, targetDir, authoritativeDir);
           const favorites = this.favoritesStore.getFavorites(projectParam, targetDir);
 
           const scriptMap = new Map();
@@ -321,7 +342,7 @@ export class ScriptRunnerServer {
         const runMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/run$/);
         if (runMatch && req.method === 'POST') {
           const scriptName = decodeURIComponent(runMatch[1]);
-          const targetDir = resolveTargetDir();
+          const { targetDir, authoritativeDir } = resolveTargetContext();
           let body = '';
           req.on('data', chunk => { body += chunk; });
           req.on('end', () => {
@@ -341,6 +362,7 @@ export class ScriptRunnerServer {
               projectParam,
               {
                 ...runOptions,
+                authoritativeDir,
                 discoveredScript
               }
             );
@@ -362,7 +384,8 @@ export class ScriptRunnerServer {
         const stopMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/stop$/);
         if (stopMatch && req.method === 'POST') {
           const scriptName = decodeURIComponent(stopMatch[1]);
-          this.processManager.stopScript(scriptName, projectParam).then((stopped) => {
+          const { targetDir, authoritativeDir } = resolveTargetContext();
+          this.processManager.stopScript(scriptName, projectParam, targetDir, authoritativeDir).then((stopped) => {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({
               ok: true,
@@ -378,8 +401,9 @@ export class ScriptRunnerServer {
         const logsMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/logs$/);
         if (logsMatch && req.method === 'GET') {
           const scriptName = decodeURIComponent(logsMatch[1]);
-          const logs = this.processManager.getLogs(scriptName, projectParam);
-          const state = this.processManager.scripts.get(this.processManager.getScriptKey(scriptName, projectParam));
+          const { targetDir, authoritativeDir } = resolveTargetContext();
+          const logs = this.processManager.getLogs(scriptName, projectParam, targetDir, authoritativeDir);
+          const state = this.processManager.findScriptState(scriptName, projectParam, targetDir, authoritativeDir);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             script: scriptName,
@@ -395,7 +419,8 @@ export class ScriptRunnerServer {
         const clearMatch = url.pathname.match(/^\/api\/scripts\/([^/]+)\/clear$/);
         if (clearMatch && req.method === 'POST') {
           const scriptName = decodeURIComponent(clearMatch[1]);
-          this.processManager.clearLogs(scriptName, projectParam);
+          const { targetDir, authoritativeDir } = resolveTargetContext();
+          this.processManager.clearLogs(scriptName, projectParam, targetDir, authoritativeDir);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             ok: true,
@@ -416,7 +441,11 @@ export class ScriptRunnerServer {
               const data = body ? JSON.parse(body) : {};
               const inputData = data.input ?? data.data ?? '';
               const targetProject = data.project || projectParam || null;
-              this.processManager.sendInput(scriptName, inputData, targetProject);
+              const { targetDir, authoritativeDir } = resolveTargetContext(targetProject);
+              this.processManager.sendInput(scriptName, inputData, targetProject, {
+                projectDir: targetDir,
+                authoritativeDir
+              });
               res.writeHead(200, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({
                 ok: true,

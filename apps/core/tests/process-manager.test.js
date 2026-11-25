@@ -213,3 +213,26 @@ test('ProcessManager: prompt hook pipeline detects interactive prompts and sendI
   assert.strictEqual(mgr.evaluatePromptHooks('interactive-test', 'Press any key to continue...', state, 'my-proj'), true);
   assert.strictEqual(state.status, 'needs_interaction');
 });
+
+test('ProcessManager: filters getAllScriptStatuses cleanly across multiple projects and directory aliases', () => {
+  const mgr = new ProcessManager();
+  const s1 = mgr.getOrCreateScriptState('dev', 'alpha-app', 'E:/projects/alpha-app', true);
+  s1.status = 'running';
+  s1.pid = 111;
+
+  const s2 = mgr.getOrCreateScriptState('dev', 'beta-app', 'E:/projects/beta-app', true);
+  s2.status = 'failed';
+  s2.pid = 222;
+
+  const alphaByLabel = mgr.getAllScriptStatuses('alpha-app');
+  assert.strictEqual(Object.keys(alphaByLabel).length, 1);
+  assert.strictEqual(alphaByLabel.dev.pid, 111);
+
+  const alphaByPath = mgr.getAllScriptStatuses('e:\\projects\\alpha-app', 'e:\\projects\\alpha-app', true);
+  assert.strictEqual(Object.keys(alphaByPath).length, 1);
+  assert.strictEqual(alphaByPath.dev.status, 'running');
+  assert.strictEqual(alphaByPath.dev.pid, 111);
+
+  const betaByPath = mgr.getAllScriptStatuses('e:\\projects\\beta-app', 'e:\\projects\\beta-app', true);
+  assert.strictEqual(betaByPath.dev.status, 'failed');
+});

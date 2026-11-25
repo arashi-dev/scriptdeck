@@ -204,4 +204,8 @@ export class DaemonClient {
   async getProjects() {
     return this.request('GET', '/api/projects');
   }
+
+  async getPs() {
+    return this.request('GET', '/api/ps');
+  }
 }

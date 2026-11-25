@@ -2,12 +2,12 @@
   "name": "scriptdeck",
   "displayName": "ScriptDeck",
   "version": "1.0.0",
-  "description": "The command deck for your package scripts — discover, launch concurrently, and stream live logs directly in your workspace.",
+  "description": "The command deck for your package scripts — discover, launch concurrently, and stream live logs directly in your workspace and AI agents.",
   "logo": "assets/logo.svg",
   "author": "Antigravity Developer",
   "suggestedPrompts": [
-    "Run my dev script in the background",
-    "Show logs for the build script",
-    "Check running package scripts"
+    "Run my dev script in the background with ScriptDeck",
+    "Run package tests and check logs with ScriptDeck",
+    "Show logs for the build script"
   ]
 }

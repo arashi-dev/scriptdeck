@@ -96,6 +96,25 @@ test('cli: runCli handles ls and ps with mock client', async () => {
     // 4. detached run
     await runCli(['run', '-d', 'dev', '--port', '3000'], mockClient);
     assert.ok(capturedLog.includes("Started 'dev' in background"));
+
+    capturedLog = '';
+    // 5. mcp --help
+    await runCli(['mcp', '--help'], mockClient);
+    assert.ok(capturedLog.includes('Start the Model Context Protocol (MCP)'));
+
+    capturedLog = '';
+    // 6. ps -a --json with { label, dir } project records and getPs
+    const multiClient = {
+      ...mockClient,
+      getProjects: async () => ({
+        projects: [{ label: 'my-proj', dir: 'e:/projects/my-proj', hasPackageJson: true }]
+      }),
+      getPs: async () => ({
+        scripts: [{ name: 'dev', status: 'running', pid: 4444, dir: 'e:/projects/my-proj' }]
+      })
+    };
+    await runCli(['ps', '-a', '--json'], multiClient);
+    assert.ok(capturedLog.includes('"pid": 4444'));
   } finally {
     console.log = originalLog;
   }

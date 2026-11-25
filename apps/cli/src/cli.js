@@ -2,6 +2,7 @@ import { WebSocket } from 'ws';
 import { DaemonClient } from './daemon-client.js';
 import { formatLsTable, formatPsTable } from './formatter.js';
 import { getWsStreamUrl } from '@scriptdeck/shared';
+import { runMcpServer } from './mcp-server.js';
 
 const RESERVED_COMMANDS = new Set([
   'ls', 'list',
@@ -13,6 +14,7 @@ const RESERVED_COMMANDS = new Set([
   'exec',
   'send',
   'daemon',
+  'mcp',
   'help', '--help', '-h',
   '--version', '-v'
 ]);
@@ -49,43 +51,48 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
     return;
   }
 
+  const resolvedProject = project || process.cwd();
+
   const firstArg = filteredArgv[0];
 
   // 1. Check if first arg is a known subcommand or an implicit script run
   if (!RESERVED_COMMANDS.has(firstArg)) {
     // Treat as implicit `scriptdeck run <script> [args...]`
-    await handleRun(client, filteredArgv, false, project);
+    await handleRun(client, filteredArgv, false, resolvedProject);
     return;
   }
 
   switch (firstArg) {
     case 'ls':
     case 'list':
-      await handleLs(client, filteredArgv.slice(1), project);
+      await handleLs(client, filteredArgv.slice(1), resolvedProject);
       break;
     case 'ps':
-      await handlePs(client, filteredArgv.slice(1), project);
+      await handlePs(client, filteredArgv.slice(1), resolvedProject);
       break;
     case 'run':
-      await handleRun(client, filteredArgv.slice(1), true, project);
+      await handleRun(client, filteredArgv.slice(1), true, resolvedProject);
       break;
     case 'logs':
-      await handleLogs(client, filteredArgv.slice(1), project);
+      await handleLogs(client, filteredArgv.slice(1), resolvedProject);
       break;
     case 'stop':
-      await handleStop(client, filteredArgv.slice(1), project);
+      await handleStop(client, filteredArgv.slice(1), resolvedProject);
       break;
     case 'attach':
-      await handleAttach(client, filteredArgv.slice(1), project);
+      await handleAttach(client, filteredArgv.slice(1), resolvedProject);
       break;
     case 'exec':
       await handleExec(client, filteredArgv.slice(1));
       break;
     case 'send':
-      await handleSend(client, filteredArgv.slice(1), project);
+      await handleSend(client, filteredArgv.slice(1), resolvedProject);
       break;
     case 'daemon':
       await handleDaemon(client, filteredArgv.slice(1));
+      break;
+    case 'mcp':
+      await handleMcp(client, filteredArgv.slice(1));
       break;
     default:
       printHelp();
@@ -107,6 +114,7 @@ Commands:
   exec <script> <cmd...>   Run a command inside the script's project directory
   send <script> "<input>"  Send standard input to a running script
   daemon [status|stop]     Inspect or manage the background daemon
+  mcp                      Start Model Context Protocol (MCP) server over stdio
 
 Flags:
   --project <name>         Target a specific project in multi-project workspaces
@@ -115,6 +123,25 @@ Flags:
   --no-color               Strip ANSI escape codes from output
   -d, --detach             Run script in the background daemon and exit immediately
 `);
+}
+
+async function handleMcp(client, args) {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`
+Usage: scriptdeck mcp [options]
+
+Start the Model Context Protocol (MCP) stdio JSON-RPC server.
+This allows AI agents (Antigravity, Claude, Cursor, etc.) to discover,
+run, and monitor package scripts with minimal token consumption.
+
+Options:
+  -p, --port <port>   Explicit daemon port
+  -h, --help          Show this help message
+`);
+    return;
+  }
+
+  await runMcpServer({ client });
 }
 
 async function handleLs(client, args, project = null) {
@@ -138,23 +165,47 @@ async function handlePs(client, args, project = null) {
   let scripts = [];
 
   if (isAll) {
-    // Fetch all known projects from daemon
+    // Prefer direct /api/ps across all tracked daemon processes, falling back to iterating projects
+    const seen = new Set();
+    const pushUnique = (item) => {
+      const k = `${(item.dir || item.project || '').toLowerCase()}::${item.name}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        scripts.push(item);
+      }
+    };
+
+    try {
+      if (typeof client.getPs === 'function') {
+        const psRes = await client.getPs();
+        for (const s of psRes.scripts || []) {
+          pushUnique(s);
+        }
+      }
+    } catch {}
+
     try {
       const projRes = await client.getProjects();
       const projects = projRes.projects || [];
       const scriptPromises = projects.map(async (p) => {
+        const target = p.dir || p.label || p.id || p.path;
+        if (!target) return [];
         try {
-          const res = await client.getScripts(p.id || p.path);
-          return (res.scripts || []).map(s => ({ ...s, dir: p.path || p.id }));
+          const res = await client.getScripts(target);
+          return (res.scripts || []).map(s => ({ ...s, dir: res.dir || p.dir || p.path || target }));
         } catch {
           return [];
         }
       });
       const results = await Promise.all(scriptPromises);
-      scripts = results.flat();
+      for (const s of results.flat()) {
+        pushUnique(s);
+      }
     } catch {
-      const res = await client.getScripts(project);
-      scripts = (res.scripts || []).map(s => ({ ...s, dir: res.dir || process.cwd() }));
+      if (scripts.length === 0) {
+        const res = await client.getScripts(project);
+        scripts = (res.scripts || []).map(s => ({ ...s, dir: res.dir || process.cwd() }));
+      }
     }
   } else {
     const res = await client.getScripts(project);

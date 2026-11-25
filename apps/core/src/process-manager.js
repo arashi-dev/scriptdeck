@@ -1,7 +1,13 @@
 import fs from 'fs';
+import path from 'path';
 import { spawn, execFile } from 'child_process';
 import { EventEmitter } from 'events';
 import { buildScriptCommand } from './pm-detector.js';
+import { normalizeProjectKey } from './favorites-store.js';
+
+function isPathLike(val) {
+  return typeof val === 'string' && (val.includes('/') || val.includes('\\') || val.startsWith('file:'));
+}
 
 let pty = null;
 try {
@@ -106,44 +112,101 @@ export class ProcessManager extends EventEmitter {
     return project ? `${project}::${scriptName}` : scriptName;
   }
 
+  _matchesProject(state, project = null, projectDir = null, authoritativeDir = false) {
+    if (!project && !projectDir) return true;
+    if (project && state.project === project) return true;
+
+    const normProj = project ? normalizeProjectKey(project) : null;
+    const normDir = projectDir ? normalizeProjectKey(projectDir) : null;
+
+    if (normProj && state.project && normalizeProjectKey(state.project) === normProj) {
+      return true;
+    }
+
+    if (normDir && state.projectDir && state.projectDir === normDir) {
+      if (authoritativeDir) return true;
+      const dirBase = path.basename(normDir).toLowerCase();
+      const stateIsAlias = !state.project || isPathLike(state.project) || normalizeProjectKey(state.project) === dirBase;
+      const queryIsAlias = !project || isPathLike(project) || normProj === dirBase;
+      if (stateIsAlias && queryIsAlias) {
+        return true;
+      }
+    }
+
+    if (normProj && state.projectDir && state.projectDir === normProj) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Finds an existing ScriptState matching scriptName and project/projectDir aliases.
+   */
+  findScriptState(scriptName, project = null, projectDir = null, authoritativeDir = false) {
+    const exactKey = this.getScriptKey(scriptName, project);
+    if (this.scripts.has(exactKey)) {
+      return this.scripts.get(exactKey);
+    }
+
+    if (project || projectDir) {
+      for (const state of this.scripts.values()) {
+        if (state.name === scriptName && this._matchesProject(state, project, projectDir, authoritativeDir)) {
+          return state;
+        }
+      }
+    }
+
+    const fallback = this.scripts.get(scriptName);
+    if (fallback && (!project || !fallback.project)) {
+      return fallback;
+    }
+    return null;
+  }
+
   /**
    * Initializes or gets the state object for a script.
    */
-  getOrCreateScriptState(scriptName, project = null) {
-    const key = this.getScriptKey(scriptName, project);
-    if (!this.scripts.has(key)) {
-      this.scripts.set(key, {
-        key,
-        name: scriptName,
-        project: project || null,
-        status: 'idle',
-        pid: null,
-        childProcess: null,
-        ptyProcess: null,
-        isPty: false,
-        stdin: null,
-        startedAt: null,
-        endedAt: null,
-        durationMs: null,
-        exitCode: null,
-        logBuffer: new RingBuffer(10000),
-        command: null,
-        args: []
-      });
+  getOrCreateScriptState(scriptName, project = null, projectDir = null, authoritativeDir = false) {
+    const existing = this.findScriptState(scriptName, project, projectDir, authoritativeDir);
+    if (existing) {
+      if (projectDir && !existing.projectDir) {
+        existing.projectDir = normalizeProjectKey(projectDir);
+      }
+      return existing;
     }
+
+    const key = this.getScriptKey(scriptName, project);
+    this.scripts.set(key, {
+      key,
+      name: scriptName,
+      project: project || null,
+      projectDir: projectDir ? normalizeProjectKey(projectDir) : null,
+      status: 'idle',
+      pid: null,
+      childProcess: null,
+      ptyProcess: null,
+      isPty: false,
+      stdin: null,
+      startedAt: null,
+      endedAt: null,
+      durationMs: null,
+      exitCode: null,
+      logBuffer: new RingBuffer(10000),
+      command: null,
+      args: []
+    });
     return this.scripts.get(key);
   }
 
   /**
    * Returns summary info for all tracked scripts, optionally filtered by project.
    */
-  getAllScriptStatuses(project = null) {
+  getAllScriptStatuses(project = null, projectDir = null, authoritativeDir = false) {
     const res = {};
     for (const [key, state] of this.scripts.entries()) {
-      if (project) {
-        if (state.project !== project && key !== scriptKey(state.name, project)) {
-          continue;
-        }
+      if ((project || projectDir) && !this._matchesProject(state, project, projectDir, authoritativeDir)) {
+        continue;
       }
 
       const isRunning = (state.status === 'running' || state.status === 'needs_interaction');
@@ -154,6 +217,7 @@ export class ProcessManager extends EventEmitter {
       const info = {
         name: state.name,
         project: state.project,
+        dir: state.projectDir || null,
         status: state.status,
         pid: state.pid,
         startedAt: state.startedAt,
@@ -163,7 +227,7 @@ export class ProcessManager extends EventEmitter {
         prompt: state.lastPrompt || null
       };
 
-      if (project) {
+      if (project || projectDir) {
         res[state.name] = info;
       } else {
         res[key] = info;
@@ -182,12 +246,15 @@ export class ProcessManager extends EventEmitter {
    * @param {object} [options] - Optional run options (args, discoveredScript)
    */
   runScript(scriptName, pm, customCwd = null, project = null, options = {}) {
-    const state = this.getOrCreateScriptState(scriptName, project);
+    const workingDir = customCwd || this.workspaceDir;
+    const state = this.getOrCreateScriptState(scriptName, project, workingDir, Boolean(options.authoritativeDir));
 
     // If already running, do not re-spawn
     if ((state.status === 'running' || state.status === 'needs_interaction') && (state.childProcess || state.ptyProcess)) {
       return state;
     }
+
+    const eventProject = state.project || project;
 
     let execCmd;
     if (options.discoveredScript && options.discoveredScript.command) {
@@ -211,21 +278,19 @@ export class ProcessManager extends EventEmitter {
     state.durationMs = null;
     state.exitCode = null;
 
-    const workingDir = customCwd || this.workspaceDir;
-
     // Append system start message to logs
     const startNotice = state.logBuffer.append(
-      `[antigravity-runner] Starting '${scriptName}'${project ? ` (${project})` : ''} via '${execCmd.command} ${execCmd.args.join(' ')}' in ${workingDir}\n`,
+      `[antigravity-runner] Starting '${scriptName}'${eventProject ? ` (${eventProject})` : ''} via '${execCmd.command} ${execCmd.args.join(' ')}' in ${workingDir}\n`,
       'system'
     );
-    this.emit('log', scriptName, startNotice, project);
+    this.emit('log', scriptName, startNotice, eventProject);
 
     this.emit('status', scriptName, {
       name: scriptName,
-      project,
+      project: eventProject,
       status: 'running',
       startedAt: state.startedAt
-    }, project);
+    }, eventProject);
 
     const shouldPty = (options.usePty !== false) && Boolean(pty);
 
@@ -269,9 +334,9 @@ export class ProcessManager extends EventEmitter {
         ptyProcess.onData((data) => {
           const text = data.toString();
           const entry = state.logBuffer.append(text, 'stdout');
-          this.emit('log', scriptName, entry, project);
-          this.emit('pty_data', scriptName, text, project);
-          this.evaluatePromptHooks(scriptName, text, state, project);
+          this.emit('log', scriptName, entry, eventProject);
+          this.emit('pty_data', scriptName, text, eventProject);
+          this.evaluatePromptHooks(scriptName, text, state, eventProject);
         });
 
         ptyProcess.onExit(({ exitCode }) => {
@@ -289,11 +354,11 @@ export class ProcessManager extends EventEmitter {
             `[antigravity-runner] Process finished with exit code ${exitCode} (${(state.durationMs / 1000).toFixed(1)}s)\n`,
             'system'
           );
-          this.emit('log', scriptName, endNotice, project);
+          this.emit('log', scriptName, endNotice, eventProject);
 
           const statusInfo = {
             name: scriptName,
-            project,
+            project: eventProject,
             status: state.status,
             startedAt: state.startedAt,
             endedAt: state.endedAt,
@@ -301,8 +366,8 @@ export class ProcessManager extends EventEmitter {
             exitCode
           };
 
-          this.emit('status', scriptName, statusInfo, project);
-          this.emit('exit', scriptName, statusInfo, project);
+          this.emit('status', scriptName, statusInfo, eventProject);
+          this.emit('exit', scriptName, statusInfo, eventProject);
         });
 
         return state;
@@ -330,22 +395,22 @@ export class ProcessManager extends EventEmitter {
       child.stdout.on('data', (chunk) => {
         const text = chunk.toString();
         const entry = state.logBuffer.append(text, 'stdout');
-        this.emit('log', scriptName, entry, project);
-        this.emit('pty_data', scriptName, text, project);
-        this.evaluatePromptHooks(scriptName, text, state, project);
+        this.emit('log', scriptName, entry, eventProject);
+        this.emit('pty_data', scriptName, text, eventProject);
+        this.evaluatePromptHooks(scriptName, text, state, eventProject);
       });
 
       child.stderr.on('data', (chunk) => {
         const text = chunk.toString();
         const entry = state.logBuffer.append(text, 'stderr');
-        this.emit('log', scriptName, entry, project);
-        this.emit('pty_data', scriptName, text, project);
-        this.evaluatePromptHooks(scriptName, text, state, project);
+        this.emit('log', scriptName, entry, eventProject);
+        this.emit('pty_data', scriptName, text, eventProject);
+        this.evaluatePromptHooks(scriptName, text, state, eventProject);
       });
 
       child.on('error', (err) => {
         const entry = state.logBuffer.append(`[antigravity-runner] Spawn error: ${err.message}\n`, 'stderr');
-        this.emit('log', scriptName, entry, project);
+        this.emit('log', scriptName, entry, eventProject);
       });
 
       child.on('close', (code) => {
@@ -363,11 +428,11 @@ export class ProcessManager extends EventEmitter {
           `[antigravity-runner] Process finished with exit code ${code} (${(state.durationMs / 1000).toFixed(1)}s)\n`,
           'system'
         );
-        this.emit('log', scriptName, endNotice, project);
+        this.emit('log', scriptName, endNotice, eventProject);
 
         const statusInfo = {
           name: scriptName,
-          project,
+          project: eventProject,
           status: state.status,
           startedAt: state.startedAt,
           endedAt: state.endedAt,
@@ -375,16 +440,16 @@ export class ProcessManager extends EventEmitter {
           exitCode: code
         };
 
-        this.emit('status', scriptName, statusInfo, project);
-        this.emit('exit', scriptName, statusInfo, project);
+        this.emit('status', scriptName, statusInfo, eventProject);
+        this.emit('exit', scriptName, statusInfo, eventProject);
       });
     } catch (err) {
       state.status = 'failed';
       state.endedAt = Date.now();
       state.durationMs = state.endedAt - state.startedAt;
       const entry = state.logBuffer.append(`[antigravity-runner] Failed to launch: ${err.message}\n`, 'stderr');
-      this.emit('log', scriptName, entry, project);
-      this.emit('status', scriptName, { name: scriptName, project, status: 'failed', error: err.message }, project);
+      this.emit('log', scriptName, entry, eventProject);
+      this.emit('status', scriptName, { name: scriptName, project: eventProject, status: 'failed', error: err.message }, eventProject);
     }
 
     return state;
@@ -404,14 +469,14 @@ export class ProcessManager extends EventEmitter {
       throw new TypeError('Input data must be a string');
     }
 
-    const key = this.getScriptKey(scriptName, project);
-    const state = this.scripts.get(key) || this.scripts.get(scriptName);
+    const state = this.findScriptState(scriptName, project, options.projectDir || null, Boolean(options.authoritativeDir));
 
     if (!state || (state.status !== 'running' && state.status !== 'needs_interaction') || (!state.childProcess && !state.ptyProcess)) {
       throw new Error(`Cannot send input: script '${scriptName}' is not running`);
     }
 
     const isRaw = Boolean(options.raw);
+    const eventProject = state.project || project;
 
     if (state.ptyProcess) {
       const formattedData = isRaw
@@ -423,10 +488,10 @@ export class ProcessManager extends EventEmitter {
         state.status = 'running';
         this.emit('status', scriptName, {
           name: scriptName,
-          project,
+          project: eventProject,
           status: 'running',
           startedAt: state.startedAt
-        }, project);
+        }, eventProject);
       }
 
       // In interactive terminal sessions, raw keystrokes are echoed by the shell/TUI itself;
@@ -434,8 +499,8 @@ export class ProcessManager extends EventEmitter {
       if (!isRaw) {
         const entry = state.logBuffer.append(`❯ ${data.trimEnd()}\n`, 'stdin');
         const inputEvent = { text: formattedData, raw: data, timestamp: Date.now() };
-        this.emit('input', scriptName, inputEvent, project);
-        this.emit('log', scriptName, entry, project);
+        this.emit('input', scriptName, inputEvent, eventProject);
+        this.emit('log', scriptName, entry, eventProject);
       }
       return true;
     }
@@ -452,10 +517,10 @@ export class ProcessManager extends EventEmitter {
       state.status = 'running';
       this.emit('status', scriptName, {
         name: scriptName,
-        project,
+        project: eventProject,
         status: 'running',
         startedAt: state.startedAt
-      }, project);
+      }, eventProject);
     }
 
     if (!isRaw) {
@@ -466,8 +531,8 @@ export class ProcessManager extends EventEmitter {
       };
 
       const entry = state.logBuffer.append(`❯ ${data.trimEnd()}\n`, 'stdin');
-      this.emit('input', scriptName, inputEvent, project);
-      this.emit('log', scriptName, entry, project);
+      this.emit('input', scriptName, inputEvent, eventProject);
+      this.emit('log', scriptName, entry, eventProject);
     }
 
     return true;
@@ -476,9 +541,8 @@ export class ProcessManager extends EventEmitter {
   /**
    * Resizes a running PTY session.
    */
-  resizePty(scriptName, cols, rows, project = null) {
-    const key = this.getScriptKey(scriptName, project);
-    const state = this.scripts.get(key) || this.scripts.get(scriptName);
+  resizePty(scriptName, cols, rows, project = null, projectDir = null) {
+    const state = this.findScriptState(scriptName, project, projectDir);
     if (state && state.ptyProcess && typeof state.ptyProcess.resize === 'function') {
       try {
         state.ptyProcess.resize(Number(cols) || 80, Number(rows) || 24);
@@ -491,9 +555,8 @@ export class ProcessManager extends EventEmitter {
   /**
    * Terminates a running script and its full process tree.
    */
-  stopScript(scriptName, project = null) {
-    const key = this.getScriptKey(scriptName, project);
-    const state = this.scripts.get(key) || this.scripts.get(scriptName);
+  stopScript(scriptName, project = null, projectDir = null, authoritativeDir = false) {
+    const state = this.findScriptState(scriptName, project, projectDir, authoritativeDir);
     if (!state || (state.status !== 'running' && state.status !== 'needs_interaction') || !state.pid) {
       return Promise.resolve(false);
     }
@@ -533,21 +596,19 @@ export class ProcessManager extends EventEmitter {
   /**
    * Retrieves log entries for a script.
    */
-  getLogs(scriptName, project = null) {
-    const key = this.getScriptKey(scriptName, project);
-    const state = this.scripts.get(key) || this.scripts.get(scriptName);
+  getLogs(scriptName, project = null, projectDir = null, authoritativeDir = false) {
+    const state = this.findScriptState(scriptName, project, projectDir, authoritativeDir);
     return state ? state.logBuffer.getEntries() : [];
   }
 
   /**
    * Clears logs for a script.
    */
-  clearLogs(scriptName, project = null) {
-    const key = this.getScriptKey(scriptName, project);
-    const state = this.scripts.get(key) || this.scripts.get(scriptName);
+  clearLogs(scriptName, project = null, projectDir = null, authoritativeDir = false) {
+    const state = this.findScriptState(scriptName, project, projectDir, authoritativeDir);
     if (state) {
       state.logBuffer.clear();
-      this.emit('clear_logs', scriptName, project);
+      this.emit('clear_logs', scriptName, state.project || project);
     }
   }
 
