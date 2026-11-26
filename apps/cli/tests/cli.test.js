@@ -330,3 +330,71 @@ test('cli: uninstall subcommand cleans staged runtime and passes --purge', async
     console.log = originalLog;
   }
 });
+
+test('cli: run handles alreadyRunning detached and attached reattach with log tail', async () => {
+  const { WebSocketServer } = await import('ws');
+  const http = await import('node:http');
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  const wss = new WebSocketServer({ server, path: '/api/stream' });
+  wss.on('connection', (ws) => {
+    setTimeout(() => {
+      ws.send(JSON.stringify({ type: 'log', scriptName: 'dev', entry: { text: 'live-chunk\n' } }));
+      ws.send(JSON.stringify({ type: 'status', scriptName: 'dev', statusInfo: { status: 'success' } }));
+    }, 20);
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+
+  let capturedLog = '';
+  let capturedStdout = '';
+  const originalLog = console.log;
+  const originalWrite = process.stdout.write;
+  console.log = (msg) => { capturedLog += msg + '\n'; };
+  process.stdout.write = (chunk) => {
+    capturedStdout += typeof chunk === 'string' ? chunk : chunk.toString();
+    return true;
+  };
+
+  const mockClient = {
+    resolvePort: () => port,
+    runScript: async () => ({ status: 'running', pid: 8888, alreadyRunning: true }),
+    getLogs: async () => ({
+      logs: [
+        { text: 'line-1\n' },
+        { text: 'line-2\n' }
+      ]
+    })
+  };
+
+  try {
+    // 1. Detached alreadyRunning prints reattach message
+    await runCli(['run', '-d', 'dev'], mockClient, { suppressUpdateNotice: true });
+    assert.ok(capturedLog.includes("already running in background (PID: 8888)"));
+
+    // 2. Detached JSON includes alreadyRunning: true
+    capturedLog = '';
+    await runCli(['run', '-d', '--json', 'dev'], mockClient, { suppressUpdateNotice: true });
+    const jsonOut = JSON.parse(capturedLog);
+    assert.strictEqual(jsonOut.alreadyRunning, true);
+    assert.strictEqual(jsonOut.pid, 8888);
+
+    // 3. Attached reattach prints notice, recent log tail, and live stream
+    capturedLog = '';
+    capturedStdout = '';
+    await runCli(['dev'], mockClient, { suppressUpdateNotice: true });
+    assert.ok(capturedLog.includes('already running (PID: 8888)'));
+    assert.ok(capturedStdout.includes('line-1'));
+    assert.ok(capturedStdout.includes('line-2'));
+    assert.ok(capturedStdout.includes('live-chunk'));
+  } finally {
+    console.log = originalLog;
+    process.stdout.write = originalWrite;
+    wss.close();
+    server.close();
+  }
+});

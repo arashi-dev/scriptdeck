@@ -564,6 +564,29 @@ async function handlePs(client, args, project = null) {
   console.log(formatPsTable(executed, isAll, noColor));
 }
 
+function getClientPort(client) {
+  if (typeof client?.resolvePort === 'function') {
+    return client.resolvePort();
+  }
+  return client?.port;
+}
+
+function formatRecentLogTail(entries, maxLines = 30) {
+  if (!Array.isArray(entries) || entries.length === 0) return '';
+  const combined = entries.map((e) => (typeof e === 'string' ? e : e?.text || '')).join('');
+  if (!combined) return '';
+  const lines = combined
+    .split(/\r?\n/)
+    .map((line) => {
+      if (!line.includes('\r')) return line.trimEnd();
+      const parts = line.split('\r').filter((s) => s.trim().length > 0);
+      return (parts.length > 0 ? parts[parts.length - 1] : '').trimEnd();
+    })
+    .filter((line) => line.trim().length > 0);
+  if (lines.length === 0) return '';
+  return `${lines.slice(-maxLines).join('\n')}\n`;
+}
+
 async function handleRun(client, args, explicitRun = false, project = null) {
   let isDetached = false;
   let isJson = false;
@@ -603,14 +626,36 @@ async function handleRun(client, args, explicitRun = false, project = null) {
   };
 
   const res = await client.runScript(scriptName, runPayload, project);
+  const alreadyRunning = Boolean(res?.alreadyRunning);
 
   if (isDetached) {
     if (isJson) {
-      console.log(JSON.stringify({ script: scriptName, status: res.status, pid: res.pid, detached: true }));
+      console.log(JSON.stringify({
+        script: scriptName,
+        status: res.status,
+        pid: res.pid,
+        detached: true,
+        alreadyRunning
+      }));
+    } else if (alreadyRunning) {
+      console.log(`\x1b[36m[scriptdeck]\x1b[0m '${scriptName}' is already running in background (PID: ${res.pid || '-'})`);
     } else {
       console.log(`\x1b[32m[scriptdeck]\x1b[0m Started '${scriptName}' in background (PID: ${res.pid || '-'})`);
     }
     return;
+  }
+
+  if (alreadyRunning && !isJson) {
+    console.log(`\x1b[36m[scriptdeck]\x1b[0m '${scriptName}' is already running (PID: ${res.pid || '-'}) — reattaching to live logs...`);
+    if (typeof client.getLogs === 'function') {
+      try {
+        const logsRes = await client.getLogs(scriptName, project);
+        const tail = formatRecentLogTail(logsRes?.logs, 30);
+        if (tail) {
+          process.stdout.write(tail);
+        }
+      } catch {}
+    }
   }
 
   // Foreground attached mode: follow logs until process exit
@@ -725,8 +770,9 @@ async function handleDaemon(client, args) {
   const sub = args[0] || 'status';
   if (sub === 'status') {
     const health = await client.checkHealth();
+    const activePort = getClientPort(client);
     if (health) {
-      console.log(`\x1b[32m[scriptdeck daemon]\x1b[0m Running on port ${client.port} (uptime: ${Math.floor(health.uptime || 0)}s)`);
+      console.log(`\x1b[32m[scriptdeck daemon]\x1b[0m Running on port ${activePort} (uptime: ${Math.floor(health.uptime || 0)}s)`);
     } else {
       console.log('\x1b[33m[scriptdeck daemon]\x1b[0m Inactive (will auto-start on next command)');
     }
@@ -746,11 +792,12 @@ async function handleDaemon(client, args) {
 
 function streamLogs(client, scriptName, noColor = false, project = null) {
   return new Promise((resolve) => {
-    const wsUrl = getWsStreamUrl(client.port);
+    const port = getClientPort(client);
+    const wsUrl = getWsStreamUrl(port);
     const ws = new WebSocket(wsUrl);
 
     ws.on('error', (err) => {
-      console.error(`\x1b[31m[scriptdeck error]\x1b[0m Could not connect to daemon stream on port ${client.port}: ${err.message}`);
+      console.error(`\x1b[31m[scriptdeck error]\x1b[0m Could not connect to daemon stream on port ${port}: ${err.message}`);
       resolve();
     });
 
@@ -778,11 +825,12 @@ function streamLogs(client, scriptName, noColor = false, project = null) {
 
 function attachLogStream(client, scriptName, isJson = false, project = null) {
   return new Promise((resolve) => {
-    const wsUrl = getWsStreamUrl(client.port);
+    const port = getClientPort(client);
+    const wsUrl = getWsStreamUrl(port);
     const ws = new WebSocket(wsUrl);
 
     ws.on('error', (err) => {
-      console.error(`\x1b[31m[scriptdeck error]\x1b[0m Log stream error on port ${client.port}: ${err.message}`);
+      console.error(`\x1b[31m[scriptdeck error]\x1b[0m Log stream error on port ${port}: ${err.message}`);
       resolve();
     });
 
@@ -829,7 +877,8 @@ async function attachInteractivePty(client, scriptName, project = null) {
   } catch {}
 
   return new Promise((resolve) => {
-    const wsUrl = getWsStreamUrl(client.port);
+    const port = getClientPort(client);
+    const wsUrl = getWsStreamUrl(port);
     const ws = new WebSocket(wsUrl);
 
     let isDetaching = false;
@@ -851,7 +900,7 @@ async function attachInteractivePty(client, scriptName, project = null) {
     };
 
     ws.on('error', (err) => {
-      console.error(`\x1b[31m[scriptdeck error]\x1b[0m Could not connect to daemon on port ${client.port}: ${err.message}`);
+      console.error(`\x1b[31m[scriptdeck error]\x1b[0m Could not connect to daemon on port ${port}: ${err.message}`);
       cleanup();
     });
 

@@ -8,22 +8,22 @@ import { DEFAULT_PORT, getApiBaseUrl, getScriptDeckHome, readCurrentManifest } f
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-export function discoverDaemonPort(explicitPort = null) {
+export function discoverDaemonPort(explicitPort = null, options = {}) {
   if (explicitPort && Number(explicitPort) > 0) {
     return Number(explicitPort);
   }
-  if (process.env.SCRIPTDECK_PORT) {
-    const p = parseInt(process.env.SCRIPTDECK_PORT, 10);
-    if (!isNaN(p) && p > 0) return p;
-  }
-  if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
-    const p = parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
+
+  const env = options.env || process.env;
+  if (env.SCRIPTDECK_PORT) {
+    const p = parseInt(env.SCRIPTDECK_PORT, 10);
     if (!isNaN(p) && p > 0) return p;
   }
 
+  const homeDir = options.homeDir || os.homedir();
+  const scriptdeckHome = getScriptDeckHome({ homeDir, scriptdeckHome: options.scriptdeckHome, env });
   const candidateFiles = [
-    path.join(os.homedir(), '.gemini', 'config', 'sidecars', 'scriptdeck', 'daemon.json'),
-    path.join(os.homedir(), '.scriptdeck', 'daemon.json')
+    path.join(scriptdeckHome, 'daemon.json'),
+    path.join(homeDir, '.gemini', 'config', 'sidecars', 'scriptdeck', 'daemon.json')
   ];
 
   for (const file of candidateFiles) {
@@ -37,21 +37,38 @@ export function discoverDaemonPort(explicitPort = null) {
     }
   }
 
+  if (env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
+    const p = parseInt(env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
+    if (!isNaN(p) && p > 0) return p;
+  }
+
   return DEFAULT_PORT;
 }
 
 export class DaemonClient {
-  constructor(port = null) {
-    this.port = discoverDaemonPort(port);
-    this.baseUrl = getApiBaseUrl(this.port);
+  constructor(port = null, options = {}) {
+    this.explicitPort = port && Number(port) > 0 ? Number(port) : null;
+    this.options = options;
+    this.port = null;
+    this.baseUrl = null;
+    this.resolvePort();
+  }
+
+  resolvePort() {
+    const port = discoverDaemonPort(this.explicitPort, this.options);
+    this.port = port;
+    this.baseUrl = getApiBaseUrl(port);
+    return port;
   }
 
   /**
    * Probes /api/health to check if the daemon is currently running.
    */
-  async checkHealth() {
+  async checkHealth(portOverride = null) {
+    const targetPort = portOverride || this.resolvePort();
+    const targetBase = getApiBaseUrl(targetPort);
     return new Promise((resolve) => {
-      const req = http.get(`${this.baseUrl}/api/health`, { timeout: 1000 }, (res) => {
+      const req = http.get(`${targetBase}/api/health`, { timeout: 1000 }, (res) => {
         let data = '';
         res.on('data', chunk => data += chunk);
         res.on('end', () => {
@@ -76,15 +93,17 @@ export class DaemonClient {
    * Resolves the entry point of @scriptdeck/core daemon.
    */
   resolveCoreEntry(options = {}) {
-    const home = getScriptDeckHome(options);
-    const current = readCurrentManifest(options);
+    const mergedOpts = { ...this.options, ...options };
+    const home = getScriptDeckHome(mergedOpts);
+    const current = readCurrentManifest(mergedOpts);
     const stagedCore = current?.version
       ? path.join(home, 'versions', current.version, 'apps', 'core', 'src', 'index.js')
       : null;
     const launchCore = path.join(home, 'launch-core.mjs');
 
+    const env = mergedOpts.env || process.env;
     const candidates = [
-      process.env.SCRIPTDECK_CORE_PATH,
+      env.SCRIPTDECK_CORE_PATH,
       path.resolve(__dirname, '../../core/src/index.js'),
       path.resolve(__dirname, '../../../apps/core/src/index.js'),
       stagedCore,
@@ -102,10 +121,11 @@ export class DaemonClient {
   }
 
   /**
-   * Spawns the daemon in the background if it is not currently healthy.
+   * Spawns the singleton daemon in the background if it is not currently healthy.
    */
   async ensureDaemonRunning(silent = false) {
-    const existing = await this.checkHealth();
+    const currentPort = this.resolvePort();
+    const existing = await this.checkHealth(currentPort);
     if (existing) {
       return existing;
     }
@@ -115,26 +135,36 @@ export class DaemonClient {
       console.log('\x1b[36m[scriptdeck]\x1b[0m Starting background daemon...');
     }
 
-    const child = spawn(process.execPath, [coreEntry], {
+    const env = this.options.env || process.env;
+    const childEnv = {
+      ...env,
+      PORT: String(currentPort),
+      SCRIPTDECK_ROLE: 'singleton',
+      FORCE_COLOR: '1'
+    };
+    delete childEnv.ANTIGRAVITY_SIDECAR_WEB_PORT;
+
+    const spawnFn = this.options.spawnFn || spawn;
+    const child = spawnFn(process.execPath, [coreEntry, '--singleton'], {
       detached: true,
       stdio: 'ignore',
-      env: {
-        ...process.env,
-        ANTIGRAVITY_SIDECAR_WEB_PORT: String(this.port),
-        FORCE_COLOR: '1'
-      }
+      env: childEnv
     });
 
-    child.unref();
+    if (typeof child?.unref === 'function') {
+      child.unref();
+    }
 
-    // Poll until healthy
-    const maxRetries = 30;
+    // Poll until healthy (re-reading daemon.json in case singleton bound a different port)
+    const maxRetries = this.options.maxRetries ?? 30;
+    const pollDelayMs = this.options.pollDelayMs ?? 150;
     for (let i = 0; i < maxRetries; i++) {
-      await new Promise(r => setTimeout(r, 150));
-      const healthy = await this.checkHealth();
+      await new Promise(r => setTimeout(r, pollDelayMs));
+      const discoveredPort = this.resolvePort();
+      const healthy = await this.checkHealth(discoveredPort);
       if (healthy) {
         if (!silent) {
-          console.log(`\x1b[32m[scriptdeck]\x1b[0m Daemon is ready on port ${this.port}`);
+          console.log(`\x1b[32m[scriptdeck]\x1b[0m Daemon is ready on port ${discoveredPort}`);
         }
         return healthy;
       }
@@ -143,16 +173,11 @@ export class DaemonClient {
     throw new Error(`Timed out waiting for daemon to start on port ${this.port}`);
   }
 
-  async request(method, pathname, body = null, query = {}) {
-    await this.ensureDaemonRunning(true);
-
-    const qs = new URLSearchParams(query).toString();
-    const fullPath = qs ? `${pathname}?${qs}` : pathname;
-
+  _sendHttpRequest(port, method, fullPath, body) {
     return new Promise((resolve, reject) => {
       const opts = {
         hostname: '127.0.0.1',
-        port: this.port,
+        port,
         path: fullPath,
         method,
         headers: {
@@ -184,6 +209,25 @@ export class DaemonClient {
       }
       req.end();
     });
+  }
+
+  async request(method, pathname, body = null, query = {}) {
+    this.resolvePort();
+    await this.ensureDaemonRunning(true);
+
+    const qs = new URLSearchParams(query).toString();
+    const fullPath = qs ? `${pathname}?${qs}` : pathname;
+
+    try {
+      return await this._sendHttpRequest(this.port, method, fullPath, body);
+    } catch (err) {
+      if (err?.code === 'ECONNREFUSED' || err?.code === 'ECONNRESET') {
+        this.resolvePort();
+        await this.ensureDaemonRunning(true);
+        return await this._sendHttpRequest(this.port, method, fullPath, body);
+      }
+      throw err;
+    }
   }
 
   async getScripts(project = null) {

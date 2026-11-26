@@ -43,12 +43,15 @@ test('ScriptRunnerServer: exposes /api/health with version/installMode and /api/
   const port = await server.start();
 
   try {
-    // 1. Health check includes version and installMode
+    // 1. Health check includes role, pid, version, installMode, and activeScriptCount
     const health = await httpRequestJson(port, '/api/health');
 
     assert.strictEqual(health.status, 200);
     assert.strictEqual(health.body.status, 'ok');
+    assert.strictEqual(health.body.role, 'singleton');
     assert.strictEqual(health.body.port, port);
+    assert.strictEqual(health.body.pid, process.pid);
+    assert.strictEqual(health.body.activeScriptCount, 0);
     assert.ok(typeof health.body.version === 'string' && health.body.version.length > 0);
     assert.strictEqual(health.body.installMode, 'dev');
 

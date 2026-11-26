@@ -21,7 +21,9 @@ export class ScriptRunnerServer {
     discoveryRegistry = null,
     updateService = null,
     runtimeOptions = {},
-    port = 54321
+    port = 54321,
+    role = 'singleton',
+    onDaemonStop = null
   }) {
     this.packageWatcher = packageWatcher;
     this.processManager = processManager;
@@ -39,6 +41,8 @@ export class ScriptRunnerServer {
     this.latestUpdateInfo = this.updateService.getCachedUpdateStatus(this.runtimeOptions);
     this._updateInFlight = null;
     this.desiredPort = port;
+    this.role = role;
+    this.onDaemonStop = onDaemonStop;
     this.actualPort = null;
     this.httpServer = null;
     this.wss = null;
@@ -212,14 +216,20 @@ export class ScriptRunnerServer {
         // REST API: Health check
         if ((url.pathname === '/health' || url.pathname === '/api/health') && req.method === 'GET') {
           const runtimeMeta = this.getRuntimeMeta();
+          const statuses = Object.values(this.processManager.getAllScriptStatuses());
+          const activeScriptCount = statuses.filter(
+            (s) => s && (s.status === 'running' || s.status === 'needs_interaction')
+          ).length;
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             status: 'ok',
+            role: this.role,
             port: this.actualPort,
             pid: process.pid,
             uptime: process.uptime(),
             version: runtimeMeta.version,
-            installMode: runtimeMeta.installMode
+            installMode: runtimeMeta.installMode,
+            activeScriptCount
           }));
           return;
         }
@@ -319,6 +329,9 @@ export class ScriptRunnerServer {
           res.end(JSON.stringify({ ok: true, message: 'Daemon shutting down' }));
           setImmediate(async () => {
             try {
+              if (typeof this.onDaemonStop === 'function') {
+                await this.onDaemonStop();
+              }
               await this.processManager.stopAll();
               await this.stop();
             } finally {
@@ -545,6 +558,13 @@ export class ScriptRunnerServer {
             const pkgData = this.packageWatcher.getPackageDataForDir(targetDir);
             const pm = discoveredScript?.metadata?.packageManager || pkgData?.packageManager;
 
+            const existingState = this.processManager.findScriptState(scriptName, projectParam, targetDir, authoritativeDir);
+            const alreadyRunning = Boolean(
+              existingState &&
+              (existingState.status === 'running' || existingState.status === 'needs_interaction') &&
+              (existingState.childProcess || existingState.ptyProcess)
+            );
+
             const state = this.processManager.runScript(
               scriptName,
               pm,
@@ -564,7 +584,8 @@ export class ScriptRunnerServer {
               project: projectParam,
               dir: targetDir,
               status: state.status,
-              pid: state.pid
+              pid: state.pid,
+              alreadyRunning
             }));
           });
           return;

@@ -531,12 +531,18 @@ async function main() {
     if (sidecarRestarted) {
       for (let i = 0; i < 20; i++) {
         await sleep(200);
+        const primaryFile = path.join(cfg.scriptdeckHome, 'daemon.json');
         const sidecarFile = path.join(cfg.homeDir, '.gemini', 'config', 'sidecars', 'scriptdeck', 'daemon.json');
         let checkPort = cfg.daemonPort || 54321;
-        try {
-          const info = JSON.parse(fs.readFileSync(sidecarFile, 'utf8'));
-          if (info?.port) checkPort = info.port;
-        } catch {}
+        for (const f of [primaryFile, sidecarFile]) {
+          try {
+            const info = JSON.parse(fs.readFileSync(f, 'utf8'));
+            if (info?.port) {
+              checkPort = info.port;
+              break;
+            }
+          } catch {}
+        }
         const h = await checkHealth(checkPort);
         if (h && h.version === cfg.targetVersion) {
           healthy = true;
@@ -547,10 +553,12 @@ async function main() {
 
     if (!healthy) {
       const launchCore = path.join(cfg.scriptdeckHome, 'launch-core.mjs');
-      const child = spawn(cfg.nodePath, [launchCore], {
+      const childEnv = { ...process.env, SCRIPTDECK_ROLE: 'singleton', FORCE_COLOR: '1' };
+      delete childEnv.ANTIGRAVITY_SIDECAR_WEB_PORT;
+      const child = spawn(cfg.nodePath, [launchCore, '--singleton'], {
         detached: true,
         stdio: 'ignore',
-        env: { ...process.env, FORCE_COLOR: '1' }
+        env: childEnv
       });
       child.unref();
     }
