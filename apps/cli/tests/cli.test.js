@@ -203,3 +203,130 @@ test('cli: rules subcommand manages project and global rules with JSON, dry-run,
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('cli: --version resolves dynamically, interactive commands show cached update notice, and --json suppresses notices', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-cli-upd-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const scriptdeckHome = path.join(homeDir, '.scriptdeck');
+  const stagedDir = path.join(scriptdeckHome, 'versions', '2.4.0');
+  fs.mkdirSync(path.join(scriptdeckHome, 'state'), { recursive: true });
+  fs.mkdirSync(stagedDir, { recursive: true });
+  fs.writeFileSync(path.join(stagedDir, 'runtime-manifest.json'), JSON.stringify({ version: '2.4.0' }), 'utf8');
+  fs.writeFileSync(path.join(scriptdeckHome, 'state', 'update-check.json'), JSON.stringify({
+    checkedAt: Date.now(),
+    latestVersion: '2.5.0',
+    notesUrl: 'https://github.com/arashi-dev/scriptdeck/releases/tag/v2.5.0'
+  }), 'utf8');
+
+  let capturedLog = '';
+  let capturedErr = '';
+  const originalLog = console.log;
+  console.log = (msg) => { capturedLog += msg + '\n'; };
+
+  const fakeClient = {
+    port: 54321,
+    getScripts: async () => ({ scripts: [{ name: 'dev', runner: 'pnpm', source: 'package.json', command: 'pnpm run dev' }] }),
+    checkHealth: async () => null
+  };
+  const stderrStream = { write: (s) => { capturedErr += s; } };
+  const runtimeOpts = {
+    homeDir,
+    scriptdeckHome,
+    fromDir: stagedDir,
+    ignoreEnv: true,
+    stderr: stderrStream
+  };
+
+  try {
+    await runCli(['--version'], fakeClient, runtimeOpts);
+    assert.strictEqual(capturedLog.trim(), 'scriptdeck v2.4.0');
+    assert.strictEqual(capturedErr, '');
+
+    // Interactive `ls` prints stderr update notice without polluting stdout
+    capturedLog = '';
+    capturedErr = '';
+    await runCli(['ls'], fakeClient, runtimeOpts);
+    assert.ok(capturedLog.includes('dev'));
+    assert.ok(capturedErr.includes('2.5.0'));
+    assert.ok(capturedErr.includes('scriptdeck update'));
+
+    // `ls --json` MUST suppress update notice completely
+    capturedLog = '';
+    capturedErr = '';
+    await runCli(['ls', '--json'], fakeClient, runtimeOpts);
+    assert.doesNotThrow(() => JSON.parse(capturedLog));
+    assert.strictEqual(capturedErr, '');
+
+    // `update --check` reports available version cleanly
+    capturedLog = '';
+    await runCli(['update', '--check', '--json'], fakeClient, {
+      ...runtimeOpts,
+      updater: {
+        checkForUpdates: async () => ({
+          currentVersion: '2.4.0',
+          latestVersion: '2.5.0',
+          updateAvailable: true,
+          installMode: 'staged'
+        }),
+        getCachedUpdateStatus: () => ({ updateAvailable: false }),
+        formatCliUpdateNotice: () => null
+      }
+    });
+    const checkJson = JSON.parse(capturedLog);
+    assert.strictEqual(checkJson.updateAvailable, true);
+    assert.strictEqual(checkJson.latestVersion, '2.5.0');
+
+    // `update` passes running daemon PID/port when daemon is healthy
+    capturedLog = '';
+    let receivedApplyOpts = null;
+    await runCli(['update'], {
+      port: 55111,
+      checkHealth: async () => ({ status: 'ok', port: 55111, pid: 7788 })
+    }, {
+      ...runtimeOpts,
+      updater: {
+        applyUpdate: async (opts) => {
+          receivedApplyOpts = opts;
+          return { ok: true, currentVersion: '2.4.0', targetVersion: '2.5.0', restarting: true };
+        }
+      }
+    });
+    assert.strictEqual(receivedApplyOpts.viaDaemon, true);
+    assert.strictEqual(receivedApplyOpts.daemonPort, 55111);
+    assert.strictEqual(receivedApplyOpts.daemonPid, 7788);
+    assert.ok(capturedLog.includes('Updated ScriptDeck from v2.4.0 to v2.5.0'));
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('cli: uninstall subcommand cleans staged runtime and passes --purge', async () => {
+  let capturedLog = '';
+  const originalLog = console.log;
+  console.log = (msg) => { capturedLog += msg + '\n'; };
+
+  let calledWith = null;
+  let stoppedDaemon = false;
+  try {
+    await runCli(['uninstall', '--purge', '--json'], {
+      checkHealth: async () => ({ status: 'ok' }),
+      stopDaemon: async () => { stoppedDaemon = true; }
+    }, {
+      uninstallMod: {
+        uninstallScriptDeck: async (opts) => {
+          calledWith = opts;
+          await opts.stopDaemonFn();
+          return { ok: true, purge: opts.purge, removed: ['/fake/.scriptdeck'] };
+        }
+      }
+    });
+    assert.strictEqual(calledWith.purge, true);
+    assert.strictEqual(stoppedDaemon, true);
+    const out = JSON.parse(capturedLog);
+    assert.strictEqual(out.ok, true);
+    assert.strictEqual(out.purge, true);
+  } finally {
+    console.log = originalLog;
+  }
+});

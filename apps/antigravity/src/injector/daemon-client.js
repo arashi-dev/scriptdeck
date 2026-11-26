@@ -368,6 +368,27 @@ export class AntigravityDaemonClient {
     );
   }
 
+  getUpdateStatus(refresh = false) {
+    return this._fetchJson(
+      `${API_ROUTES.UPDATE_STATUS}${refresh ? '?refresh=1' : ''}`,
+      { method: 'GET' }
+    );
+  }
+
+  applyUpdate(force = false) {
+    return this._fetchJson(
+      API_ROUTES.UPDATE,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force }),
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+          ? AbortSignal.timeout(120000)
+          : undefined
+      }
+    );
+  }
+
   destroy() {
     this.destroyed = true;
     this._clearReconnectTimer();

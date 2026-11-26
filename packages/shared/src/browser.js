@@ -1,0 +1,211 @@
+export const DEFAULT_PORT = 54321;
+export const DEFAULT_HOST = '127.0.0.1';
+
+export const GITHUB_OWNER = 'arashi-dev';
+export const GITHUB_REPO = 'scriptdeck';
+export const NPM_PACKAGE_NAME = 'scriptdeck';
+export const RELEASE_MANIFEST_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest/download/latest.json`;
+
+export const SCRIPT_STATUS = {
+  IDLE: 'idle',
+  RUNNING: 'running',
+  NEEDS_INTERACTION: 'needs_interaction',
+  SUCCESS: 'success',
+  FAILED: 'failed',
+  STOPPED: 'stopped'
+};
+
+export const API_ROUTES = {
+  HEALTH: '/api/health',
+  SCRIPTS: '/api/scripts',
+  STREAM: '/api/stream',
+  VIEW_STATE: '/api/view-state',
+  FAVORITES: '/api/favorites',
+  PS: '/api/ps',
+  PROJECTS: '/api/projects',
+  STOP_ALL: '/api/stop-all',
+  DAEMON_STOP: '/api/daemon/stop',
+  UPDATE_STATUS: '/api/update/status',
+  UPDATE: '/api/update'
+};
+
+export const WS_EVENT_TYPES = {
+  LOG: 'log',
+  PTY_DATA: 'pty_data',
+  INPUT_ECHO: 'input_echo',
+  STATUS: 'status',
+  SCRIPTS_CHANGED: 'scripts_changed',
+  FAVORITES_CHANGED: 'favorites_changed',
+  PROJECTS_CHANGED: 'projects_changed',
+  SYNC: 'sync',
+  NEEDS_INTERACTION: 'needs_interaction',
+  INPUT_SENT: 'input_sent',
+  UPDATE_STATUS: 'update_status',
+  ERROR: 'error'
+};
+
+export function getApiBaseUrl(port = DEFAULT_PORT, host = DEFAULT_HOST) {
+  return `http://${host}:${port}`;
+}
+
+export function getWsStreamUrl(port = DEFAULT_PORT, host = DEFAULT_HOST) {
+  return `ws://${host}:${port}${API_ROUTES.STREAM}`;
+}
+
+/**
+ * Returns true if the script process is currently active (running or waiting for stdin).
+ */
+export function isActiveScriptStatus(status) {
+  return status === SCRIPT_STATUS.RUNNING || status === SCRIPT_STATUS.NEEDS_INTERACTION;
+}
+
+/**
+ * Returns true if the script is idle (or has no recorded execution status).
+ */
+export function isIdleScriptStatus(status) {
+  return !status || status === SCRIPT_STATUS.IDLE;
+}
+
+/**
+ * Browser-safe project identifier / filesystem path normalizer.
+ * Converts file:// URIs and Windows/POSIX paths into lowercase forward-slash keys.
+ */
+export function normalizeProjectKey(uriOrPath) {
+  if (!uriOrPath || typeof uriOrPath !== 'string') return '__default__';
+  let clean = uriOrPath.trim();
+  if (!clean) return '__default__';
+
+  if (clean.startsWith('file://')) {
+    try {
+      clean = decodeURIComponent(clean.replace(/^file:\/\/\/?/i, ''));
+    } catch {
+      clean = clean.replace(/^file:\/\/\/?/i, '');
+    }
+    if (/^\/[a-zA-Z]:/.test(clean)) {
+      clean = clean.slice(1);
+    }
+  }
+
+  if (clean.includes('/') || clean.includes('\\')) {
+    clean = clean.replace(/\\/g, '/').replace(/\/+/g, '/');
+    if (clean.length > 1 && !/^[a-zA-Z]:\/$/.test(clean)) {
+      clean = clean.replace(/\/+$/, '');
+    }
+  }
+
+  return clean.toLowerCase();
+}
+
+/**
+ * Parses a semantic version string (with optional leading "v" and build metadata).
+ * Returns null if invalid.
+ */
+export function parseSemver(version) {
+  if (typeof version !== 'string') return null;
+  const trimmed = version.trim().replace(/^v/i, '');
+  const match = trimmed.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
+  if (!match) return null;
+
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split('.').map(id => (/^\d+$/.test(id) ? Number(id) : id)) : []
+  };
+}
+
+/**
+ * Compares two SemVer 2.0.0 strings.
+ * Returns 1 if a > b, -1 if a < b, 0 if equal (or when unparseable strings match).
+ */
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) {
+    if (a === b) return 0;
+    return String(a || '').localeCompare(String(b || ''));
+  }
+
+  for (const field of ['major', 'minor', 'patch']) {
+    if (pa[field] !== pb[field]) {
+      return pa[field] > pb[field] ? 1 : -1;
+    }
+  }
+
+  const preA = pa.prerelease;
+  const preB = pb.prerelease;
+  if (preA.length === 0 && preB.length === 0) return 0;
+  if (preA.length === 0) return 1;
+  if (preB.length === 0) return -1;
+
+  const len = Math.max(preA.length, preB.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= preA.length) return -1;
+    if (i >= preB.length) return 1;
+    const idA = preA[i];
+    const idB = preB[i];
+    if (idA === idB) continue;
+
+    const numA = typeof idA === 'number';
+    const numB = typeof idB === 'number';
+    if (numA && numB) return idA > idB ? 1 : -1;
+    if (numA && !numB) return -1;
+    if (!numA && numB) return 1;
+    return String(idA) < String(idB) ? -1 : 1;
+  }
+
+  return 0;
+}
+
+/**
+ * Browser fallback for runtime version lookup (injected by Core Daemon via CDP).
+ */
+export function getRuntimeVersion() {
+  if (typeof globalThis !== 'undefined' && typeof globalThis.__SCRIPTDECK_VERSION__ === 'string') {
+    return globalThis.__SCRIPTDECK_VERSION__;
+  }
+  return '0.0.0';
+}
+
+/**
+ * Browser fallback for install mode lookup.
+ */
+export function getInstallMode() {
+  if (typeof globalThis !== 'undefined' && typeof globalThis.__SCRIPTDECK_INSTALL_MODE__ === 'string') {
+    return globalThis.__SCRIPTDECK_INSTALL_MODE__;
+  }
+  return 'browser';
+}
+
+/**
+ * Sorts scripts with favorites pinned first in alpha-numeric order,
+ * and non-favorites partitioned with non-idle scripts first (alpha-numeric)
+ * followed by idle scripts last (alpha-numeric).
+ */
+export function sortScriptsWithFavorites(scripts, favoritesSet = null) {
+  if (!Array.isArray(scripts)) return [];
+  const favs = favoritesSet instanceof Set
+    ? favoritesSet
+    : (favoritesSet ? new Set(favoritesSet) : null);
+
+  return [...scripts].sort((a, b) => {
+    const aFav = favs ? favs.has(a.name) : Boolean(a.isFavorite);
+    const bFav = favs ? favs.has(b.name) : Boolean(b.isFavorite);
+    if (aFav !== bFav) {
+      return aFav ? -1 : 1;
+    }
+
+    if (!aFav && !bFav) {
+      const aIdle = isIdleScriptStatus(a.status);
+      const bIdle = isIdleScriptStatus(b.status);
+      if (aIdle !== bIdle) {
+        return aIdle ? 1 : -1;
+      }
+    }
+
+    return (a.name || '').localeCompare(b.name || '', undefined, {
+      numeric: true,
+      sensitivity: 'base'
+    });
+  });
+}

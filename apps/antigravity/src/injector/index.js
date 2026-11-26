@@ -173,6 +173,9 @@ import { TerminalLauncher } from './terminal-launcher.js';
         popoverSelectedIndex = idx;
         renderActivePopover();
       },
+      updateBannerState: state.getUpdateBannerState(),
+      globalActiveCount: state.getAllTasksFlat().filter((t) => isActiveScriptStatus(t.status)).length,
+      onUpdateAction: (action) => handleUpdateAction(action),
       onClose: closePopoverMenu
     });
 
@@ -216,6 +219,7 @@ import { TerminalLauncher } from './terminal-launcher.js';
         deckSelectedIndex = idx;
         renderCommandDeck();
       },
+      onUpdateAction: (action) => handleUpdateAction(action),
       onClose: closeCommandDeck
     });
   }
@@ -262,7 +266,7 @@ import { TerminalLauncher } from './terminal-launcher.js';
     });
 
     const summary = deriveGlobalDeckSummary(state.getAllTasksFlat());
-    mountSidebarStatusPill(document, summary, toggleCommandDeck);
+    mountSidebarStatusPill(document, summary, toggleCommandDeck, state.getUpdateBannerState());
   }
 
   function scheduleSidebarMount() {
@@ -405,18 +409,95 @@ import { TerminalLauncher } from './terminal-launcher.js';
 
   async function hydrateFromDaemon() {
     try {
-      const [projRes, psRes] = await Promise.all([
+      const [projRes, psRes, updRes] = await Promise.all([
         daemonClient.getProjects().catch(() => ({ projects: [] })),
-        daemonClient.getPs().catch(() => ({ scripts: [] }))
+        daemonClient.getPs().catch(() => ({ scripts: [] })),
+        daemonClient.getUpdateStatus().catch(() => null)
       ]);
       state.applySyncSnapshot({
         projects: projRes?.projects || [],
-        statuses: (psRes?.scripts || []).filter((s) => s && s.status && s.status !== 'idle')
+        statuses: (psRes?.scripts || []).filter((s) => s && s.status && s.status !== 'idle'),
+        updateInfo: updRes || undefined
       });
+      checkPendingUpdateToast();
       scheduleSidebarMount();
       if (state.isMenuOpen) renderActivePopover();
       if (state.isCommandDeckOpen) renderCommandDeck();
     } catch {}
+  }
+
+  function renderUpdateSurfaces() {
+    scheduleSidebarMount();
+    if (state.isMenuOpen) renderActivePopover();
+    if (state.isCommandDeckOpen) renderCommandDeck();
+  }
+
+  function checkPendingUpdateToast() {
+    try {
+      const pending = window.sessionStorage?.getItem('scriptdeck:just-updated-to');
+      if (!pending) return;
+      const activeVer = typeof window.__SCRIPTDECK_VERSION__ === 'string'
+        ? window.__SCRIPTDECK_VERSION__.replace(/^v/i, '')
+        : null;
+      if (!activeVer || activeVer === pending || state.updateInfo?.currentVersion === pending) {
+        window.sessionStorage.removeItem('scriptdeck:just-updated-to');
+        showToast(`ScriptDeck updated to v${pending}!`, false, 6000);
+      }
+    } catch {}
+  }
+
+  async function executeSelfUpdate() {
+    if (state.isUpdating) return;
+    const targetVer = state.updateInfo?.latestVersion || '';
+    state.setUpdateState({ isUpdating: true, updateConfirmPending: false, updateError: null });
+    renderUpdateSurfaces();
+
+    try {
+      if (targetVer) {
+        try { window.sessionStorage?.setItem('scriptdeck:just-updated-to', targetVer); } catch {}
+      }
+      const res = await daemonClient.applyUpdate();
+      if (!res?.ok) {
+        try { window.sessionStorage?.removeItem('scriptdeck:just-updated-to'); } catch {}
+        state.setUpdateState({ isUpdating: false, updateError: res?.message || 'Update failed' });
+        renderUpdateSurfaces();
+        return;
+      }
+      if (res.alreadyUpToDate) {
+        try { window.sessionStorage?.removeItem('scriptdeck:just-updated-to'); } catch {}
+        state.setUpdateInfo({ ...(state.updateInfo || {}), updateAvailable: false });
+        state.setUpdateState({ isUpdating: false, updateConfirmPending: false, updateError: null });
+        showToast(`ScriptDeck is up to date (v${res.currentVersion}).`);
+        renderUpdateSurfaces();
+        return;
+      }
+      showToast(`Updating to v${res.targetVersion || targetVer}... Restarting daemon...`, false, 8000);
+    } catch (err) {
+      try { window.sessionStorage?.removeItem('scriptdeck:just-updated-to'); } catch {}
+      state.setUpdateState({ isUpdating: false, updateError: err.message });
+      renderUpdateSurfaces();
+    }
+  }
+
+  function handleUpdateAction(action) {
+    const activeCount = state.getAllTasksFlat().filter((t) => isActiveScriptStatus(t.status)).length;
+    if (action === 'cancel-update') {
+      state.setUpdateState({ updateConfirmPending: false, updateError: null });
+      renderUpdateSurfaces();
+      return;
+    }
+    if (action === 'confirm-update') {
+      executeSelfUpdate();
+      return;
+    }
+    if (action === 'trigger-update') {
+      if (activeCount > 0) {
+        state.setUpdateState({ updateConfirmPending: true, updateError: null });
+        renderUpdateSurfaces();
+      } else {
+        executeSelfUpdate();
+      }
+    }
   }
 
   // 5. Script Execution & Favorite Actions
@@ -539,10 +620,28 @@ import { TerminalLauncher } from './terminal-launcher.js';
         if (!data || !data.type) return;
 
         if (data.type === WS_EVENT_TYPES.SYNC) {
-          state.applySyncSnapshot({ projects: data.projects, statuses: data.statuses });
+          state.applySyncSnapshot({
+            projects: data.projects,
+            statuses: data.statuses,
+            updateInfo: data.updateInfo
+          });
+          checkPendingUpdateToast();
           scheduleSidebarMount();
           if (state.isMenuOpen) renderActivePopover();
           if (state.isCommandDeckOpen) renderCommandDeck();
+        } else if (data.type === WS_EVENT_TYPES.UPDATE_STATUS) {
+          if (data.updateInfo !== undefined) {
+            state.setUpdateInfo(data.updateInfo);
+          }
+          if (typeof data.upgrading === 'boolean') {
+            state.setUpdateState({
+              isUpdating: data.upgrading,
+              updateError: data.error || null
+            });
+          } else if (data.error) {
+            state.setUpdateState({ isUpdating: false, updateError: data.error });
+          }
+          renderUpdateSurfaces();
         } else if (data.type === WS_EVENT_TYPES.STATUS) {
           state.applyStatusEvent(data);
           scheduleSidebarMount();

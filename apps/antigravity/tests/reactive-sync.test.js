@@ -182,3 +182,26 @@ test('AntigravityDaemonClient: deduplicates concurrent resolveOrStartDaemon call
   assert.strictEqual(startingNotice, 'Starting plugin daemon...');
   assert.ok(pollCount >= 2);
 });
+
+test('ScriptDeckState & AntigravityDaemonClient: syncs updateInfo and calls /api/update endpoints', async () => {
+  const state = new ScriptDeckState();
+  const updateInfo = { currentVersion: '1.0.0', latestVersion: '1.5.0', updateAvailable: true, installMode: 'staged' };
+  state.applySyncSnapshot({ projects: [], statuses: [], updateInfo });
+  assert.deepStrictEqual(state.updateInfo, updateInfo);
+
+  const calls = [];
+  const client = new AntigravityDaemonClient({
+    getPort: () => 54321,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init?.method });
+      return { ok: true, json: async () => ({ ok: true, targetVersion: '1.5.0' }) };
+    }
+  });
+
+  await client.getUpdateStatus(true);
+  await client.applyUpdate(false);
+  assert.strictEqual(calls[0].url, 'http://127.0.0.1:54321/api/update/status?refresh=1');
+  assert.strictEqual(calls[0].method, 'GET');
+  assert.strictEqual(calls[1].url, 'http://127.0.0.1:54321/api/update');
+  assert.strictEqual(calls[1].method, 'POST');
+});

@@ -1,6 +1,7 @@
 import { isActiveScriptStatus } from '@scriptdeck/shared';
 import { formatScriptDuration } from './menu-popover.js';
 import { sortScriptsWithFavorites } from './favorites.js';
+import { renderUpdateBannerHtml, syncUpdateBannerElement } from './update-banner.js';
 
 function escapeHtml(str) {
   return String(str || '')
@@ -45,7 +46,7 @@ export function deriveGlobalDeckSummary(tasks = []) {
 /**
  * Mounts or updates the compact cross-project ScriptDeck status pill in the Antigravity sidebar.
  */
-export function mountSidebarStatusPill(doc, summary, onToggleDeck) {
+export function mountSidebarStatusPill(doc, summary, onToggleDeck, updateState = null) {
   if (!doc || typeof doc.querySelector !== 'function') return null;
 
   const sidebarTarget =
@@ -76,11 +77,17 @@ export function mountSidebarStatusPill(doc, summary, onToggleDeck) {
     doc.body.appendChild(pill);
   }
 
-  const nextClass = summary.colorType === 'error'
+  const hasUpdate = Boolean(updateState?.updateInfo?.updateAvailable || updateState?.isUpdating);
+  const latestVer = updateState?.updateInfo?.latestVersion
+    ? String(updateState.updateInfo.latestVersion).replace(/^v/i, '')
+    : '';
+
+  const baseClass = summary.colorType === 'error'
     ? 'has-error'
     : (summary.colorType === 'interaction'
       ? 'has-interaction'
       : (summary.colorType === 'running' ? 'has-running' : ''));
+  const nextClass = [baseClass, hasUpdate ? 'has-update' : ''].filter(Boolean).join(' ');
 
   if (pill.className !== nextClass) {
     pill.className = nextClass;
@@ -96,9 +103,12 @@ export function mountSidebarStatusPill(doc, summary, onToggleDeck) {
   if (summary.failedCount > 0) {
     parts.push(`<span class="agy-status-item"><span class="agy-dot-error"></span>${summary.failedCount}</span>`);
   }
+  if (hasUpdate) {
+    parts.push(`<span class="agy-pill-update-badge" title="Update available">${updateState?.isUpdating ? 'Updating...' : `↑ v${escapeHtml(latestVer)}`}</span>`);
+  }
   const countsHtml = parts.length > 0 ? parts.join('') : '<span>Ctrl+Shift+R</span>';
 
-  const sig = `${summary.runningCount}|${summary.interactionCount}|${summary.failedCount}`;
+  const sig = `${summary.runningCount}|${summary.interactionCount}|${summary.failedCount}|${hasUpdate}|${latestVer}|${Boolean(updateState?.isUpdating)}`;
   if (pill.__sig__ !== sig) {
     pill.__sig__ = sig;
     pill.innerHTML = `
@@ -236,16 +246,21 @@ export function renderCommandDeckOverlay(overlayEl, {
   onOpenLogs,
   onSearchChange,
   onSelectionChange,
+  onUpdateAction,
   onClose
 }) {
   if (!overlayEl) return;
 
   const { attentionItems, catalogItems, flatItems } = buildCommandDeckItems({ state, searchQuery });
   const summary = deriveGlobalDeckSummary(state.getAllTasksFlat());
+  const updateBannerState = typeof state.getUpdateBannerState === 'function'
+    ? state.getUpdateBannerState()
+    : { updateInfo: state.updateInfo || null, isUpdating: Boolean(state.isUpdating), updateConfirmPending: Boolean(state.updateConfirmPending), updateError: state.updateError || null };
 
   const supportsRealDom = Boolean(overlayEl.ownerDocument && typeof overlayEl.ownerDocument.createElement === 'function');
   if (!supportsRealDom) {
-    overlayEl.innerHTML = `<div class="agy-command-deck-panel">${flatItems.map((it, idx) => renderDeckRowHtml(it, idx === selectedIndex)).join('')}</div>`;
+    const bannerHtml = renderUpdateBannerHtml({ ...updateBannerState, activeCount: summary.activeCount });
+    overlayEl.innerHTML = `<div class="agy-command-deck-panel">${bannerHtml}${flatItems.map((it, idx) => renderDeckRowHtml(it, idx === selectedIndex)).join('')}</div>`;
     return;
   }
 
@@ -260,6 +275,7 @@ export function renderCommandDeckOverlay(overlayEl, {
     onOpenLogs,
     onSearchChange,
     onSelectionChange,
+    onUpdateAction,
     onClose
   };
 
@@ -279,6 +295,7 @@ export function renderCommandDeckOverlay(overlayEl, {
             <button class="agy-btn-action" id="agy-deck-close" title="Close (Esc)">✕</button>
           </div>
         </div>
+        <div class="agy-update-slot" id="agy-deck-update-slot"></div>
         <div class="agy-search-wrap">
           <input class="agy-search-input" id="agy-deck-search-input" type="text" placeholder="Search projects and scripts... (↑↓ Enter Esc)" aria-label="Search all projects and scripts" />
         </div>
@@ -297,6 +314,13 @@ export function renderCommandDeckOverlay(overlayEl, {
     overlayEl.addEventListener('click', (e) => {
       const ctx = overlayEl.__deckCtx__;
       if (!ctx) return;
+
+      const updBtn = e.target.closest?.('[data-update-action]');
+      if (updBtn) {
+        e.stopPropagation();
+        ctx.onUpdateAction?.(updBtn.getAttribute('data-update-action'));
+        return;
+      }
 
       if (e.target === overlayEl || e.target.closest?.('#agy-deck-close')) {
         e.stopPropagation();
@@ -382,6 +406,11 @@ export function renderCommandDeckOverlay(overlayEl, {
     stopAllBtn.style.display = summary.activeCount > 0 ? 'inline-flex' : 'none';
     stopAllBtn.textContent = `Stop All (${summary.activeCount})`;
   }
+
+  syncUpdateBannerElement(overlayEl.querySelector('#agy-deck-update-slot'), {
+    ...updateBannerState,
+    activeCount: summary.activeCount
+  });
 
   const input = overlayEl.querySelector('#agy-deck-search-input');
   if (input) {

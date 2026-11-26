@@ -4,7 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
-import { DEFAULT_PORT, getApiBaseUrl } from '@scriptdeck/shared';
+import { DEFAULT_PORT, getApiBaseUrl, getScriptDeckHome, readCurrentManifest } from '@scriptdeck/shared';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -75,11 +75,20 @@ export class DaemonClient {
   /**
    * Resolves the entry point of @scriptdeck/core daemon.
    */
-  resolveCoreEntry() {
+  resolveCoreEntry(options = {}) {
+    const home = getScriptDeckHome(options);
+    const current = readCurrentManifest(options);
+    const stagedCore = current?.version
+      ? path.join(home, 'versions', current.version, 'apps', 'core', 'src', 'index.js')
+      : null;
+    const launchCore = path.join(home, 'launch-core.mjs');
+
     const candidates = [
       process.env.SCRIPTDECK_CORE_PATH,
       path.resolve(__dirname, '../../core/src/index.js'),
       path.resolve(__dirname, '../../../apps/core/src/index.js'),
+      stagedCore,
+      launchCore,
       path.resolve(__dirname, '../node_modules/@scriptdeck/core/src/index.js')
     ].filter(Boolean);
 

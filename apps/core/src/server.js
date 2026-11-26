@@ -3,27 +3,71 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { WS_EVENT_TYPES } from '@scriptdeck/shared';
+import { WS_EVENT_TYPES, getRuntimeVersion, getInstallMode } from '@scriptdeck/shared';
 import { ProjectResolver } from './project-resolver.js';
 import { FavoritesStore, normalizeProjectKey } from './favorites-store.js';
 import { ScriptDiscoveryRegistry } from './discovery/registry.js';
+import { checkForUpdates, getCachedUpdateStatus, applyUpdate } from './updater.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export class ScriptRunnerServer {
-  constructor({ packageWatcher, processManager, notificationService, projectResolver = null, favoritesStore = null, discoveryRegistry = null, port = 54321 }) {
+  constructor({
+    packageWatcher,
+    processManager,
+    notificationService,
+    projectResolver = null,
+    favoritesStore = null,
+    discoveryRegistry = null,
+    updateService = null,
+    runtimeOptions = {},
+    port = 54321
+  }) {
     this.packageWatcher = packageWatcher;
     this.processManager = processManager;
     this.notificationService = notificationService;
     this.projectResolver = projectResolver || new ProjectResolver(packageWatcher.workspaceDir);
     this.favoritesStore = favoritesStore || new FavoritesStore();
     this.discoveryRegistry = discoveryRegistry || new ScriptDiscoveryRegistry();
+    this.runtimeOptions = { fromDir: __dirname, ...runtimeOptions };
+    this.updateService = {
+      checkForUpdates,
+      getCachedUpdateStatus,
+      applyUpdate,
+      ...(updateService || {})
+    };
+    this.latestUpdateInfo = this.updateService.getCachedUpdateStatus(this.runtimeOptions);
+    this._updateInFlight = null;
     this.desiredPort = port;
     this.actualPort = null;
     this.httpServer = null;
     this.wss = null;
 
     this.setupListeners();
+  }
+
+  getRuntimeMeta() {
+    return {
+      version: getRuntimeVersion(this.runtimeOptions),
+      installMode: getInstallMode(this.runtimeOptions)
+    };
+  }
+
+  async refreshUpdateStatus({ refresh = false } = {}) {
+    const info = await this.updateService.checkForUpdates({
+      ...this.runtimeOptions,
+      refresh
+    });
+    const prevAvailable = this.latestUpdateInfo?.updateAvailable;
+    const prevLatest = this.latestUpdateInfo?.latestVersion;
+    this.latestUpdateInfo = info;
+    if (info && (info.updateAvailable !== prevAvailable || info.latestVersion !== prevLatest)) {
+      this.broadcast({
+        type: WS_EVENT_TYPES.UPDATE_STATUS,
+        updateInfo: info
+      });
+    }
+    return info;
   }
 
   _resolveProjectMeta(project = null, explicitDir = null) {
@@ -167,12 +211,105 @@ export class ScriptRunnerServer {
 
         // REST API: Health check
         if ((url.pathname === '/health' || url.pathname === '/api/health') && req.method === 'GET') {
+          const runtimeMeta = this.getRuntimeMeta();
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             status: 'ok',
             port: this.actualPort,
-            uptime: process.uptime()
+            pid: process.pid,
+            uptime: process.uptime(),
+            version: runtimeMeta.version,
+            installMode: runtimeMeta.installMode
           }));
+          return;
+        }
+
+        // REST API: Update availability status (with optional ?refresh=1)
+        if (url.pathname === '/api/update/status' && req.method === 'GET') {
+          const refreshParam = url.searchParams.get('refresh');
+          const refresh = refreshParam === '1' || refreshParam === 'true';
+          this.refreshUpdateStatus({ refresh })
+            .then((info) => {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify(info));
+            })
+            .catch((err) => {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: err.message }));
+            });
+          return;
+        }
+
+        // REST API: Apply update & schedule lock-safe daemon restart
+        if (url.pathname === '/api/update' && req.method === 'POST') {
+          if (this._updateInFlight) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, code: 'UPDATE_IN_PROGRESS', message: 'An update is already in progress.' }));
+            return;
+          }
+
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', async () => {
+            let payload = {};
+            try {
+              if (body && body.trim()) payload = JSON.parse(body);
+            } catch {}
+
+            this._updateInFlight = (async () => {
+              try {
+                this.broadcast({
+                  type: WS_EVENT_TYPES.UPDATE_STATUS,
+                  upgrading: true,
+                  updateInfo: this.latestUpdateInfo
+                });
+
+                const result = await this.updateService.applyUpdate({
+                  ...this.runtimeOptions,
+                  viaDaemon: true,
+                  daemonPort: this.actualPort,
+                  daemonPid: process.pid,
+                  force: Boolean(payload.force)
+                });
+
+                if (!result.ok) {
+                  this.broadcast({
+                    type: WS_EVENT_TYPES.UPDATE_STATUS,
+                    upgrading: false,
+                    updateInfo: this.latestUpdateInfo,
+                    error: result.message
+                  });
+                  const statusCode = result.code === 'DEV_MODE' ? 409 : 400;
+                  res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify(result));
+                  return;
+                }
+
+                if (result.restarting) {
+                  this.broadcast({
+                    type: WS_EVENT_TYPES.UPDATE_STATUS,
+                    upgrading: true,
+                    restarting: true,
+                    targetVersion: result.targetVersion
+                  });
+                }
+
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(result));
+              } catch (err) {
+                this.broadcast({
+                  type: WS_EVENT_TYPES.UPDATE_STATUS,
+                  upgrading: false,
+                  updateInfo: this.latestUpdateInfo,
+                  error: err.message
+                });
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, message: err.message }));
+              } finally {
+                this._updateInFlight = null;
+              }
+            })();
+          });
           return;
         }
 
@@ -617,10 +754,14 @@ export class ScriptRunnerServer {
             .filter(info => info && info.status && info.status !== 'idle')
             .map(info => this._enrichStatusInfo(info));
 
+          const runtimeMeta = this.getRuntimeMeta();
           ws.send(JSON.stringify({
             type: WS_EVENT_TYPES.SYNC,
             projects,
-            statuses
+            statuses,
+            version: runtimeMeta.version,
+            installMode: runtimeMeta.installMode,
+            updateInfo: this.latestUpdateInfo
           }));
         } catch {}
 
@@ -692,6 +833,9 @@ export class ScriptRunnerServer {
       }
       if (this.httpServer) {
         this.httpServer.close(() => resolve());
+        if (typeof this.httpServer.closeAllConnections === 'function') {
+          this.httpServer.closeAllConnections();
+        }
       } else {
         resolve();
       }

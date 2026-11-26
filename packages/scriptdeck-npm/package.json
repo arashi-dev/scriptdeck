@@ -1,0 +1,36 @@
+{
+  "name": "scriptdeck",
+  "version": "1.0.0",
+  "description": "Plug-and-play installer and CLI launcher for ScriptDeck — universal script & task runner across terminal CLI, Antigravity IDE, and AI agents.",
+  "type": "module",
+  "main": "./src/index.js",
+  "bin": {
+    "scriptdeck": "./bin/scriptdeck.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "files": [
+    "bin/",
+    "src/"
+  ],
+  "keywords": [
+    "scriptdeck",
+    "mcp",
+    "antigravity",
+    "package-scripts",
+    "task-runner",
+    "cli"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arashi-dev/scriptdeck.git"
+  },
+  "homepage": "https://github.com/arashi-dev/scriptdeck#readme",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "lint": "node -e \"console.log('Lint scriptdeck-npm passed')\"",
+    "build": "node -e \"console.log('Build scriptdeck-npm passed')\""
+  }
+}

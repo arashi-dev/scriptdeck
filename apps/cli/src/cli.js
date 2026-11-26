@@ -1,9 +1,41 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { WebSocket } from 'ws';
 import { DaemonClient } from './daemon-client.js';
 import { formatLsTable, formatPsTable } from './formatter.js';
-import { getWsStreamUrl } from '@scriptdeck/shared';
+import { getWsStreamUrl, getRuntimeVersion } from '@scriptdeck/shared';
 import { runMcpServer } from './mcp-server.js';
 import { applyRules } from './agent-rules.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+async function loadCoreUpdater() {
+  const candidates = [
+    path.resolve(__dirname, '../../core/src/updater.js'),
+    path.resolve(__dirname, '../../../apps/core/src/updater.js')
+  ];
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) {
+      return await import(pathToFileURL(cand).href);
+    }
+  }
+  throw new Error('Could not locate core updater module');
+}
+
+async function loadRootScript(scriptName) {
+  const candidates = [
+    path.resolve(__dirname, '../../../scripts', scriptName),
+    path.resolve(__dirname, '../../scripts', scriptName)
+  ];
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) {
+      return await import(pathToFileURL(cand).href);
+    }
+  }
+  throw new Error(`Could not locate script: ${scriptName}`);
+}
 
 const RESERVED_COMMANDS = new Set([
   'ls', 'list',
@@ -17,9 +49,37 @@ const RESERVED_COMMANDS = new Set([
   'daemon',
   'mcp',
   'rules',
+  'setup',
+  'update', 'upgrade',
+  'uninstall',
   'help', '--help', '-h',
   '--version', '-v'
 ]);
+
+const NOTICE_SUPPRESSED_COMMANDS = new Set([
+  'mcp',
+  'update', 'upgrade',
+  'uninstall',
+  'setup',
+  'help', '--help', '-h',
+  '--version', '-v'
+]);
+
+async function maybePrintUpdateNotice(firstArg, argv, runtimeOptions = {}) {
+  if (runtimeOptions.suppressUpdateNotice) return;
+  if (NOTICE_SUPPRESSED_COMMANDS.has(firstArg)) return;
+  if (argv.includes('--json')) return;
+
+  try {
+    const updater = runtimeOptions.updater || await loadCoreUpdater();
+    const status = updater.getCachedUpdateStatus({ fromDir: __dirname, ...runtimeOptions });
+    const msg = updater.formatCliUpdateNotice(status);
+    if (msg) {
+      const stderrStream = runtimeOptions.stderr || process.stderr;
+      stderrStream.write(`${msg}\n`);
+    }
+  } catch {}
+}
 
 export async function runCli(argv = process.argv.slice(2), clientOverride = null, runtimeOptions = {}) {
   let port = null;
@@ -54,13 +114,15 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
   }
 
   if (filteredArgv[0] === '--version' || filteredArgv[0] === '-v') {
-    console.log('scriptdeck v1.0.0');
+    const ver = getRuntimeVersion({ fromDir: __dirname, ...runtimeOptions });
+    console.log(`scriptdeck v${ver}`);
     return;
   }
 
   const resolvedProject = project || runtimeOptions.cwd || process.cwd();
 
   const firstArg = filteredArgv[0];
+  await maybePrintUpdateNotice(firstArg, filteredArgv, runtimeOptions);
 
   // 1. Check if first arg is a known subcommand or an implicit script run
   if (!RESERVED_COMMANDS.has(firstArg)) {
@@ -104,6 +166,16 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
     case 'rules':
       await handleRules(filteredArgv.slice(1), resolvedProject, explicitProjectFlag, runtimeOptions);
       break;
+    case 'setup':
+      await handleSetup(filteredArgv.slice(1), runtimeOptions);
+      break;
+    case 'update':
+    case 'upgrade':
+      await handleUpdate(client, filteredArgv.slice(1), runtimeOptions);
+      break;
+    case 'uninstall':
+      await handleUninstall(client, filteredArgv.slice(1), runtimeOptions);
+      break;
     default:
       printHelp();
   }
@@ -126,6 +198,9 @@ Commands:
   daemon [status|stop]     Inspect or manage the background daemon
   mcp                      Start Model Context Protocol (MCP) server over stdio
   rules [enable|disable|status] Manage AI agent rules globally or per project
+  setup                    Configure Antigravity plugin, MCP servers, skills, and rules
+  update [--check]         Check for updates or upgrade staged ScriptDeck runtime
+  uninstall [--purge]      Remove ScriptDeck plugin, sidecar, and staged runtime
 
 Flags:
   --project <name>         Target a specific project in multi-project workspaces
@@ -133,7 +208,130 @@ Flags:
   --json                   Output machine-readable JSON (agent friendly)
   --no-color               Strip ANSI escape codes from output
   -d, --detach             Run script in the background daemon and exit immediately
+  -v, --version            Show current ScriptDeck version
 `);
+}
+
+async function handleSetup(args, runtimeOptions = {}) {
+  const mod = runtimeOptions.setupMod || await loadRootScript('setup-agent.js');
+  await mod.setupAgent({ argv: args, ...runtimeOptions });
+}
+
+async function handleUpdate(client, args, runtimeOptions = {}) {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`
+Usage: scriptdeck update [options]
+
+Check for updates or upgrade a staged ScriptDeck installation (~/.scriptdeck).
+
+Options:
+  --check                  Only check whether a newer release is available
+  --force                  Re-download and install even if already on latest
+  --json                   Output machine-readable JSON
+  -h, --help               Show this help message
+`);
+    return;
+  }
+
+  const isJson = args.includes('--json');
+  const checkOnly = args.includes('--check');
+  const force = args.includes('--force');
+  const updater = runtimeOptions.updater || await loadCoreUpdater();
+  const baseOpts = { fromDir: __dirname, ...runtimeOptions };
+
+  if (checkOnly) {
+    const info = await updater.checkForUpdates({ ...baseOpts, refresh: true });
+    if (isJson) {
+      console.log(JSON.stringify(info, null, 2));
+      return;
+    }
+    if (info.error && !info.latestVersion) {
+      throw new Error(`Failed to check for updates: ${info.error}`);
+    }
+    if (info.updateAvailable) {
+      console.log(`Update available: v${info.currentVersion} -> v${info.latestVersion}. Run \`scriptdeck update\` to upgrade.`);
+    } else {
+      console.log(`ScriptDeck is up to date (v${info.currentVersion}).`);
+    }
+    return;
+  }
+
+  let health = null;
+  try {
+    if (typeof client.checkHealth === 'function') {
+      health = await client.checkHealth();
+    }
+  } catch {}
+
+  const result = await updater.applyUpdate({
+    ...baseOpts,
+    viaDaemon: Boolean(health),
+    daemonPort: health ? client.port : null,
+    daemonPid: health?.pid || null,
+    restartDaemon: Boolean(health),
+    force
+  });
+
+  if (isJson) {
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.ok) {
+      throw new Error(result.message || 'Update failed');
+    }
+    return;
+  }
+
+  if (!result.ok) {
+    throw new Error(result.message || 'Update failed');
+  }
+
+  if (result.alreadyUpToDate) {
+    console.log(`\x1b[32m[scriptdeck]\x1b[0m Already on the latest version (v${result.currentVersion}).`);
+    return;
+  }
+
+  console.log(`\x1b[32m[scriptdeck]\x1b[0m Updated ScriptDeck from v${result.currentVersion} to v${result.targetVersion}.`);
+  if (result.restarting) {
+    console.log('\x1b[36m[scriptdeck]\x1b[0m Restarting background daemon...');
+  }
+}
+
+async function handleUninstall(client, args, runtimeOptions = {}) {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`
+Usage: scriptdeck uninstall [options]
+
+Stops the daemon and removes ScriptDeck Antigravity plugin, sidecar, and staged runtime.
+
+Options:
+  --purge                  Also remove ~/.scriptdeck/config.json, MCP registrations, skills, and global rules
+  --json                   Output machine-readable JSON
+  -h, --help               Show this help message
+`);
+    return;
+  }
+
+  const purge = args.includes('--purge');
+  const isJson = args.includes('--json');
+  const mod = runtimeOptions.uninstallMod || await loadRootScript('uninstall-plugin.js');
+  const res = await mod.uninstallScriptDeck({
+    ...runtimeOptions,
+    purge,
+    silent: isJson || Boolean(runtimeOptions.silent),
+    stopDaemonFn: async () => {
+      try {
+        if (typeof client.checkHealth === 'function') {
+          const health = await client.checkHealth();
+          if (health && typeof client.stopDaemon === 'function') {
+            await client.stopDaemon();
+          }
+        }
+      } catch {}
+    }
+  });
+
+  if (isJson) {
+    console.log(JSON.stringify(res, null, 2));
+  }
 }
 
 function printRulesHelp() {

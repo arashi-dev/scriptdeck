@@ -6,13 +6,18 @@ import os from 'os';
 import {
   registerMcpInConfig,
   registerMcpInCodexToml,
+  unregisterMcpInConfig,
+  unregisterMcpInCodexToml,
   getAgentConfigPaths,
   getMcpServerConfig,
   copyDirRecursive,
   parseSetupArgs,
-  configureGlobalAgentRules
+  configureGlobalAgentRules,
+  setupAgent
 } from '../../../scripts/setup-agent.js';
+import { DaemonClient } from '../src/daemon-client.js';
 import { readAgentRulesConfig, SCRIPTDECK_MARKER_START, SCRIPTDECK_MARKER_END } from '../src/agent-rules.js';
+import { uninstallScriptDeck } from '../../../scripts/uninstall-plugin.js';
 
 test('installer: getAgentConfigPaths returns valid path structure', () => {
   const paths = getAgentConfigPaths();
@@ -241,5 +246,183 @@ test('installer: non-TTY first setup without flags skips safely without locking 
     assert.ok(logs.some(l => l.includes('scriptdeck rules enable --global')));
   } finally {
     fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('installer: setupAgent in staged mode writes stable launchers, real plugin copy, sidecar, and MCP configs', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-staged-setup-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const scriptdeckHome = path.join(homeDir, '.scriptdeck');
+  const stagedRoot = path.join(scriptdeckHome, 'versions', '2.1.0');
+
+  try {
+    // Prepare minimal staged runtime tree + pre-existing agent directories
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'core', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'cli', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(stagedRoot, 'runtime-manifest.json'), JSON.stringify({ version: '2.1.0' }), 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'plugin.json'), JSON.stringify({ name: 'scriptdeck', version: '2.1.0' }), 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'), '# Skill v2.1.0', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'ui-bundle.js'), '// bundle', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'core', 'src', 'index.js'), '// core', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'cli', 'bin', 'scriptdeck.js'), '// cli', 'utf8');
+
+    fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+    fs.mkdirSync(path.join(homeDir, '.cursor'), { recursive: true });
+    fs.mkdirSync(path.join(homeDir, '.codex'), { recursive: true });
+
+    await setupAgent({
+      mode: 'staged',
+      stagedRoot,
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      isTTY: false,
+      skipSidecarNotify: true,
+      silent: true
+    });
+
+    const currentJson = JSON.parse(fs.readFileSync(path.join(scriptdeckHome, 'current.json'), 'utf8'));
+    assert.strictEqual(currentJson.version, '2.1.0');
+    assert.ok(fs.existsSync(path.join(scriptdeckHome, 'launch-core.mjs')));
+    assert.ok(fs.existsSync(path.join(scriptdeckHome, 'launch-cli.mjs')));
+    assert.ok(fs.existsSync(path.join(scriptdeckHome, 'bin', 'scriptdeck')));
+    assert.ok(fs.existsSync(path.join(scriptdeckHome, 'bin', 'scriptdeck.cmd')));
+
+    const pluginDest = path.join(homeDir, '.gemini', 'config', 'plugins', 'scriptdeck');
+    assert.strictEqual(fs.lstatSync(pluginDest).isSymbolicLink(), false);
+    assert.ok(fs.existsSync(path.join(pluginDest, 'plugin.json')));
+    assert.ok(fs.existsSync(path.join(pluginDest, 'dist', 'ui-bundle.js')));
+
+    const sidecar = JSON.parse(fs.readFileSync(path.join(homeDir, '.gemini', 'config', 'sidecars', 'scriptdeck', 'sidecar.json'), 'utf8'));
+    assert.ok(sidecar.args[0].endsWith('launch-core.mjs'));
+
+    const agyMcp = JSON.parse(fs.readFileSync(path.join(homeDir, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+    assert.ok(agyMcp.mcpServers.scriptdeck.args[0].endsWith('launch-cli.mjs'));
+    assert.strictEqual(agyMcp.mcpServers.scriptdeck.args[1], 'mcp');
+
+    const cursorMcp = JSON.parse(fs.readFileSync(path.join(homeDir, '.cursor', 'mcp.json'), 'utf8'));
+    assert.ok(cursorMcp.mcpServers.scriptdeck.args[0].endsWith('launch-cli.mjs'));
+
+    const codexToml = fs.readFileSync(path.join(homeDir, '.codex', 'config.toml'), 'utf8');
+    assert.ok(codexToml.includes('launch-cli.mjs'));
+
+    assert.ok(fs.existsSync(path.join(homeDir, '.cursor', 'skills', 'scriptdeck', 'SKILL.md')));
+
+    // DaemonClient resolves staged core entrypoint cleanly
+    const client = new DaemonClient(54321);
+    const resolvedCore = client.resolveCoreEntry({ homeDir, scriptdeckHome });
+    assert.ok(fs.existsSync(resolvedCore));
+
+    // Unregister helpers clean up MCP cleanly
+    assert.strictEqual(unregisterMcpInConfig(path.join(homeDir, '.cursor', 'mcp.json')), true);
+    assert.strictEqual(unregisterMcpInCodexToml(path.join(homeDir, '.codex', 'config.toml')), true);
+    assert.strictEqual(fs.readFileSync(path.join(homeDir, '.codex', 'config.toml'), 'utf8').includes('scriptdeck'), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('installer: setupAgent in dev mode points sidecar and MCP directly to repo checkout without touching ~/.scriptdeck/bin', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-dev-setup-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const scriptdeckHome = path.join(homeDir, '.scriptdeck');
+  fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+
+  try {
+    await setupAgent({
+      mode: 'dev',
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      isTTY: false,
+      skipNpmLink: true,
+      skipSidecarNotify: true,
+      silent: true
+    });
+
+    const sidecar = JSON.parse(fs.readFileSync(path.join(homeDir, '.gemini', 'config', 'sidecars', 'scriptdeck', 'sidecar.json'), 'utf8'));
+    assert.ok(sidecar.args[0].endsWith('/apps/core/src/index.js'));
+
+    const agyMcp = JSON.parse(fs.readFileSync(path.join(homeDir, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+    assert.ok(agyMcp.mcpServers.scriptdeck.args[0].endsWith('scriptdeck.js'));
+    assert.strictEqual(fs.existsSync(path.join(scriptdeckHome, 'bin')), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('installer: uninstallScriptDeck removes sidecar/plugin/staged runtime and preserves config unless --purge is set', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-uninstall-test-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const scriptdeckHome = path.join(homeDir, '.scriptdeck');
+  const stagedRoot = path.join(scriptdeckHome, 'versions', '2.1.0');
+
+  try {
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'core', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'cli', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(stagedRoot, 'runtime-manifest.json'), JSON.stringify({ version: '2.1.0' }), 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'plugin.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'), '# Skill', 'utf8');
+    fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+    fs.writeFileSync(path.join(homeDir, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({}), 'utf8');
+    fs.mkdirSync(path.join(homeDir, '.cursor'), { recursive: true });
+
+    await setupAgent({
+      mode: 'staged',
+      stagedRoot,
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      isTTY: false,
+      globalRule: true,
+      skipSidecarNotify: true,
+      silent: true
+    });
+
+    // Non-purge uninstall keeps config.json and MCP/rules while removing plugin/sidecar/staged files
+    let stopped = false;
+    await uninstallScriptDeck({
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      purge: false,
+      skipSidecarNotify: true,
+      silent: true,
+      stopDaemonFn: async () => { stopped = true; }
+    });
+
+    assert.strictEqual(stopped, true);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'config', 'plugins', 'scriptdeck')), false);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'config', 'sidecars', 'scriptdeck')), false);
+    assert.strictEqual(fs.existsSync(path.join(scriptdeckHome, 'versions')), false);
+    assert.strictEqual(fs.existsSync(path.join(scriptdeckHome, 'bin')), false);
+    assert.strictEqual(fs.existsSync(path.join(scriptdeckHome, 'config.json')), true);
+
+    // Purge uninstall removes config.json, MCP registrations, skills, and global rule blocks
+    await uninstallScriptDeck({
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      purge: true,
+      skipDaemonStop: true,
+      skipSidecarNotify: true,
+      silent: true
+    });
+
+    assert.strictEqual(fs.existsSync(scriptdeckHome), false);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.cursor', 'skills', 'scriptdeck')), false);
+    const cursorCfg = JSON.parse(fs.readFileSync(path.join(homeDir, '.cursor', 'mcp.json'), 'utf8'));
+    assert.strictEqual(cursorCfg.mcpServers.scriptdeck, undefined);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

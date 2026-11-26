@@ -546,6 +546,89 @@ export function getInjectorStyles() {
       font-weight: 600;
       color: var(--agy-text-muted, #94a3b8);
     }
+    #agy-global-deck-pill.has-update {
+      border-color: rgba(16, 185, 129, 0.45);
+    }
+    .agy-pill-update-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: 9px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      color: #34d399;
+    }
+
+    /* Update Notification Banner */
+    .agy-update-slot {
+      display: none;
+    }
+    .agy-update-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      font-size: 11px;
+      background: rgba(16, 185, 129, 0.11);
+      border-bottom: 1px solid rgba(16, 185, 129, 0.25);
+      color: var(--agy-text-main, #e2e8f0);
+    }
+    .agy-update-banner.is-warning {
+      background: rgba(234, 179, 8, 0.12);
+      border-bottom-color: rgba(234, 179, 8, 0.35);
+      color: #fde68a;
+    }
+    .agy-update-banner.is-error {
+      background: rgba(239, 68, 68, 0.12);
+      border-bottom-color: rgba(239, 68, 68, 0.35);
+      color: #fca5a5;
+    }
+    .agy-update-banner.is-updating {
+      background: rgba(59, 130, 246, 0.12);
+      border-bottom-color: rgba(59, 130, 246, 0.3);
+      color: #93c5fd;
+    }
+    .agy-update-text {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .agy-update-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .agy-update-btn, .agy-update-confirm-btn, .agy-update-cancel-btn {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+      border: 1px solid rgba(16, 185, 129, 0.45);
+      background: rgba(16, 185, 129, 0.2);
+      color: #6ee7b7;
+      font-family: inherit;
+    }
+    .agy-update-btn:hover {
+      background: rgba(16, 185, 129, 0.32);
+    }
+    .agy-update-confirm-btn {
+      border-color: rgba(234, 179, 8, 0.55);
+      background: rgba(234, 179, 8, 0.22);
+      color: #fde047;
+    }
+    .agy-update-cancel-btn {
+      border-color: rgba(148, 163, 184, 0.3);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--agy-text-muted, #cbd5e1);
+    }
 
     /* Global Command Deck Modal Overlay */
     #agy-command-deck-overlay {

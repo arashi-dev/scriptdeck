@@ -7,6 +7,8 @@ import {
   buildCommandDeckItems,
   renderCommandDeckOverlay
 } from '../src/injector/command-deck.js';
+import { renderUpdateBannerHtml } from '../src/injector/update-banner.js';
+import { renderPopover } from '../src/injector/menu-popover.js';
 
 test('deriveGlobalDeckSummary: aggregates running, interaction, and failed tasks across workspace', () => {
   const summary = deriveGlobalDeckSummary([
@@ -113,4 +115,57 @@ test('buildCommandDeckItems & renderCommandDeckOverlay: prioritizes active/faile
   renderCommandDeckOverlay(overlayEl, { state, searchQuery: 'dev', selectedIndex: 0 });
   assert.ok(overlayEl.innerHTML.includes('data-deck-item="dev"'));
   assert.ok(!overlayEl.innerHTML.includes('data-deck-item="serve"'));
+});
+
+test('update banner & sidebar pill: displays update indicator, 1-click button, and active-script confirmation warning', () => {
+  const sidebar = {
+    children: [],
+    appendChild(el) { el.parentElement = this; this.children.push(el); return el; }
+  };
+  let createdPill = null;
+  const mockDoc = {
+    body: { appendChild() {} },
+    querySelector: (sel) => (sel === '[data-testid="conversation-list-sidebar"]' ? sidebar : null),
+    getElementById: (id) => (id === 'agy-global-deck-pill' ? createdPill : null),
+    createElement: () => {
+      createdPill = { id: '', type: '', title: '', className: '', innerHTML: '', style: {}, parentElement: null, addEventListener() {} };
+      return createdPill;
+    }
+  };
+
+  const updateInfo = { currentVersion: '1.0.0', latestVersion: '1.4.0', updateAvailable: true, installMode: 'staged' };
+  const pill = mountSidebarStatusPill(
+    mockDoc,
+    { runningCount: 0, interactionCount: 0, failedCount: 0, colorType: 'idle' },
+    () => {},
+    { updateInfo, isUpdating: false }
+  );
+  assert.ok(pill.className.includes('has-update'));
+  assert.ok(pill.innerHTML.includes('↑ v1.4.0'));
+
+  // 1. Default banner when idle
+  const idleBanner = renderUpdateBannerHtml({ updateInfo, activeCount: 0 });
+  assert.ok(idleBanner.includes('v1.4.0'));
+  assert.ok(idleBanner.includes('data-update-action="trigger-update"'));
+
+  // 2. Active-script warning banner when confirm pending and activeCount > 0
+  const warnBanner = renderUpdateBannerHtml({ updateInfo, updateConfirmPending: true, activeCount: 2 });
+  assert.ok(warnBanner.includes('2 active scripts will stop'));
+  assert.ok(warnBanner.includes('data-update-action="confirm-update"'));
+  assert.ok(warnBanner.includes('data-update-action="cancel-update"'));
+
+  // 3. Updating state banner
+  const updatingBanner = renderUpdateBannerHtml({ updateInfo, isUpdating: true });
+  assert.ok(updatingBanner.includes('Updating to v1.4.0'));
+
+  // 4. Command Deck and Popover both surface banner
+  const state = new ScriptDeckState();
+  state.setUpdateInfo(updateInfo);
+  const deckEl = { innerHTML: '' };
+  renderCommandDeckOverlay(deckEl, { state });
+  assert.ok(deckEl.innerHTML.includes('data-update-action="trigger-update"'));
+
+  const popEl = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  renderPopover(popEl, { scripts: [{ name: 'dev', status: 'idle' }], updateBannerState: state.getUpdateBannerState() });
+  assert.ok(popEl.innerHTML.includes('data-update-action="trigger-update"'));
 });

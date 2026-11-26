@@ -14,6 +14,33 @@ export class ScriptDeckState {
     this.isCommandDeckOpen = false;
     this.searchFilter = '';
     this.commandDeckSearch = '';
+
+    this.updateInfo = null;
+    this.isUpdating = false;
+    this.updateConfirmPending = false;
+    this.updateError = null;
+  }
+
+  setUpdateInfo(info) {
+    this.updateInfo = info || null;
+    if (!this.updateInfo?.updateAvailable) {
+      this.updateConfirmPending = false;
+    }
+  }
+
+  setUpdateState({ isUpdating, updateConfirmPending, updateError } = {}) {
+    if (typeof isUpdating === 'boolean') this.isUpdating = isUpdating;
+    if (typeof updateConfirmPending === 'boolean') this.updateConfirmPending = updateConfirmPending;
+    if (updateError !== undefined) this.updateError = updateError;
+  }
+
+  getUpdateBannerState() {
+    return {
+      updateInfo: this.updateInfo,
+      isUpdating: this.isUpdating,
+      updateConfirmPending: this.updateConfirmPending,
+      updateError: this.updateError
+    };
   }
 
   getCanonicalKey(projectLabelOrMeta) {
@@ -48,7 +75,10 @@ export class ScriptDeckState {
   /**
    * Reconciles full state from WS `sync` or `/api/ps` + `/api/projects`.
    */
-  applySyncSnapshot({ projects = null, statuses = [] } = {}) {
+  applySyncSnapshot({ projects = null, statuses = [], updateInfo = undefined } = {}) {
+    if (updateInfo !== undefined) {
+      this.setUpdateInfo(updateInfo);
+    }
     if (Array.isArray(projects)) {
       this.matcher.ingestProjects(projects);
     }

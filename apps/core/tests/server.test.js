@@ -418,7 +418,9 @@ test('ScriptRunnerServer: shares script status, logs, and /api/ps across project
     await procMgr.stopAll();
     pkgWatcher.stopWatching();
     await server.stop();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    } catch {}
   }
 });
 

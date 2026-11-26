@@ -4,11 +4,33 @@ import os from 'os';
 import http from 'http';
 import readline from 'readline/promises';
 import { execSync } from 'child_process';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { applyRules, readAgentRulesConfig } from '../apps/cli/src/agent-rules.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+async function loadSharedModule() {
+  const candidates = [
+    path.resolve(__dirname, '../packages/shared/src/index.js'),
+    path.resolve(__dirname, '../node_modules/@scriptdeck/shared/src/index.js'),
+    path.resolve(__dirname, '../apps/cli/node_modules/@scriptdeck/shared/src/index.js')
+  ];
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) {
+      return await import(pathToFileURL(cand).href);
+    }
+  }
+  return await import('@scriptdeck/shared');
+}
+
+const {
+  ensureStagedLaunchers,
+  getInstallMode,
+  getRuntimeVersion,
+  getScriptDeckHome,
+  writeCurrentManifest
+} = await loadSharedModule();
 export const monorepoRoot = path.resolve(__dirname, '..');
 export const cliDir = path.join(monorepoRoot, 'apps', 'cli');
 export const coreDir = path.join(monorepoRoot, 'apps', 'core');
@@ -16,24 +38,46 @@ export const antigravityDir = path.join(monorepoRoot, 'apps', 'antigravity');
 
 /**
  * Returns the canonical MCP server command configuration using absolute Node and CLI paths
- * so GUI apps and cross-platform launchers start cleanly without shell shim issues.
+ * (or the stable `~/.scriptdeck/launch-cli.mjs` shim in staged mode) so GUI apps and
+ * cross-platform launchers survive updates without shell shim issues.
  */
-export function getMcpServerConfig() {
-  const cliEntry = path.join(cliDir, 'bin', 'scriptdeck.js');
+export function getMcpServerConfig(options = {}) {
+  const nodePath = options.nodePath || process.execPath;
+  const mode = options.mode || (options.stagedRoot ? 'staged' : getInstallMode({
+    fromDir: options.fromDir || __dirname,
+    homeDir: options.homeDir,
+    scriptdeckHome: options.scriptdeckHome,
+    ignoreEnv: Boolean(options.stagedRoot || options.ignoreEnv)
+  }));
+
+  if (mode === 'staged') {
+    const scriptdeckHome = getScriptDeckHome(options);
+    const launchCli = options.launchCliPath || path.join(scriptdeckHome, 'launch-cli.mjs');
+    return {
+      command: nodePath,
+      args: [launchCli, 'mcp']
+    };
+  }
+
+  const targetCliDir = options.cliDir || cliDir;
+  const cliEntry = path.join(targetCliDir, 'bin', 'scriptdeck.js');
   return {
-    command: process.execPath,
+    command: nodePath,
     args: [cliEntry, 'mcp']
   };
 }
 
 /**
- * Returns candidate configuration paths for Antigravity and third-party AI agents
+ * Returns candidate configuration paths for Antigravity and third-party AI agents.
  */
-export function getAgentConfigPaths() {
-  const home = os.homedir();
-  const isWin = process.platform === 'win32';
-  const isMac = process.platform === 'darwin';
-  const appData = process.env.APPDATA || (isWin ? path.join(home, 'AppData', 'Roaming') : '');
+export function getAgentConfigPaths(options = {}) {
+  const home = options.homeDir || os.homedir();
+  const platform = options.platform || process.platform;
+  const isWin = platform === 'win32';
+  const isMac = platform === 'darwin';
+  const appData = options.appDataDir !== undefined
+    ? options.appDataDir
+    : (process.env.APPDATA || (isWin ? path.join(home, 'AppData', 'Roaming') : ''));
 
   return {
     antigravityMcp: path.join(home, '.gemini', 'config', 'mcp_config.json'),
@@ -72,7 +116,7 @@ export function copyDirRecursive(src, dest, excludeNames = new Set()) {
 }
 
 /**
- * Safely merges a server entry into an existing agent JSON MCP configuration file
+ * Safely merges a server entry into an existing agent JSON MCP configuration file.
  */
 export function registerMcpInConfig(configPath, serverName = 'scriptdeck', serverConfig = getMcpServerConfig()) {
   if (!configPath) return false;
@@ -107,7 +151,23 @@ export function registerMcpInConfig(configPath, serverName = 'scriptdeck', serve
 }
 
 /**
- * Safely registers or updates an MCP server entry in OpenAI Codex config.toml
+ * Safely removes a server entry from an existing agent JSON MCP configuration file.
+ */
+export function unregisterMcpInConfig(configPath, serverName = 'scriptdeck') {
+  if (!configPath || !fs.existsSync(configPath)) return false;
+  try {
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    if (!config?.mcpServers || !(serverName in config.mcpServers)) return false;
+    delete config.mcpServers[serverName];
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Safely registers or updates an MCP server entry in OpenAI Codex config.toml.
  */
 export function registerMcpInCodexToml(tomlPath, serverName = 'scriptdeck', serverConfig = getMcpServerConfig()) {
   if (!tomlPath) return false;
@@ -152,7 +212,26 @@ export function registerMcpInCodexToml(tomlPath, serverName = 'scriptdeck', serv
 }
 
 /**
- * Installs SKILL.md into a target agent skills root if its parent environment directory exists
+ * Removes the marker-scoped MCP server block from OpenAI Codex config.toml.
+ */
+export function unregisterMcpInCodexToml(tomlPath, serverName = 'scriptdeck') {
+  if (!tomlPath || !fs.existsSync(tomlPath)) return false;
+  try {
+    const startMarker = `# >>> ${serverName} MCP >>>`;
+    const endMarker = `# <<< ${serverName} MCP <<<`;
+    let content = fs.readFileSync(tomlPath, 'utf8');
+    const markerRegex = new RegExp(`\\n*${startMarker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s\\S]*?${endMarker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n*`, 'm');
+    if (!markerRegex.test(content)) return false;
+    content = content.replace(markerRegex, '\n').trim();
+    fs.writeFileSync(tomlPath, content ? `${content}\n` : '', 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Installs SKILL.md into a target agent skills root if its parent environment directory exists.
  */
 export function installSkillToRoot(sourceSkillPath, agentEnvDir, skillRelativeDir = path.join('skills', 'scriptdeck')) {
   if (!fs.existsSync(sourceSkillPath) || !fs.existsSync(agentEnvDir)) {
@@ -305,32 +384,45 @@ export async function configureGlobalAgentRules(options = {}) {
 }
 
 /**
- * Executes full agent-first setup across CLI, Antigravity, and AI assistants
+ * Syncs Antigravity plugin (real directory copy), sidecar manifest, MCP registrations,
+ * and universal skills from either a staged runtime root or the monorepo checkout.
  */
-export async function setupAgent(options = {}) {
+export async function syncStagedIntegrations(options = {}) {
   const silent = Boolean(options.silent);
-  const log = (...args) => { if (!silent) console.log(...args); };
-  const argv = options.argv || process.argv.slice(2);
-  parseSetupArgs(argv);
+  const log = options.log || ((...args) => { if (!silent) console.log(...args); });
+  const home = options.homeDir || os.homedir();
+  const rootDir = options.stagedRoot || options.rootDir || monorepoRoot;
+  const scriptdeckHome = getScriptDeckHome({ homeDir: home, scriptdeckHome: options.scriptdeckHome });
+  const mode = options.mode || (options.stagedRoot
+    ? 'staged'
+    : getInstallMode({ fromDir: rootDir, homeDir: home, scriptdeckHome, ignoreEnv: Boolean(options.ignoreEnv) }));
 
-  const mcpServerConfig = getMcpServerConfig();
-  const home = os.homedir();
+  const effectiveAntigravityDir = path.join(rootDir, 'apps', 'antigravity');
+  const effectiveCoreDir = path.join(rootDir, 'apps', 'core');
+  const effectiveCliDir = path.join(rootDir, 'apps', 'cli');
+  const nodePath = options.nodePath || process.execPath;
 
-  log('===========================================================');
-  log('   🚀 ScriptDeck Universal Agent-First Platform Setup      ');
-  log('===========================================================\n');
-
-  // 1. Link CLI globally into system PATH
-  try {
-    log('1. Linking `scriptdeck` CLI into global PATH...');
-    execSync('npm link', { cwd: cliDir, stdio: 'pipe' });
-    log('   ✅ `scriptdeck` CLI is globally linked and executable.');
-  } catch (err) {
-    log(`   ⚠️ Could not link CLI globally: ${err.message}`);
+  let launcherPaths = null;
+  if (mode === 'staged') {
+    const version = options.version || getRuntimeVersion({ fromDir: rootDir, ignoreEnv: true });
+    if (options.updateCurrentManifest !== false) {
+      writeCurrentManifest(version, { homeDir: home, scriptdeckHome });
+    }
+    launcherPaths = ensureStagedLaunchers({ homeDir: home, scriptdeckHome, nodePath });
   }
 
-  // 2. Set up Antigravity plugin (real directory copy for GetAllPlugins compatibility) & sidecar
-  const sourceSkillPath = path.join(antigravityDir, 'skills', 'scriptdeck', 'SKILL.md');
+  const mcpServerConfig = getMcpServerConfig({
+    mode,
+    stagedRoot: mode === 'staged' ? rootDir : null,
+    cliDir: effectiveCliDir,
+    homeDir: home,
+    scriptdeckHome,
+    nodePath,
+    launchCliPath: launcherPaths?.launchCliPath
+  });
+
+  // Antigravity plugin (real directory copy for Go plugin loader compatibility) & sidecar
+  const sourceSkillPath = path.join(effectiveAntigravityDir, 'skills', 'scriptdeck', 'SKILL.md');
   try {
     const configDir = path.join(home, '.gemini', 'config');
     const pluginsDir = path.join(configDir, 'plugins');
@@ -339,7 +431,6 @@ export async function setupAgent(options = {}) {
     if (!fs.existsSync(pluginsDir)) fs.mkdirSync(pluginsDir, { recursive: true });
     if (!fs.existsSync(sidecarsDir)) fs.mkdirSync(sidecarsDir, { recursive: true });
 
-    // Remove previous symlink/junction or stale directory, then copy cleanly
     const targetPluginDir = path.join(pluginsDir, 'scriptdeck');
     if (fs.existsSync(targetPluginDir)) {
       try {
@@ -348,17 +439,22 @@ export async function setupAgent(options = {}) {
         else fs.rmSync(targetPluginDir, { recursive: true, force: true });
       } catch {}
     }
-    // Exclude sidecars (managed standalone) and mcp_config.json (managed via global mcp_config.json to avoid duplicate servers)
-    copyDirRecursive(antigravityDir, targetPluginDir, new Set(['node_modules', '.turbo', 'tests', 'sidecars', 'mcp_config.json', '.mcp.json']));
-    for (const staleName of ['mcp_config.json', '.mcp.json', 'sidecars']) {
-      const stalePath = path.join(targetPluginDir, staleName);
-      if (fs.existsSync(stalePath)) {
-        try { fs.rmSync(stalePath, { recursive: true, force: true }); } catch {}
-      }
-    }
-    log('2. ✅ Antigravity plugin installed at ~/.gemini/config/plugins/scriptdeck');
 
-    // Remove legacy duplicate global skill dir or duplicate plugin-namespaced MCP schema cache
+    if (fs.existsSync(effectiveAntigravityDir)) {
+      copyDirRecursive(
+        effectiveAntigravityDir,
+        targetPluginDir,
+        new Set(['node_modules', '.turbo', 'tests', 'sidecars', 'mcp_config.json', '.mcp.json'])
+      );
+      for (const staleName of ['mcp_config.json', '.mcp.json', 'sidecars']) {
+        const stalePath = path.join(targetPluginDir, staleName);
+        if (fs.existsSync(stalePath)) {
+          try { fs.rmSync(stalePath, { recursive: true, force: true }); } catch {}
+        }
+      }
+      log('2. ✅ Antigravity plugin installed at ~/.gemini/config/plugins/scriptdeck');
+    }
+
     const legacyGlobalSkillDir = path.join(configDir, 'skills', 'scriptdeck');
     if (fs.existsSync(legacyGlobalSkillDir)) {
       try { fs.rmSync(legacyGlobalSkillDir, { recursive: true, force: true }); } catch {}
@@ -368,12 +464,14 @@ export async function setupAgent(options = {}) {
       try { fs.rmSync(stalePluginMcpCache, { recursive: true, force: true }); } catch {}
     }
 
-    // Register sidecar
     const targetSidecarDir = path.join(sidecarsDir, 'scriptdeck');
     if (!fs.existsSync(targetSidecarDir)) fs.mkdirSync(targetSidecarDir, { recursive: true });
-    const entryScript = path.join(coreDir, 'src', 'index.js').replace(/\\/g, '/');
+    const entryScript = mode === 'staged'
+      ? (launcherPaths?.launchCorePath || path.join(scriptdeckHome, 'launch-core.mjs')).replace(/\\/g, '/')
+      : path.join(effectiveCoreDir, 'src', 'index.js').replace(/\\/g, '/');
+
     const sidecarConfig = {
-      command: 'node',
+      command: mode === 'staged' ? nodePath : 'node',
       args: [entryScript],
       restart_policy: 'always',
       display_name: 'ScriptDeck Daemon',
@@ -386,9 +484,13 @@ export async function setupAgent(options = {}) {
     log(`   ⚠️ Antigravity plugin configuration error: ${err.message}`);
   }
 
-  // 3. Register MCP server across Antigravity and all installed AI Agent platforms
+  // Register MCP server across Antigravity and installed AI Agent platforms
   log('\n3. Registering MCP server across AI Agent platforms...');
-  const paths = getAgentConfigPaths();
+  const paths = getAgentConfigPaths({
+    homeDir: home,
+    appDataDir: options.appDataDir,
+    platform: options.platform
+  });
 
   if (registerMcpInConfig(paths.antigravityMcp, 'scriptdeck', mcpServerConfig)) {
     log(`   ✅ Antigravity MCP registered at: ${paths.antigravityMcp}`);
@@ -423,7 +525,7 @@ export async function setupAgent(options = {}) {
     log('   ℹ️ OpenAI Codex skipped (not installed).');
   }
 
-  // 4. Install universal SKILL.md across detected agent skill directories
+  // Install universal SKILL.md across detected agent skill directories
   log('\n4. Installing universal ScriptDeck Agent Skill...');
   const skillTargets = [
     { label: 'Gemini CLI', dir: path.join(home, '.gemini') },
@@ -438,10 +540,68 @@ export async function setupAgent(options = {}) {
     }
   }
 
+  return { mode, launcherPaths, mcpServerConfig };
+}
+
+/**
+ * Executes full agent-first setup across CLI, Antigravity, and AI assistants.
+ */
+export async function setupAgent(options = {}) {
+  const silent = Boolean(options.silent);
+  const log = (...args) => { if (!silent) console.log(...args); };
+  const argv = options.argv || process.argv.slice(2);
+  parseSetupArgs(argv);
+
+  const home = options.homeDir || os.homedir();
+  const rootDir = options.stagedRoot || options.rootDir || monorepoRoot;
+  const scriptdeckHome = getScriptDeckHome({ homeDir: home, scriptdeckHome: options.scriptdeckHome });
+  const mode = options.mode || (options.stagedRoot
+    ? 'staged'
+    : getInstallMode({ fromDir: rootDir, homeDir: home, scriptdeckHome, ignoreEnv: Boolean(options.ignoreEnv) }));
+
+  log('===========================================================');
+  log('   🚀 ScriptDeck Universal Agent-First Platform Setup      ');
+  log('===========================================================\n');
+
+  // 1. CLI global PATH linkage
+  if (mode === 'staged') {
+    const version = options.version || getRuntimeVersion({ fromDir: rootDir, ignoreEnv: true });
+    writeCurrentManifest(version, { homeDir: home, scriptdeckHome });
+    const launchers = ensureStagedLaunchers({
+      homeDir: home,
+      scriptdeckHome,
+      nodePath: options.nodePath || process.execPath
+    });
+    log(`1. ✅ Staged runtime v${version} launchers ready at ${launcherPathsLabel(launcherPathsOrBin(launchers))}`);
+  } else if (!options.skipNpmLink) {
+    try {
+      log('1. Linking `scriptdeck` CLI into global PATH...');
+      execSync('npm link', { cwd: path.join(rootDir, 'apps', 'cli'), stdio: 'pipe' });
+      log('   ✅ `scriptdeck` CLI is globally linked and executable.');
+    } catch (err) {
+      log(`   ⚠️ Could not link CLI globally: ${err.message}`);
+    }
+  }
+
+  // 2-4. Antigravity plugin, sidecar, MCP servers, and universal skills
+  await syncStagedIntegrations({
+    ...options,
+    mode,
+    stagedRoot: mode === 'staged' ? rootDir : undefined,
+    rootDir,
+    homeDir: home,
+    scriptdeckHome,
+    log
+  });
+
   // 5. Configure optional global AI agent rules (ask once on first interactive setup)
   log('\n5. Configuring global ScriptDeck agent rules...');
   await configureGlobalAgentRules({
     argv,
+    homeDir: home,
+    appDataDir: options.appDataDir,
+    platform: options.platform,
+    configPath: options.configPath,
     globalRule: options.globalRule,
     isTTY: options.isTTY,
     promptFn: options.promptFn,
@@ -450,41 +610,51 @@ export async function setupAgent(options = {}) {
   });
 
   // 6. Notify running Antigravity Language Server (if active)
-  try {
-    const daemonDir = path.join(home, '.gemini', 'antigravity', 'daemon');
-    if (fs.existsSync(daemonDir)) {
-      const hubFiles = fs.readdirSync(daemonDir).filter(f => f.startsWith('hub_') && f.endsWith('.json'));
-      for (const file of hubFiles) {
-        try {
-          const hub = JSON.parse(fs.readFileSync(path.join(daemonDir, file), 'utf8'));
-          if (hub.httpPort && hub.csrfToken) {
-            const req = http.request({
-              hostname: '127.0.0.1',
-              port: hub.httpPort,
-              path: '/exa.language_server_pb.LanguageServerService/ManageSidecar',
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Codeium-Csrf-Token': hub.csrfToken
-              },
-              timeout: 2000
-            });
-            req.on('error', () => {});
-            req.write(JSON.stringify({
-              sidecarId: 'scriptdeck',
-              action: 'SIDECAR_ACTION_ENABLE',
-              allProjects: true
-            }));
-            req.end();
-          }
-        } catch {}
+  if (!options.skipSidecarNotify) {
+    try {
+      const daemonDir = path.join(home, '.gemini', 'antigravity', 'daemon');
+      if (fs.existsSync(daemonDir)) {
+        const hubFiles = fs.readdirSync(daemonDir).filter(f => f.startsWith('hub_') && f.endsWith('.json'));
+        for (const file of hubFiles) {
+          try {
+            const hub = JSON.parse(fs.readFileSync(path.join(daemonDir, file), 'utf8'));
+            if (hub.httpPort && hub.csrfToken) {
+              const req = http.request({
+                hostname: '127.0.0.1',
+                port: hub.httpPort,
+                path: '/exa.language_server_pb.LanguageServerService/ManageSidecar',
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Codeium-Csrf-Token': hub.csrfToken
+                },
+                timeout: 2000
+              });
+              req.on('error', () => {});
+              req.write(JSON.stringify({
+                sidecarId: 'scriptdeck',
+                action: 'SIDECAR_ACTION_ENABLE',
+                allProjects: true
+              }));
+              req.end();
+            }
+          } catch {}
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   log('\n🎉 Setup complete! Antigravity and all detected AI agents now have ScriptDeck MCP & Skills.');
   log('   Manage rules anytime via `scriptdeck rules enable|disable [--global]`.\n');
   return true;
+}
+
+function launcherPathsOrBin(launchers) {
+  return launchers?.binDir || '';
+}
+
+function launcherPathsLabel(binDir) {
+  return binDir || '~/.scriptdeck/bin';
 }
 
 // Run directly if invoked from CLI

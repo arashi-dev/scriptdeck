@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { fileURLToPath } from 'url';
+import { getInstallMode, getRuntimeVersion } from '@scriptdeck/shared';
 import { PackageWatcher } from './package-watcher.js';
 import { ProcessManager } from './process-manager.js';
 import { NotificationService } from './notification-service.js';
@@ -54,6 +55,13 @@ async function main() {
   const actualPort = await server.start();
   console.log(`[scriptdeck] IPC server listening on http://127.0.0.1:${actualPort} (configured: ${configuredPort})`);
 
+  // Non-blocking background update check (uses 6h TTL cache; never blocks startup)
+  server.refreshUpdateStatus({ refresh: false }).catch(() => {});
+  const updateTimer = setInterval(() => {
+    server.refreshUpdateStatus({ refresh: false }).catch(() => {});
+  }, 6 * 60 * 60 * 1000);
+  if (typeof updateTimer.unref === 'function') updateTimer.unref();
+
   // Persist active port and PID for CLI discovery
   try {
     const sidecarStateDir = path.join(os.homedir(), '.gemini', 'config', 'sidecars', 'scriptdeck');
@@ -71,6 +79,7 @@ async function main() {
   const candidateBundlePaths = [
     process.env.AGY_UI_BUNDLE_PATH,
     path.join(__dirname, '..', '..', 'antigravity', 'dist', 'ui-bundle.js'),
+    path.join(__dirname, '..', '..', 'antigravity-plugin', 'dist', 'ui-bundle.js'),
     path.join(__dirname, '..', '..', 'antigravity', 'injector', 'ui-bundle.js'),
     path.join(__dirname, '..', 'injector', 'ui-bundle.js')
   ].filter(Boolean);
@@ -83,10 +92,14 @@ async function main() {
         return;
       }
       const bundleContent = fs.readFileSync(bundlePath, 'utf8');
-      console.log('[scriptdeck] Injecting UI bundle into Antigravity renderer...');
-      // Pass actual port to the injected client
+      const runtimeVersion = getRuntimeVersion({ fromDir: __dirname });
+      const runtimeInstallMode = getInstallMode({ fromDir: __dirname });
+      console.log(`[scriptdeck] Injecting UI bundle v${runtimeVersion} (${runtimeInstallMode}) into Antigravity renderer...`);
+      // Pass actual port and version metadata to the injected client
       const bootstrapCode = `
         window.__AGY_SCRIPTS_PORT__ = ${actualPort};
+        window.__SCRIPTDECK_VERSION__ = ${JSON.stringify(runtimeVersion)};
+        window.__SCRIPTDECK_INSTALL_MODE__ = ${JSON.stringify(runtimeInstallMode)};
         ${bundleContent}
       `;
       await cdpBridge.injectScript(bootstrapCode);
@@ -138,6 +151,7 @@ async function main() {
   // Graceful shutdown
   const shutdown = async () => {
     console.log('\n[scriptdeck] Shutting down daemon...');
+    clearInterval(updateTimer);
     if (bundleReloadTimer) clearTimeout(bundleReloadTimer);
     if (bundleWatcher) {
       try { bundleWatcher.close(); } catch {}

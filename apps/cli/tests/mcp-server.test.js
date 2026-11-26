@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { EventEmitter } from 'events';
+import { runCli } from '../src/cli.js';
 import {
   McpServer,
   stripAnsi,
@@ -327,4 +331,32 @@ test('mcp-server: handleRunScript recognizes ProcessManager failed and needs_int
   assert.strictEqual(promptRes.ok, false);
   assert.strictEqual(promptRes.status, 'needs_interaction');
   assert.strictEqual(promptRes.prompt, 'Continue? [y/N]');
+});
+
+test('mcp-server: runCli suppresses update notice when invoking mcp even when update is cached', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-mcp-quiet-'));
+  const scriptdeckHome = path.join(tmpRoot, '.scriptdeck');
+  fs.mkdirSync(path.join(scriptdeckHome, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(scriptdeckHome, 'state', 'update-check.json'), JSON.stringify({
+    checkedAt: Date.now(),
+    latestVersion: '9.9.9'
+  }), 'utf8');
+
+  let stderrBuf = '';
+  let stdoutBuf = '';
+  const origLog = console.log;
+  console.log = (msg) => { stdoutBuf += msg + '\n'; };
+
+  try {
+    await runCli(['mcp', '--help'], {}, {
+      homeDir: tmpRoot,
+      scriptdeckHome,
+      stderr: { write: (s) => { stderrBuf += s; } }
+    });
+    assert.strictEqual(stderrBuf, '');
+    assert.ok(stdoutBuf.includes('Usage: scriptdeck mcp'));
+  } finally {
+    console.log = origLog;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

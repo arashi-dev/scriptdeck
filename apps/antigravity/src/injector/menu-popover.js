@@ -1,5 +1,6 @@
 import { isActiveScriptStatus } from '@scriptdeck/shared';
 import { loadFavorites, toggleFavorite, sortScriptsWithFavorites } from './favorites.js';
+import { renderUpdateBannerHtml, syncUpdateBannerElement } from './update-banner.js';
 
 export function computePopoverPlacement(anchorRect, viewportWidth, viewportHeight, popoverWidth = 330) {
   const vWidth = typeof viewportWidth === 'number' ? viewportWidth : (typeof window !== 'undefined' ? window.innerWidth : 1024);
@@ -214,6 +215,9 @@ export function renderPopover(popoverEl, options) {
     onToggleFavorite,
     onSearchChange,
     onSelectionChange,
+    onUpdateAction,
+    updateBannerState = null,
+    globalActiveCount = null,
     onClose,
     storage = null
   } = options || {};
@@ -239,6 +243,7 @@ export function renderPopover(popoverEl, options) {
     : sortedScripts;
 
   const activeCount = (scripts || []).filter((s) => isActiveScriptStatus(s.status)).length;
+  const effectiveActiveCount = typeof globalActiveCount === 'number' ? globalActiveCount : activeCount;
   const distinctRunners = new Set((scripts || []).map((s) => s.runner).filter(Boolean));
   const showRunnerPill = distinctRunners.size > 1;
 
@@ -258,6 +263,9 @@ export function renderPopover(popoverEl, options) {
 
     const listEl = popoverEl.querySelector?.('.agy-script-list');
     const prevScroll = listEl ? listEl.scrollTop : 0;
+    const bannerHtml = updateBannerState
+      ? renderUpdateBannerHtml({ ...updateBannerState, activeCount: effectiveActiveCount })
+      : '';
 
     popoverEl.innerHTML = `
       <div class="agy-popover-header">
@@ -271,6 +279,7 @@ export function renderPopover(popoverEl, options) {
           <button class="agy-btn-action" id="agy-btn-popover-refresh" title="Refresh scripts">↻</button>
         </div>
       </div>
+      ${bannerHtml}
       <div class="agy-script-list">${itemsHtml}</div>
     `;
 
@@ -326,6 +335,7 @@ export function renderPopover(popoverEl, options) {
           <button class="agy-btn-action" id="agy-btn-popover-refresh" title="Refresh scripts">↻</button>
         </div>
       </div>
+      <div class="agy-update-slot" id="agy-popover-update-slot"></div>
       <div class="agy-search-wrap">
         <input class="agy-search-input" type="text" placeholder="Filter scripts... (↑↓ Enter Esc)" aria-label="Filter scripts" />
       </div>
@@ -344,6 +354,13 @@ export function renderPopover(popoverEl, options) {
     popoverEl.addEventListener('click', (e) => {
       const ctx = popoverEl.__currentOptions__;
       if (!ctx) return;
+
+      const updBtn = e.target.closest?.('[data-update-action]');
+      if (updBtn) {
+        e.stopPropagation();
+        ctx.onUpdateAction?.(updBtn.getAttribute('data-update-action'));
+        return;
+      }
 
       if (e.target.closest?.('#agy-btn-popover-refresh')) {
         e.stopPropagation();
@@ -467,6 +484,11 @@ export function renderPopover(popoverEl, options) {
     stopAllBtn.style.display = activeCount > 0 ? 'inline-flex' : 'none';
     stopAllBtn.textContent = `Stop All (${activeCount})`;
   }
+
+  syncUpdateBannerElement(popoverEl.querySelector('#agy-popover-update-slot'), {
+    ...(updateBannerState || {}),
+    activeCount: effectiveActiveCount
+  });
 
   const searchInput = popoverEl.querySelector('.agy-search-input');
   if (searchInput) {
