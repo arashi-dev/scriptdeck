@@ -11,11 +11,14 @@ test('normalizeProjectKey: normalizes paths, URLs, and labels', () => {
   assert.strictEqual(normalizeProjectKey('   '), '__default__');
   assert.strictEqual(normalizeProjectKey('Frontend-App'), 'frontend-app');
 
-  const normalizedPath = normalizeProjectKey('E:\\Arash\\Dev\\Project');
-  assert.strictEqual(normalizedPath, path.normalize('e:/arash/dev/project').toLowerCase());
+  const normalizedPath = normalizeProjectKey('E:\\Arash\\Dev\\Project\\');
+  assert.strictEqual(normalizedPath, 'e:/arash/dev/project');
+
+  const fromForwardPath = normalizeProjectKey('E:/Arash/Dev/Project');
+  assert.strictEqual(fromForwardPath, 'e:/arash/dev/project');
 
   const fromFileUri = normalizeProjectKey('file:///E:/Arash/Dev/Project');
-  assert.strictEqual(fromFileUri, path.normalize('e:/arash/dev/project').toLowerCase());
+  assert.strictEqual(fromFileUri, 'e:/arash/dev/project');
 });
 
 test('FavoritesStore: saves and loads favorites from disk atomically', () => {
@@ -102,6 +105,26 @@ test('FavoritesStore: handles missing or corrupted file gracefully', () => {
     const parsed = JSON.parse(fs.readFileSync(testFile, 'utf8'));
     assert.strictEqual(parsed.version, 1);
     assert.deepStrictEqual(parsed.projects['proj'], ['lint']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FavoritesStore: normalizes legacy backslash keys on load', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fav-legacy-'));
+  const testFile = path.join(tmpDir, 'favorites.json');
+
+  try {
+    fs.writeFileSync(testFile, JSON.stringify({
+      version: 1,
+      projects: {
+        'e:\\arash\\dev\\legacy-app': ['dev', 'test']
+      }
+    }), 'utf8');
+
+    const store = new FavoritesStore(testFile);
+    assert.strictEqual(store.isFavorite('dev', null, 'E:/Arash/Dev/Legacy-App'), true);
+    assert.strictEqual(store.isFavorite('test', null, 'e:\\arash\\dev\\legacy-app'), true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

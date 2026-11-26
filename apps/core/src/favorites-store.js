@@ -1,30 +1,9 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { normalizeProjectKey } from '@scriptdeck/shared';
 
-/**
- * Normalizes disk paths and project keys to ensure consistent cross-platform lookup.
- */
-export function normalizeProjectKey(uriOrPath) {
-  if (!uriOrPath || typeof uriOrPath !== 'string') return '__default__';
-  let clean = uriOrPath.trim();
-  if (!clean) return '__default__';
-
-  if (clean.startsWith('file:///')) {
-    clean = decodeURIComponent(clean.replace(/^file:\/\/\/?/, ''));
-  }
-
-  // If it's a directory or path
-  if (clean.includes('/') || clean.includes('\\')) {
-    clean = path.normalize(clean);
-    if (/^[a-zA-Z]:[/\\]/.test(clean)) {
-      clean = clean[0].toLowerCase() + clean.slice(1);
-    }
-    return clean.toLowerCase();
-  }
-
-  return clean.toLowerCase();
-}
+export { normalizeProjectKey };
 
 /**
  * Resolves the persistent storage directory for favorites.json.
@@ -65,12 +44,17 @@ export class FavoritesStore {
       }
 
       if (fs.existsSync(targetFile)) {
-        const raw = fs.readFileSync(this.filePath, 'utf8');
+        const raw = fs.readFileSync(targetFile, 'utf8');
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed.projects === 'object' && parsed.projects !== null) {
           for (const [projKey, scripts] of Object.entries(parsed.projects)) {
             if (Array.isArray(scripts)) {
-              this.data.set(normalizeProjectKey(projKey), new Set(scripts.filter(s => typeof s === 'string')));
+              const normalizedKey = normalizeProjectKey(projKey);
+              const existingSet = this.data.get(normalizedKey) || new Set();
+              for (const s of scripts) {
+                if (typeof s === 'string') existingSet.add(s);
+              }
+              this.data.set(normalizedKey, existingSet);
             }
           }
         }

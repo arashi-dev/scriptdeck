@@ -102,11 +102,16 @@ test('package-watcher: proactively watches known multi-project directories and C
   try {
     watcher.startWatching();
     watcher.watchProjects([primaryDir, rustDir]);
+    await new Promise((r) => setTimeout(r, 100));
 
     const changedPromise = new Promise((resolve) => {
-      watcher.on('change', (_updated, _old, dir) => {
-        resolve(dir);
-      });
+      const onChange = (_updated, _old, dir) => {
+        if (path.basename(dir) === 'rust-app') {
+          watcher.off('change', onChange);
+          resolve(dir);
+        }
+      };
+      watcher.on('change', onChange);
     });
 
     fs.writeFileSync(path.join(rustDir, 'Cargo.toml'), '[package]\nname = "rust-app"\nversion = "0.2.0"\n');

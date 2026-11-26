@@ -26,13 +26,13 @@ export function canonicalizeDiskPath(uriOrPath) {
 
   clean = path.normalize(clean);
 
-  if (process.platform === 'win32') {
+  if (process.platform === 'win32' || process.platform === 'darwin') {
     if (fs.existsSync(clean)) {
       try {
         return fs.realpathSync.native(clean);
       } catch {}
     }
-    if (/^[a-zA-Z]:/.test(clean)) {
+    if (process.platform === 'win32' && /^[a-zA-Z]:/.test(clean)) {
       clean = clean[0].toUpperCase() + clean.slice(1);
     }
   }
@@ -55,15 +55,16 @@ export class ProjectResolver {
     this.projectsJsonPath = path.join(this.geminiDir, 'projects.json');
     this.projectMap = new Map(); // normalized project label -> canonical directory path
     this.dirLabelsMap = new Map(); // normalized directory key -> Set of label strings
+    this.manualAliases = []; // [{ label, diskPath }] preserved across refresh()
     this.refresh();
   }
 
   _dirDedupKey(dir) {
     if (!dir) return '';
-    return process.platform === 'win32' ? dir.toLowerCase() : dir;
+    return (process.platform === 'win32' || process.platform === 'darwin') ? dir.toLowerCase() : dir;
   }
 
-  _addProjectAlias(label, diskPath) {
+  _registerAlias(label, diskPath) {
     if (!diskPath) return;
     const dedupKey = this._dirDedupKey(diskPath);
     if (!this.dirLabelsMap.has(dedupKey)) {
@@ -79,6 +80,18 @@ export class ProjectResolver {
       labelSet.add(trimmed);
       this.projectMap.set(trimmed.toLowerCase(), diskPath);
     }
+  }
+
+  _addProjectAlias(label, diskPath) {
+    const canonical = this.normalizeDiskPath(diskPath) || diskPath;
+    if (!canonical) return;
+    const exists = this.manualAliases.some(
+      (entry) => entry.label === label && this._dirDedupKey(entry.diskPath) === this._dirDedupKey(canonical)
+    );
+    if (!exists) {
+      this.manualAliases.push({ label, diskPath: canonical });
+    }
+    this._registerAlias(label, canonical);
   }
 
   /**
@@ -99,7 +112,7 @@ export class ProjectResolver {
     if (this.defaultCwd) {
       const baseName = path.basename(this.defaultCwd).toLowerCase();
       this.projectMap.set(baseName, this.defaultCwd);
-      this._addProjectAlias(path.basename(this.defaultCwd), this.defaultCwd);
+      this._registerAlias(path.basename(this.defaultCwd), this.defaultCwd);
     }
 
     // 2. Read ~/.gemini/projects.json
@@ -111,7 +124,7 @@ export class ProjectResolver {
           for (const [projPath, label] of Object.entries(data.projects)) {
             const diskPath = this.normalizeDiskPath(projPath);
             if (diskPath && fs.existsSync(diskPath)) {
-              this._addProjectAlias(label, diskPath);
+              this._registerAlias(label, diskPath);
               const folderName = path.basename(diskPath).toLowerCase().trim();
               if (!this.projectMap.has(folderName)) {
                 this.projectMap.set(folderName, diskPath);
@@ -148,22 +161,27 @@ export class ProjectResolver {
 
             if (diskPath && fs.existsSync(diskPath)) {
               if (data.name) {
-                this._addProjectAlias(data.name, diskPath);
+                this._registerAlias(data.name, diskPath);
               }
               if (data.id) {
-                this._addProjectAlias(data.id, diskPath);
+                this._registerAlias(data.id, diskPath);
               }
               const folderName = path.basename(diskPath).toLowerCase().trim();
               if (!this.projectMap.has(folderName)) {
                 this.projectMap.set(folderName, diskPath);
               }
-              this._addProjectAlias(null, diskPath);
+              this._registerAlias(null, diskPath);
             }
           } catch {}
         }
       } catch (err) {
         console.warn('[project-resolver] Error scanning config/projects:', err.message);
       }
+    }
+
+    // 4. Re-apply manually registered aliases
+    for (const entry of this.manualAliases) {
+      this._registerAlias(entry.label, entry.diskPath);
     }
 
     return this.projectMap;

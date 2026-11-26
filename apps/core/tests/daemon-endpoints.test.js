@@ -114,14 +114,18 @@ test('ScriptRunnerServer: exposes /api/update/status, SYNC updateInfo, and POST 
     // 1. WebSocket SYNC contains updateInfo and version
     const events = [];
     const ws = new WebSocket(`ws://127.0.0.1:${port}/api/stream`);
-    await new Promise((resolve) => {
-      ws.on('open', resolve);
-    });
     ws.on('message', (msg) => {
       try { events.push(JSON.parse(msg.toString())); } catch {}
     });
+    await new Promise((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
 
-    await new Promise(r => setTimeout(r, 50));
+    for (let i = 0; i < 40; i++) {
+      if (events.some(e => e.type === 'sync')) break;
+      await new Promise(r => setTimeout(r, 25));
+    }
     const syncEvt = events.find(e => e.type === 'sync');
     assert.ok(syncEvt);
     assert.ok(syncEvt.version);

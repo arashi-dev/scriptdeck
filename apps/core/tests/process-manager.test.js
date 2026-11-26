@@ -247,10 +247,11 @@ test('ProcessManager: spawns child processes with canonical cwd when given lower
   fs.mkdirSync(mixedDir);
   fs.writeFileSync(printCwdScript, 'console.log("CWD:" + process.cwd());\n');
 
-  const expectedCwd = process.platform === 'win32'
+  const isCaseInsensitiveOs = process.platform === 'win32' || process.platform === 'darwin';
+  const expectedCwd = isCaseInsensitiveOs
     ? fs.realpathSync.native(mixedDir)
     : path.normalize(mixedDir);
-  const inputDir = process.platform === 'win32' ? expectedCwd.toLowerCase() : expectedCwd;
+  const inputDir = isCaseInsensitiveOs ? expectedCwd.toLowerCase() : expectedCwd;
   const stripTerminalNoise = (s) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07/g, '').replace(/\r/g, '');
 
   try {

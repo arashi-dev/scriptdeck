@@ -150,8 +150,11 @@ test('canonicalizeDiskPath & ProjectResolver: restores canonical casing and pars
       assert.equal(matching.length, 1);
     } else {
       const fileUri = pathToFileURL(mixedDir).href;
-      assert.equal(canonicalizeDiskPath(fileUri), path.normalize(mixedDir));
-      assert.equal(resolver.resolveProject(fileUri), path.normalize(mixedDir));
+      const expectedNonWin = process.platform === 'darwin'
+        ? fs.realpathSync.native(mixedDir)
+        : path.normalize(mixedDir);
+      assert.equal(canonicalizeDiskPath(fileUri), expectedNonWin);
+      assert.equal(resolver.resolveProject(fileUri), expectedNonWin);
       assert.equal(canonicalizeDiskPath('file:///tmp/scriptdeck-nonexistent'), '/tmp/scriptdeck-nonexistent');
     }
   } finally {
@@ -169,10 +172,18 @@ test('ProjectResolver.resolveProjectMeta: returns canonical dir and all alias la
     const canonical = resolver.normalizeDiskPath(projDir);
     resolver._addProjectAlias('Cool Display Name', canonical);
 
-    const byPath = resolver.resolveProjectMeta(canonical.toLowerCase());
+    const pathQuery = (process.platform === 'win32' || process.platform === 'darwin')
+      ? canonical.toLowerCase()
+      : canonical;
+    const byPath = resolver.resolveProjectMeta(pathQuery);
     assert.equal(byPath.dir, canonical);
     assert.ok(byPath.labels.includes('MyCoolRepo'));
     assert.ok(byPath.labels.includes('Cool Display Name'));
+
+    resolver.refresh();
+    const afterRefresh = resolver.resolveProjectMeta(canonical.toLowerCase());
+    assert.equal(afterRefresh.dir, canonical);
+    assert.ok(afterRefresh.labels.includes('Cool Display Name'));
 
     const byLabel = resolver.resolveProjectMeta('Cool Display Name');
     assert.equal(byLabel.dir, canonical);
