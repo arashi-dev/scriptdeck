@@ -400,6 +400,8 @@ export class ProcessManager extends EventEmitter {
       const child = spawn(execCmd.command, execCmd.args, {
         cwd: workingDir,
         shell: true,
+        detached: process.platform !== 'win32',
+        windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: {
           ...process.env,
@@ -592,10 +594,19 @@ export class ProcessManager extends EventEmitter {
 
     state.status = 'stopped';
     const pid = state.pid;
+    const isPty = Boolean(state.ptyProcess);
+    const childRef = isPty ? null : state.childProcess;
     if (state.ptyProcess) {
       try { state.ptyProcess.kill(); } catch {}
       state.ptyProcess = null;
     }
+
+    const destroyChildPipes = () => {
+      if (!childRef) return;
+      try { childRef.stdin?.destroy(); } catch {}
+      try { childRef.stdout?.destroy(); } catch {}
+      try { childRef.stderr?.destroy(); } catch {}
+    };
 
     return new Promise((resolve) => {
       if (process.platform === 'win32') {
@@ -603,21 +614,40 @@ export class ProcessManager extends EventEmitter {
         execFile('taskkill', ['/pid', String(pid), '/T', '/F'], (err) => {
           if (err) {
             try {
-              state.childProcess?.kill('SIGKILL');
+              (childRef || state.childProcess)?.kill('SIGKILL');
             } catch {}
           }
+          destroyChildPipes();
           resolve(true);
         });
       } else {
-        // POSIX termination
+        // POSIX process-group termination
         try {
           process.kill(-pid, 'SIGTERM');
         } catch {
           try {
-            state.childProcess?.kill('SIGTERM');
+            (childRef || state.childProcess)?.kill('SIGTERM');
           } catch {}
         }
-        resolve(true);
+
+        if (!childRef || childRef.exitCode !== null || childRef.signalCode !== null) {
+          destroyChildPipes();
+          resolve(true);
+          return;
+        }
+
+        const forceTimer = setTimeout(() => {
+          try { process.kill(-pid, 'SIGKILL'); } catch {}
+          destroyChildPipes();
+          resolve(true);
+        }, 300);
+        forceTimer.unref();
+
+        childRef.once('close', () => {
+          clearTimeout(forceTimer);
+          destroyChildPipes();
+          resolve(true);
+        });
       }
     });
   }
