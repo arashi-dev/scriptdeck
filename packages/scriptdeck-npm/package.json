@@ -1,6 +1,6 @@
 {
   "name": "scriptdeck",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "Plug-and-play installer and CLI launcher for ScriptDeck — universal script & task runner across terminal CLI, Antigravity IDE, and AI agents.",
   "type": "module",
   "main": "./src/index.js",
