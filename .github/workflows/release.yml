@@ -242,8 +242,11 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
+
+      - name: Ensure npm >= 11.5.1 for Trusted Publishing
+        run: npm install -g npm@latest
 
       - name: Publish thin `scriptdeck` wrapper if not already published
         env:
@@ -255,9 +258,10 @@ jobs:
             exit 0
           fi
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN secret is not set. Attempting npm Trusted Publishing (OIDC)..."
+            echo "NPM_TOKEN secret is not set. Using npm Trusted Publishing (OIDC)..."
+            unset NPM_CONFIG_USERCONFIG
             npm publish ./packages/scriptdeck-npm --access public --provenance || {
-              echo "Skipping npm publish: configure NPM_TOKEN secret or npm OIDC Trusted Publisher for arashi-dev/scriptdeck."
+              echo "Skipping npm publish: configure npm OIDC Trusted Publisher for arashi-dev/scriptdeck (workflow: release.yml) or NPM_TOKEN secret."
               exit 1
             }
           else
