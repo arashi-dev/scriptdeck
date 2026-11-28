@@ -13,6 +13,8 @@ import {
   copyDirRecursive,
   parseSetupArgs,
   configureGlobalAgentRules,
+  registerHookInSettings,
+  unregisterHookInSettings,
   setupAgent
 } from '../../../scripts/setup-agent.js';
 import { DaemonClient } from '../src/daemon-client.js';
@@ -422,6 +424,105 @@ test('installer: uninstallScriptDeck removes sidecar/plugin/staged runtime and p
     const cursorCfg = JSON.parse(fs.readFileSync(path.join(homeDir, '.cursor', 'mcp.json'), 'utf8'));
     assert.strictEqual(cursorCfg.mcpServers.scriptdeck, undefined);
     assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('installer: setupAgent wires cli-path.json and Gemini/Claude hooks idempotently while uninstall preserves third-party hooks', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-hooks-install-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const scriptdeckHome = path.join(homeDir, '.scriptdeck');
+  const geminiSettings = path.join(homeDir, '.gemini', 'settings.json');
+  const claudeDir = path.join(homeDir, '.claude');
+  const claudeSettings = path.join(claudeDir, 'settings.json');
+
+  try {
+    fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+    fs.mkdirSync(claudeDir, { recursive: true });
+
+    // Seed pre-existing rtk and codebase-memory-mcp hooks
+    fs.writeFileSync(geminiSettings, JSON.stringify({
+      hooks: {
+        BeforeTool: [
+          { matcher: 'run_shell_command', hooks: [{ type: 'command', command: 'rtk-hook-gemini.sh' }] }
+        ],
+        SessionStart: [
+          { matcher: 'startup', hooks: [{ type: 'command', command: 'cbm-session' }] }
+        ]
+      }
+    }, null, 2), 'utf8');
+
+    fs.writeFileSync(claudeSettings, JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [{ type: 'command', command: 'rtk hook claude' }] },
+          { matcher: 'Grep|Glob', hooks: [{ type: 'command', command: 'cbm-code-discovery-gate.cmd' }] }
+        ]
+      }
+    }, null, 2), 'utf8');
+
+    const opts = {
+      mode: 'dev',
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      isTTY: false,
+      skipNpmLink: true,
+      skipSidecarNotify: true,
+      silent: true
+    };
+
+    // Run setupAgent twice to verify idempotency
+    await setupAgent(opts);
+    await setupAgent(opts);
+
+    // 1. Plugin directory contains rules/AGENTS.md, hooks.json, hooks/pre-tool-use.mjs, and hooks/cli-path.json
+    const pluginRoot = path.join(homeDir, '.gemini', 'config', 'plugins', 'scriptdeck');
+    assert.strictEqual(fs.existsSync(path.join(pluginRoot, 'rules', 'AGENTS.md')), true);
+    assert.strictEqual(fs.existsSync(path.join(pluginRoot, 'hooks.json')), true);
+    assert.strictEqual(fs.existsSync(path.join(pluginRoot, 'hooks', 'pre-tool-use.mjs')), true);
+    const cliPathJson = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'hooks', 'cli-path.json'), 'utf8'));
+    assert.ok(cliPathJson.cliEntry.endsWith('scriptdeck.js'));
+
+    // 2. Gemini CLI settings.json has rtk + 1 scriptdeck BeforeTool hook and intact SessionStart
+    const geminiParsed = JSON.parse(fs.readFileSync(geminiSettings, 'utf8'));
+    assert.strictEqual(geminiParsed.hooks.BeforeTool.length, 2);
+    assert.strictEqual(geminiParsed.hooks.SessionStart.length, 1);
+
+    // 3. Claude Code settings.json has rtk + cbm + 1 scriptdeck PreToolUse hook
+    const claudeParsed = JSON.parse(fs.readFileSync(claudeSettings, 'utf8'));
+    assert.strictEqual(claudeParsed.hooks.PreToolUse.length, 3);
+
+    // 4. Uninstall cleans only ScriptDeck hooks, keeping rtk & cbm intact
+    await uninstallScriptDeck({
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      purge: false,
+      skipDaemonStop: true,
+      skipSidecarNotify: true,
+      silent: true
+    });
+
+    const geminiAfter = JSON.parse(fs.readFileSync(geminiSettings, 'utf8'));
+    assert.strictEqual(geminiAfter.hooks.BeforeTool.length, 1);
+    assert.strictEqual(geminiAfter.hooks.BeforeTool[0].hooks[0].command, 'rtk-hook-gemini.sh');
+
+    const claudeAfter = JSON.parse(fs.readFileSync(claudeSettings, 'utf8'));
+    assert.strictEqual(claudeAfter.hooks.PreToolUse.length, 2);
+    assert.ok(claudeAfter.hooks.PreToolUse.every(e => !JSON.stringify(e).includes('scriptdeck')));
+
+    // Direct helper test on missing dir returns false safely
+    assert.strictEqual(
+      registerHookInSettings(path.join(tmpRoot, 'nonexistent', 'settings.json'), {
+        eventName: 'BeforeTool', matcher: 'run_shell_command', command: 'scriptdeck hook gemini'
+      }),
+      false
+    );
+    assert.strictEqual(unregisterHookInSettings(path.join(tmpRoot, 'nonexistent', 'settings.json'), 'BeforeTool'), false);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

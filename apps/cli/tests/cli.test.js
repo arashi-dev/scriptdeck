@@ -398,3 +398,64 @@ test('cli: run handles alreadyRunning detached and attached reattach with log ta
     server.close();
   }
 });
+
+test('cli: enforce toggles hookEnforcement config and hook routes antigravity/gemini/claude payloads', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-cli-hook-'));
+  const homeDir = path.join(tmpDir, 'home');
+  const repoDir = path.join(tmpDir, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({
+    name: 'demo',
+    scripts: { dev: 'vite dev', test: 'vitest run' }
+  }), 'utf8');
+
+  let capturedLog = '';
+  const originalLog = console.log;
+  console.log = (msg) => { capturedLog += msg + '\n'; };
+
+  try {
+    // 1. Default status is effectiveEnabled=true (null stored)
+    await runCli(['enforce', 'status', '--json'], null, { homeDir, suppressUpdateNotice: true });
+    const s0 = JSON.parse(capturedLog);
+    assert.strictEqual(s0.hookEnforcement, null);
+    assert.strictEqual(s0.effectiveEnabled, true);
+
+    // 2. Disable enforcement
+    capturedLog = '';
+    await runCli(['enforce', 'disable', '--json'], null, { homeDir, suppressUpdateNotice: true });
+    const s1 = JSON.parse(capturedLog);
+    assert.strictEqual(s1.hookEnforcement, false);
+    assert.strictEqual(s1.effectiveEnabled, false);
+
+    // 3. Hook allows while disabled
+    let hookOut = '';
+    await runCli(['hook', 'antigravity'], null, {
+      homeDir,
+      env: {},
+      suppressUpdateNotice: true,
+      readStdin: () => JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'pnpm dev', IsDaemon: true } }, cwd: repoDir }),
+      writeStdout: (s) => { hookOut += s; }
+    });
+    assert.deepStrictEqual(JSON.parse(hookOut), { decision: 'allow' });
+
+    // 4. Re-enable and deny via --client claude
+    capturedLog = '';
+    await runCli(['enforce', 'enable', '--json'], null, { homeDir, suppressUpdateNotice: true });
+    assert.strictEqual(JSON.parse(capturedLog).effectiveEnabled, true);
+
+    hookOut = '';
+    await runCli(['hook', '--client', 'claude'], null, {
+      homeDir,
+      env: {},
+      suppressUpdateNotice: true,
+      readStdin: () => JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'pnpm test' }, cwd: repoDir }),
+      writeStdout: (s) => { hookOut += s; }
+    });
+    const claudeRes = JSON.parse(hookOut);
+    assert.strictEqual(claudeRes.hookSpecificOutput.permissionDecision, 'deny');
+    assert.ok(claudeRes.hookSpecificOutput.permissionDecisionReason.includes('"test"'));
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

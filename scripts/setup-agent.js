@@ -88,6 +88,7 @@ export function getAgentConfigPaths(options = {}) {
       ? path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')
       : path.join(home, '.config', 'Claude', 'claude_desktop_config.json'),
     claudeCode: path.join(home, '.claude.json'),
+    claudeCodeSettings: path.join(home, '.claude', 'settings.json'),
     cursor: path.join(home, '.cursor', 'mcp.json'),
     codexToml: path.join(home, '.codex', 'config.toml'),
     antigravityConfig: path.join(home, '.gemini', 'config')
@@ -160,6 +161,91 @@ export function unregisterMcpInConfig(configPath, serverName = 'scriptdeck') {
     if (!config?.mcpServers || !(serverName in config.mcpServers)) return false;
     delete config.mcpServers[serverName];
     fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isScriptDeckHookEntry(entry) {
+  if (!entry || !Array.isArray(entry.hooks)) return false;
+  return entry.hooks.some((h) => {
+    const cmd = typeof h?.command === 'string' ? h.command.toLowerCase() : '';
+    return cmd.includes('scriptdeck') && /\bhook\b/.test(cmd);
+  });
+}
+
+export function buildHookCommand(mcpServerConfig, clientName) {
+  const quoteArg = (val) => `"${String(val).replace(/"/g, '\\"')}"`;
+  return `${quoteArg(mcpServerConfig.command)} ${quoteArg(mcpServerConfig.args[0])} hook ${clientName}`;
+}
+
+/**
+ * Non-destructively registers or updates a ScriptDeck PreToolUse/BeforeTool hook entry
+ * inside Gemini CLI or Claude Code settings.json.
+ */
+export function registerHookInSettings(settingsPath, { eventName, matcher, command, timeout }) {
+  if (!settingsPath) return false;
+  try {
+    const parentDir = path.dirname(settingsPath);
+    if (!fs.existsSync(parentDir)) return false;
+
+    let settings = {};
+    if (fs.existsSync(settingsPath)) {
+      try {
+        settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) || {};
+      } catch {
+        settings = {};
+      }
+    }
+
+    if (!settings.hooks || typeof settings.hooks !== 'object') {
+      settings.hooks = {};
+    }
+    const existingList = Array.isArray(settings.hooks[eventName]) ? settings.hooks[eventName] : [];
+    const newEntry = {
+      matcher,
+      hooks: [
+        {
+          type: 'command',
+          command,
+          ...(timeout !== undefined ? { timeout } : {})
+        }
+      ]
+    };
+
+    const filtered = existingList.filter(entry => !isScriptDeckHookEntry(entry));
+    filtered.push(newEntry);
+    settings.hooks[eventName] = filtered;
+
+    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+    return true;
+  } catch (err) {
+    console.warn(`[scriptdeck setup] Could not update hook in ${settingsPath}: ${err.message}`);
+    return false;
+  }
+}
+
+/**
+ * Safely removes only ScriptDeck-managed hook entries from settings.json, preserving all other hooks.
+ */
+export function unregisterHookInSettings(settingsPath, eventName) {
+  if (!settingsPath || !fs.existsSync(settingsPath)) return false;
+  try {
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    if (!settings?.hooks || !Array.isArray(settings.hooks[eventName])) return false;
+
+    const beforeLen = settings.hooks[eventName].length;
+    const remaining = settings.hooks[eventName].filter(entry => !isScriptDeckHookEntry(entry));
+    if (remaining.length === beforeLen) return false;
+
+    if (remaining.length === 0) {
+      delete settings.hooks[eventName];
+    } else {
+      settings.hooks[eventName] = remaining;
+    }
+
+    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
     return true;
   } catch {
     return false;
@@ -452,6 +538,15 @@ export async function syncStagedIntegrations(options = {}) {
           try { fs.rmSync(stalePath, { recursive: true, force: true }); } catch {}
         }
       }
+      const pluginHooksDir = path.join(targetPluginDir, 'hooks');
+      if (!fs.existsSync(pluginHooksDir)) {
+        fs.mkdirSync(pluginHooksDir, { recursive: true });
+      }
+      fs.writeFileSync(
+        path.join(pluginHooksDir, 'cli-path.json'),
+        JSON.stringify({ cliEntry: mcpServerConfig.args[0] }, null, 2),
+        'utf8'
+      );
       log('2. ✅ Antigravity plugin installed at ~/.gemini/config/plugins/scriptdeck');
     }
 
@@ -499,6 +594,14 @@ export async function syncStagedIntegrations(options = {}) {
   if (fs.existsSync(paths.geminiCliSettings) && registerMcpInConfig(paths.geminiCliSettings, 'scriptdeck', mcpServerConfig)) {
     log(`   ✅ Gemini CLI MCP registered at: ${paths.geminiCliSettings}`);
   }
+  if (fs.existsSync(paths.geminiCliSettings) && registerHookInSettings(paths.geminiCliSettings, {
+    eventName: 'BeforeTool',
+    matcher: 'run_shell_command',
+    command: buildHookCommand(mcpServerConfig, 'gemini'),
+    timeout: 5000
+  })) {
+    log(`   ✅ Gemini CLI BeforeTool hook registered at: ${paths.geminiCliSettings}`);
+  }
 
   if (paths.claudeDesktop && registerMcpInConfig(paths.claudeDesktop, 'scriptdeck', mcpServerConfig)) {
     log(`   ✅ Claude Desktop MCP registered at: ${paths.claudeDesktop}`);
@@ -511,6 +614,14 @@ export async function syncStagedIntegrations(options = {}) {
     log(`   ✅ Claude Code MCP registered at: ${paths.claudeCode}`);
   } else {
     log('   ℹ️ Claude Code skipped (not installed).');
+  }
+  if ((fs.existsSync(paths.claudeCodeSettings) || fs.existsSync(claudeDir)) && registerHookInSettings(paths.claudeCodeSettings, {
+    eventName: 'PreToolUse',
+    matcher: 'Bash',
+    command: buildHookCommand(mcpServerConfig, 'claude'),
+    timeout: 5
+  })) {
+    log(`   ✅ Claude Code PreToolUse hook registered at: ${paths.claudeCodeSettings}`);
   }
 
   if (paths.cursor && registerMcpInConfig(paths.cursor, 'scriptdeck', mcpServerConfig)) {

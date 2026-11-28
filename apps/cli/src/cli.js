@@ -6,7 +6,8 @@ import { DaemonClient } from './daemon-client.js';
 import { formatLsTable, formatPsTable } from './formatter.js';
 import { getWsStreamUrl, getRuntimeVersion } from '@scriptdeck/shared';
 import { runMcpServer } from './mcp-server.js';
-import { applyRules } from './agent-rules.js';
+import { applyRules, readAgentRulesConfig, writeHookEnforcementConfig } from './agent-rules.js';
+import { runHookCommand } from './hook.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -49,6 +50,8 @@ const RESERVED_COMMANDS = new Set([
   'daemon',
   'mcp',
   'rules',
+  'hook',
+  'enforce',
   'setup',
   'update', 'upgrade',
   'uninstall',
@@ -58,6 +61,7 @@ const RESERVED_COMMANDS = new Set([
 
 const NOTICE_SUPPRESSED_COMMANDS = new Set([
   'mcp',
+  'hook',
   'update', 'upgrade',
   'uninstall',
   'setup',
@@ -166,6 +170,12 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
     case 'rules':
       await handleRules(filteredArgv.slice(1), resolvedProject, explicitProjectFlag, runtimeOptions);
       break;
+    case 'hook':
+      await handleHook(filteredArgv.slice(1), runtimeOptions);
+      break;
+    case 'enforce':
+      await handleEnforce(filteredArgv.slice(1), runtimeOptions);
+      break;
     case 'setup':
       await handleSetup(filteredArgv.slice(1), runtimeOptions);
       break;
@@ -198,6 +208,8 @@ Commands:
   daemon [status|stop]     Inspect or manage the background daemon
   mcp                      Start Model Context Protocol (MCP) server over stdio
   rules [enable|disable|status] Manage AI agent rules globally or per project
+  enforce [enable|disable|status] Toggle strict PreToolUse hook enforcement globally
+  hook <client>            Evaluate PreToolUse/BeforeTool hook payload from stdin
   setup                    Configure Antigravity plugin, MCP servers, skills, and rules
   update [--check]         Check for updates or upgrade staged ScriptDeck runtime
   uninstall [--purge]      Remove ScriptDeck plugin, sidecar, and staged runtime
@@ -464,6 +476,118 @@ async function handleRules(args, resolvedProject, explicitProjectFlag, runtimeOp
     return;
   }
   console.log(formatRuleReport(report));
+}
+
+async function handleHook(args, runtimeOptions = {}) {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`
+Usage: scriptdeck hook [antigravity|gemini|claude] [options]
+
+Evaluate a shell tool hook payload from stdin and print the client decision JSON.
+
+Options:
+  --client <name>          Hook wire format: antigravity (default), gemini, or claude
+  -h, --help               Show this help message
+`);
+    return;
+  }
+
+  let client = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--client' && i + 1 < args.length) {
+      client = args[++i];
+    } else if (a.startsWith('--client=')) {
+      client = a.slice(9);
+    } else if (!a.startsWith('-') && client === null) {
+      client = a;
+    } else if (a.startsWith('-')) {
+      throw new Error(`Unknown option for 'hook': ${a}`);
+    }
+  }
+
+  const normalized = (client || 'antigravity').toLowerCase();
+  if (!['antigravity', 'gemini', 'claude'].includes(normalized)) {
+    throw new Error(`Unknown hook client '${client}'. Use antigravity, gemini, or claude.`);
+  }
+
+  await runHookCommand({
+    client: normalized,
+    homeDir: runtimeOptions.homeDir,
+    configPath: runtimeOptions.configPath,
+    env: runtimeOptions.env,
+    readStdin: runtimeOptions.readStdin,
+    writeStdout: runtimeOptions.writeStdout,
+    coreProviders: runtimeOptions.coreProviders
+  });
+}
+
+async function handleEnforce(args, runtimeOptions = {}) {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`
+Usage: scriptdeck enforce <enable|disable|status> [options]
+
+Toggle or inspect global strict hook enforcement (~/.scriptdeck/config.json).
+
+Subcommands:
+  enable                   Enable strict manifest-aware PreToolUse/BeforeTool hook blocking
+  disable                  Disable strict hook blocking (fail-open allow)
+  status                   Show current hook enforcement setting (default)
+
+Options:
+  --json                   Output machine-readable JSON
+  -h, --help               Show this help message
+`);
+    return;
+  }
+
+  let isJson = false;
+  let subcommand = null;
+  for (const a of args) {
+    if (a === '--json') {
+      isJson = true;
+    } else if (!a.startsWith('-') && subcommand === null) {
+      subcommand = a.toLowerCase();
+    } else if (a.startsWith('-')) {
+      throw new Error(`Unknown option for 'enforce': ${a}`);
+    }
+  }
+
+  const action = subcommand || 'status';
+  if (!['enable', 'disable', 'status'].includes(action)) {
+    throw new Error(`Unknown enforce subcommand '${subcommand}'. Use enable, disable, or status.`);
+  }
+
+  const cfgOpts = {
+    homeDir: runtimeOptions.homeDir,
+    configPath: runtimeOptions.configPath
+  };
+
+  let state;
+  if (action === 'enable') {
+    state = writeHookEnforcementConfig(true, cfgOpts);
+  } else if (action === 'disable') {
+    state = writeHookEnforcementConfig(false, cfgOpts);
+  } else {
+    state = readAgentRulesConfig(cfgOpts);
+  }
+
+  const effectiveEnabled = state.hookEnforcement !== false;
+  const result = {
+    action,
+    hookEnforcement: state.hookEnforcement,
+    effectiveEnabled,
+    configPath: state.configPath
+  };
+
+  if (isJson) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  const label = state.hookEnforcement === null ? 'default (enabled)' : String(state.hookEnforcement);
+  console.log(`ScriptDeck hook enforcement (${action}): hookEnforcement=${label} [effective=${effectiveEnabled ? 'enabled' : 'disabled'}]`);
+  console.log(`  Config: ${state.configPath}`);
 }
 
 async function handleMcp(client, args) {

@@ -13,6 +13,7 @@ import {
   inspectRuleFile,
   readAgentRulesConfig,
   writeAgentRulesConfig,
+  writeHookEnforcementConfig,
   getGlobalRuleTargets,
   getProjectRuleTargets,
   applyRules
@@ -39,6 +40,7 @@ test('agent-rules: rule block contains required guidance and stays compact', () 
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('detach: false'));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('sub-package'));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('raw shell'));
+  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('infra-runner'));
   assert.ok(Buffer.byteLength(SCRIPTDECK_RULE_BLOCK, 'utf8') < 2000);
 });
 
@@ -225,12 +227,20 @@ test('agent-rules: config persistence preserves existing keys in ~/.scriptdeck/c
 
     const initial = readAgentRulesConfig({ homeDir });
     assert.strictEqual(initial.globalRulesEnabled, null);
+    assert.strictEqual(initial.hookEnforcement, null);
 
     writeAgentRulesConfig(false, { homeDir });
+    writeHookEnforcementConfig(true, { homeDir });
     const reloaded = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     assert.strictEqual(reloaded.customKey, 'keep');
     assert.strictEqual(reloaded.globalRulesEnabled, false);
+    assert.strictEqual(reloaded.hookEnforcement, true);
     assert.ok(typeof reloaded.updatedAt === 'string');
+
+    writeHookEnforcementConfig(false, { homeDir });
+    const afterHookDisable = readAgentRulesConfig({ homeDir });
+    assert.strictEqual(afterHookDisable.globalRulesEnabled, false);
+    assert.strictEqual(afterHookDisable.hookEnforcement, false);
   });
 });
 

@@ -54,6 +54,36 @@ function writeCleanPackageJson(srcPkgPath, destPkgPath) {
   fs.writeFileSync(destPkgPath, JSON.stringify(pkg, null, 2), 'utf8');
 }
 
+/**
+ * Copies Antigravity plugin runtime files, skills, rules, and hooks into a staged directory.
+ */
+export function stageAntigravityPluginFiles(srcAgyDir, destAgyDir) {
+  fs.mkdirSync(destAgyDir, { recursive: true });
+  writeCleanPackageJson(
+    path.join(srcAgyDir, 'package.json'),
+    path.join(destAgyDir, 'package.json')
+  );
+  fs.copyFileSync(path.join(srcAgyDir, 'plugin.json'), path.join(destAgyDir, 'plugin.json'));
+
+  const hooksJsonSrc = path.join(srcAgyDir, 'hooks.json');
+  if (fs.existsSync(hooksJsonSrc)) {
+    fs.copyFileSync(hooksJsonSrc, path.join(destAgyDir, 'hooks.json'));
+  }
+
+  for (const dirName of ['assets', 'skills', 'rules', 'hooks']) {
+    const srcSub = path.join(srcAgyDir, dirName);
+    if (fs.existsSync(srcSub)) {
+      fs.cpSync(srcSub, path.join(destAgyDir, dirName), { recursive: true });
+    }
+  }
+
+  const uiBundlePath = path.join(srcAgyDir, 'dist', 'ui-bundle.js');
+  if (fs.existsSync(uiBundlePath)) {
+    fs.mkdirSync(path.join(destAgyDir, 'dist'), { recursive: true });
+    fs.copyFileSync(uiBundlePath, path.join(destAgyDir, 'dist', 'ui-bundle.js'));
+  }
+}
+
 function resolveDepDir(depName) {
   const candidates = [
     path.join(monorepoRoot, 'apps', 'core', 'node_modules', depName),
@@ -203,16 +233,7 @@ export async function packageRelease(rawOptions = {}) {
     );
 
     const agyDest = path.join(stageDir, 'apps', 'antigravity');
-    fs.mkdirSync(agyDest, { recursive: true });
-    writeCleanPackageJson(
-      path.join(monorepoRoot, 'apps', 'antigravity', 'package.json'),
-      path.join(agyDest, 'package.json')
-    );
-    fs.copyFileSync(path.join(monorepoRoot, 'apps', 'antigravity', 'plugin.json'), path.join(agyDest, 'plugin.json'));
-    fs.cpSync(path.join(monorepoRoot, 'apps', 'antigravity', 'assets'), path.join(agyDest, 'assets'), { recursive: true });
-    fs.cpSync(path.join(monorepoRoot, 'apps', 'antigravity', 'skills'), path.join(agyDest, 'skills'), { recursive: true });
-    fs.mkdirSync(path.join(agyDest, 'dist'), { recursive: true });
-    fs.copyFileSync(uiBundlePath, path.join(agyDest, 'dist', 'ui-bundle.js'));
+    stageAntigravityPluginFiles(path.join(monorepoRoot, 'apps', 'antigravity'), agyDest);
 
     fs.mkdirSync(path.join(stageDir, 'scripts'), { recursive: true });
     fs.copyFileSync(path.join(monorepoRoot, 'scripts', 'setup-agent.js'), path.join(stageDir, 'scripts', 'setup-agent.js'));
@@ -257,6 +278,15 @@ export async function packageRelease(rawOptions = {}) {
         ['--input-type=module', '-e', `await import(${JSON.stringify(coreServerUrl)}); await import(${JSON.stringify(coreUpdaterUrl)});`],
         { cwd: smokeDir, stdio: 'pipe' }
       );
+      for (const relRequired of [
+        path.join('apps', 'antigravity', 'rules', 'AGENTS.md'),
+        path.join('apps', 'antigravity', 'hooks.json'),
+        path.join('apps', 'antigravity', 'hooks', 'pre-tool-use.mjs')
+      ]) {
+        if (!fs.existsSync(path.join(smokeDir, relRequired))) {
+          throw new Error(`Smoke check failed: missing ${relRequired} in staged archive`);
+        }
+      }
       console.log(`[package-release] Smoke check passed outside monorepo: ${cliOut}`);
     }
 

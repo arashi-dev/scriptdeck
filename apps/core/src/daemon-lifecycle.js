@@ -148,8 +148,8 @@ export function stopRemoteDaemon(port, timeoutMs = 2000) {
 }
 
 export async function acquireDaemonLock(lockPath, {
-  timeoutMs = 10000,
-  staleMs = 10000,
+  timeoutMs = 30000,
+  staleMs = 30000,
   pollMs = 40,
   pid = process.pid,
   isPidAliveFn = isPidAlive,
@@ -238,7 +238,7 @@ export async function ensureSingletonDaemon({
   stopFn = stopRemoteDaemon,
   isPidAliveFn = isPidAlive,
   spawnFn = spawn,
-  timeoutMs = 10000,
+  timeoutMs = 30000,
   pollMs = 100
 } = {}) {
   const release = await acquireDaemonLock(paths.lockPath, { timeoutMs, isPidAliveFn });

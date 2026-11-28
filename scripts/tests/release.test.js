@@ -13,6 +13,7 @@ import {
   runRelease
 } from '../release.js';
 import { generateReleaseMetadata } from '../generate-manifest.js';
+import { stageAntigravityPluginFiles } from '../package-release.js';
 
 function git(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -138,5 +139,21 @@ test('generate-manifest: builds latest.json and SHA256SUMS.txt from platform arc
     assert.ok(fs.readFileSync(checksumsPath, 'utf8').includes('scriptdeck-v1.2.0-win32-x64.zip'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('package-release: stageAntigravityPluginFiles bundles rules, hooks.json, and hooks alongside skills and dist', () => {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-stage-agy-'));
+  try {
+    const srcAgy = path.resolve(import.meta.dirname, '../../apps/antigravity');
+    stageAntigravityPluginFiles(srcAgy, dest);
+
+    assert.strictEqual(fs.existsSync(path.join(dest, 'plugin.json')), true);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'rules', 'AGENTS.md')), true);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'hooks.json')), true);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'hooks', 'pre-tool-use.mjs')), true);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'skills', 'scriptdeck', 'SKILL.md')), true);
+  } finally {
+    fs.rmSync(dest, { recursive: true, force: true });
   }
 });

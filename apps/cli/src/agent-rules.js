@@ -15,8 +15,9 @@ export const SCRIPTDECK_RULE_BODY = [
   '- **Check first:** Call `scriptdeck_list_scripts` with `project: "<workspace-absolute-path>"` before starting a script; if already `running`, inspect `scriptdeck_get_logs` instead of spawning duplicates.',
   '- **Background servers (`dev`, `start`, `watch`, `serve`):** Use `scriptdeck_run_script` with `detach: true`.',
   '- **Builds, tests & checks (`build`, `test`, `lint`, `check`):** Use `scriptdeck_run_script` with `detach: false` when a matching package script exists.',
+  '- **No shell-only subagent bypass:** NEVER delegate dev servers or discoverable scripts to raw-shell subagents (e.g. `infra-runner`); call `scriptdeck_*` directly (or use `scriptdeck run` CLI if inside a subagent without MCP).',
   '- **Monorepos & sub-packages:** Pass a sub-package path (e.g., `<root>/apps/edge`) as `project` to discover and run workspace package scripts or forward custom `args` directly.',
-  '- **When to use raw shell instead:** Git, file inspection/edits, file-scoped tools (e.g., `biome check --write <files>`), and chained or ad-hoc commands not defined as package scripts.'
+  '- **When to use raw shell instead:** Git, file inspection/edits, file-scoped tools (e.g., `biome check --write <files>`), and ad-hoc commands not defined as package scripts.'
 ].join('\n');
 
 export const SCRIPTDECK_RULE_BLOCK = `${SCRIPTDECK_MARKER_START}\n${SCRIPTDECK_RULE_BODY}\n${SCRIPTDECK_MARKER_END}`;
@@ -231,29 +232,27 @@ export function getScriptDeckConfigPath(options = {}) {
 }
 
 /**
- * Reads persisted agent rules preference from ~/.scriptdeck/config.json.
+ * Reads persisted agent rules and hook enforcement preferences from ~/.scriptdeck/config.json.
  */
 export function readAgentRulesConfig(options = {}) {
   const cfgPath = getScriptDeckConfigPath(options);
   if (!fs.existsSync(cfgPath)) {
-    return { configPath: cfgPath, globalRulesEnabled: null, updatedAt: null };
+    return { configPath: cfgPath, globalRulesEnabled: null, hookEnforcement: null, updatedAt: null };
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) || {};
     return {
       configPath: cfgPath,
       globalRulesEnabled: typeof parsed.globalRulesEnabled === 'boolean' ? parsed.globalRulesEnabled : null,
+      hookEnforcement: typeof parsed.hookEnforcement === 'boolean' ? parsed.hookEnforcement : null,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null
     };
   } catch {
-    return { configPath: cfgPath, globalRulesEnabled: null, updatedAt: null };
+    return { configPath: cfgPath, globalRulesEnabled: null, hookEnforcement: null, updatedAt: null };
   }
 }
 
-/**
- * Non-destructively writes globalRulesEnabled to ~/.scriptdeck/config.json.
- */
-export function writeAgentRulesConfig(globalRulesEnabled, options = {}) {
+function updateScriptDeckConfig(mutator, options = {}) {
   const cfgPath = getScriptDeckConfigPath(options);
   let data = {};
   if (fs.existsSync(cfgPath)) {
@@ -265,17 +264,37 @@ export function writeAgentRulesConfig(globalRulesEnabled, options = {}) {
     } catch {}
   }
 
-  data.globalRulesEnabled = Boolean(globalRulesEnabled);
+  mutator(data);
   data.updatedAt = new Date().toISOString();
 
   if (!options.dryRun) {
     writeFileAtomic(cfgPath, `${JSON.stringify(data, null, 2)}\n`);
   }
+
   return {
     configPath: cfgPath,
-    globalRulesEnabled: data.globalRulesEnabled,
+    globalRulesEnabled: typeof data.globalRulesEnabled === 'boolean' ? data.globalRulesEnabled : null,
+    hookEnforcement: typeof data.hookEnforcement === 'boolean' ? data.hookEnforcement : null,
     updatedAt: data.updatedAt
   };
+}
+
+/**
+ * Non-destructively writes globalRulesEnabled to ~/.scriptdeck/config.json.
+ */
+export function writeAgentRulesConfig(globalRulesEnabled, options = {}) {
+  return updateScriptDeckConfig((data) => {
+    data.globalRulesEnabled = Boolean(globalRulesEnabled);
+  }, options);
+}
+
+/**
+ * Non-destructively writes hookEnforcement to ~/.scriptdeck/config.json.
+ */
+export function writeHookEnforcementConfig(hookEnforcement, options = {}) {
+  return updateScriptDeckConfig((data) => {
+    data.hookEnforcement = Boolean(hookEnforcement);
+  }, options);
 }
 
 function buildGlobalClientCatalog(options = {}) {

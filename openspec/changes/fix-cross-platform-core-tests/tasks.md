@@ -18,4 +18,4 @@
 ## 4. Workspace Verification
 
 - [x] 4.1 Fix `scripts/install.ps1` to use built-in .NET SHA-256 hashing and ZIP extraction instead of `Get-FileHash` / `Expand-Archive` so Windows PowerShell 5.1 succeeds when invoked from `pwsh` (`PSModulePath` isolation); verify `node --test scripts/tests/*.test.js` passes
-- [ ] 4.2 Run full monorepo build, lint, workspace tests (`pnpm run build && pnpm run lint && pnpm test`), and `node --test scripts/tests/*.test.js` locally, and verify all checks pass across `ubuntu-latest`, `macos-latest`, and `windows-latest` on GitHub Actions
+- [x] 4.2 Run full monorepo build, lint, workspace tests (`pnpm run build && pnpm run lint && pnpm test`), and `node --test scripts/tests/*.test.js` locally, and verify all checks pass across `ubuntu-latest`, `macos-latest`, and `windows-latest` on GitHub Actions

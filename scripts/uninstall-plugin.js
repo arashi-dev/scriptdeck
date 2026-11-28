@@ -144,28 +144,44 @@ export async function uninstallScriptDeck(options = {}) {
     }
   }
 
+  // 4b. Always remove ScriptDeck hook entries from Gemini CLI / Claude Code settings.json
+  // so uninstalled runtimes do not leave dangling command hooks behind.
+  let setupMod = null;
+  let agentPaths = null;
+  try {
+    setupMod = await import(pathToFileURL(path.join(__dirname, 'setup-agent.js')).href);
+    agentPaths = setupMod.getAgentConfigPaths({
+      homeDir,
+      appDataDir: options.appDataDir,
+      platform: options.platform
+    });
+    if (agentPaths.geminiCliSettings && setupMod.unregisterHookInSettings(agentPaths.geminiCliSettings, 'BeforeTool')) {
+      log(`✅ Removed BeforeTool hook from: ${agentPaths.geminiCliSettings}`);
+    }
+    if (agentPaths.claudeCodeSettings && setupMod.unregisterHookInSettings(agentPaths.claudeCodeSettings, 'PreToolUse')) {
+      log(`✅ Removed PreToolUse hook from: ${agentPaths.claudeCodeSettings}`);
+    }
+  } catch {}
+
   // 5. Optionally purge preferences, MCP entries, skills, and global rules
   if (purge) {
     try {
-      const setupMod = await import(pathToFileURL(path.join(__dirname, 'setup-agent.js')).href);
-      const paths = setupMod.getAgentConfigPaths({
-        homeDir,
-        appDataDir: options.appDataDir,
-        platform: options.platform
-      });
-      for (const cfgPath of [
-        paths.antigravityMcp,
-        paths.geminiCliSettings,
-        paths.claudeDesktop,
-        paths.claudeCode,
-        paths.cursor
-      ]) {
-        if (cfgPath && setupMod.unregisterMcpInConfig(cfgPath, 'scriptdeck')) {
-          log(`✅ Removed MCP registration from: ${cfgPath}`);
+      const paths = agentPaths;
+      if (setupMod && paths) {
+        for (const cfgPath of [
+          paths.antigravityMcp,
+          paths.geminiCliSettings,
+          paths.claudeDesktop,
+          paths.claudeCode,
+          paths.cursor
+        ]) {
+          if (cfgPath && setupMod.unregisterMcpInConfig(cfgPath, 'scriptdeck')) {
+            log(`✅ Removed MCP registration from: ${cfgPath}`);
+          }
         }
-      }
-      if (paths.codexToml && setupMod.unregisterMcpInCodexToml(paths.codexToml, 'scriptdeck')) {
-        log(`✅ Removed MCP registration from: ${paths.codexToml}`);
+        if (paths.codexToml && setupMod.unregisterMcpInCodexToml(paths.codexToml, 'scriptdeck')) {
+          log(`✅ Removed MCP registration from: ${paths.codexToml}`);
+        }
       }
 
       const skillRoots = [
