@@ -69,7 +69,18 @@ try {
 
   # 3. Verify SHA-256 checksum
   $ExpectedSha = ([string]$Asset.sha256).Trim().ToLowerInvariant()
-  $ActualSha = (Get-FileHash -Algorithm SHA256 -Path $ArchiveFile).Hash.ToLowerInvariant()
+  $Sha256 = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $Stream = [System.IO.File]::OpenRead($ArchiveFile)
+    try {
+      $HashBytes = $Sha256.ComputeHash($Stream)
+    } finally {
+      $Stream.Dispose()
+    }
+  } finally {
+    $Sha256.Dispose()
+  }
+  $ActualSha = ([BitConverter]::ToString($HashBytes) -replace '-', '').ToLowerInvariant()
   if ($ActualSha -ne $ExpectedSha) {
     Fail-Install "SHA-256 verification failed! Expected $ExpectedSha, got $ActualSha"
   }
@@ -82,7 +93,8 @@ try {
 
   New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
   if ($ArchiveExt -eq 'zip') {
-    Expand-Archive -LiteralPath $ArchiveFile -DestinationPath $StagingDir -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ArchiveFile, $StagingDir)
   } else {
     & tar -xzf $ArchiveFile -C $StagingDir
     if ($LASTEXITCODE -ne 0) {
