@@ -22,6 +22,7 @@ export function getDefaultStorageFilePath() {
  */
 export class FavoritesStore {
   constructor(filePath = null) {
+    this.isDefaultPath = !filePath;
     this.filePath = filePath || getDefaultStorageFilePath();
     this.data = new Map(); // normalized project key -> Set of script names
     this.load();
@@ -35,7 +36,7 @@ export class FavoritesStore {
     this.data.clear();
     try {
       let targetFile = this.filePath;
-      if (!fs.existsSync(targetFile)) {
+      if (this.isDefaultPath && !fs.existsSync(targetFile)) {
         const home = os.homedir();
         const legacyFile = path.join(home, '.gemini', 'antigravity', 'sidecar_data', 'antigravity-script-menu', 'data', 'favorites.json');
         if (fs.existsSync(legacyFile)) {

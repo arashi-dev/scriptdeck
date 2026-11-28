@@ -450,13 +450,14 @@ test('ScriptRunnerServer: resolves canonical dir and tracks status across file:/
   server.projectResolver.projectMap.set('target-app', server.projectResolver.normalizeDiskPath(targetDir));
 
   const port = await server.start();
-  const expectedDir = process.platform === 'win32'
+  const isCaseInsensitiveOs = process.platform === 'win32' || process.platform === 'darwin';
+  const expectedDir = isCaseInsensitiveOs
     ? fs.realpathSync.native(targetDir)
     : path.normalize(targetDir);
   const fileUri = process.platform === 'win32'
     ? `file:///${expectedDir.toLowerCase().replace(/\\/g, '/').replace(/^([a-z]):/i, (_, d) => `${d.toLowerCase()}%3A`)}`
     : pathToFileURL(expectedDir).href;
-  const variantPath = process.platform === 'win32' ? expectedDir.toLowerCase() : expectedDir;
+  const variantPath = isCaseInsensitiveOs ? expectedDir.toLowerCase() : expectedDir;
 
   try {
     // 1. Discover scripts via file:// URI and check canonical dir
