@@ -2,6 +2,18 @@
 
 All notable changes to ScriptDeck are documented in this file.
 
+## [1.1.0] - 2026-11-30
+
+### Features
+
+- feat(update): add two-phase consistent self-update with rule sync and -f confirmation (c682d9a)
+- feat: add YAML policy config, interactive TUI, MCP-only control plane, and global 9-client setup (2cd43cd)
+- feat(agent): add always-on plugin rules and manifest-aware enforcement hooks (7b88f3d)
+
+### Other Changes
+
+- ci(release): use npm stage publish for OIDC Trusted Publishing (cf6b4cb)
+
 ## [1.0.1] - 2026-11-28
 
 ### Features
