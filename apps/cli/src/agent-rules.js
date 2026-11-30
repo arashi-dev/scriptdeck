@@ -1,32 +1,36 @@
 import fs from 'fs';
 import path from 'path';
-import os from 'os';
 import crypto from 'crypto';
+import {
+  getGlobalConfigPath,
+  readGlobalConfig,
+  writeGlobalConfig
+} from '@scriptdeck/shared';
+import {
+  WINDSURF_GLOBAL_RULES_MAX_BYTES,
+  buildAgentCatalog,
+  parseAgentSelectionTokens
+} from './agent-catalog.js';
+
+export { WINDSURF_GLOBAL_RULES_MAX_BYTES };
 
 export const SCRIPTDECK_MARKER_START = '<!-- scriptdeck:start -->';
 export const SCRIPTDECK_MARKER_END = '<!-- scriptdeck:end -->';
-export const WINDSURF_GLOBAL_RULES_MAX_BYTES = 6000;
 
 export const SCRIPTDECK_RULE_BODY = [
   '# ScriptDeck (Package Scripts & Dev Servers)',
   '',
-  'ALWAYS prefer `scriptdeck` MCP tools (`scriptdeck_list_scripts`, `scriptdeck_run_script`, `scriptdeck_get_logs`, `scriptdeck_stop_script`) over `run_command` (`IsDaemon: true`) or raw shell when managing package scripts or dev servers — including during coding and browser verification.',
+  'ALWAYS prefer `scriptdeck` MCP tools (`scriptdeck_list_scripts`, `scriptdeck_run_script`, `scriptdeck_restart_script`, `scriptdeck_get_logs`, `scriptdeck_stop_script`) over `run_command` (`IsDaemon: true`) or raw shell when managing allowed package scripts or dev servers — including during coding and browser verification.',
   '',
-  '- **Check first:** Call `scriptdeck_list_scripts` with `project: "<workspace-absolute-path>"` before starting a script; if already `running`, inspect `scriptdeck_get_logs` instead of spawning duplicates.',
-  '- **Background servers (`dev`, `start`, `watch`, `serve`):** Use `scriptdeck_run_script` with `detach: true`.',
-  '- **Builds, tests & checks (`build`, `test`, `lint`, `check`):** Use `scriptdeck_run_script` with `detach: false` when a matching package script exists.',
-  '- **No shell-only subagent bypass:** NEVER delegate dev servers or discoverable scripts to raw-shell subagents (e.g. `infra-runner`); call `scriptdeck_*` directly (or use `scriptdeck run` CLI if inside a subagent without MCP).',
-  '- **Monorepos & sub-packages:** Pass a sub-package path (e.g., `<root>/apps/edge`) as `project` to discover and run workspace package scripts or forward custom `args` directly.',
-  '- **When to use raw shell instead:** Git, file inspection/edits, file-scoped tools (e.g., `biome check --write <files>`), and ad-hoc commands not defined as package scripts.'
+  '- **MCP only (no CLI):** Interact with ScriptDeck strictly through `scriptdeck_*` MCP tools; never run `scriptdeck` CLI commands as a fallback.',
+  '- **Check policy & status first:** Call `scriptdeck_list_scripts` with `project: "<workspace-absolute-path>"`. If `enabled: false`, use standard shell tools instead. If a script has `allowed: false`, do NOT run it via ScriptDeck or call `scriptdeck_set_config` autonomously. If already `running`, inspect `scriptdeck_get_logs` instead of spawning duplicates.',
+  '- **Config defaults & overrides:** `scriptdeck_run_script` inherits per-script `.scriptdeck.yaml` defaults (`detach`, `timeout_seconds`, `pty`, `args`); override `detach: true` for dev servers/watchers and `detach: false` for builds/tests when needed.',
+  '- **Monorepos & sub-packages:** Pass a sub-package path (e.g., `<root>/apps/edge`) as `project` to target workspace sub-package scripts directly.',
+  '- **When to use raw shell instead:** Git, file inspection/edits, file-scoped tools, ad-hoc non-manifest commands, and projects or scripts marked `enabled: false` / `allowed: false`.'
 ].join('\n');
 
 export const SCRIPTDECK_RULE_BLOCK = `${SCRIPTDECK_MARKER_START}\n${SCRIPTDECK_RULE_BODY}\n${SCRIPTDECK_MARKER_END}`;
-
-const PROJECT_TARGET_DEFINITIONS = [
-  { id: 'agents', filename: 'AGENTS.md', aliases: ['agents', 'agents.md'] },
-  { id: 'gemini', filename: 'GEMINI.md', aliases: ['gemini', 'gemini.md', 'antigravity'] },
-  { id: 'claude', filename: 'CLAUDE.md', aliases: ['claude', 'claude.md', 'claude-code'] }
-];
+const CURSOR_MDC_HEADER = '---\ndescription: ScriptDeck MCP usage rules\nalwaysApply: true\n---';
 
 function detectLineEnding(text) {
   return text.includes('\r\n') ? '\r\n' : '\n';
@@ -85,9 +89,7 @@ function buildSplicedRemoval(body, startIdx, endIdx, eol) {
   let before = body.slice(0, startIdx);
   let after = body.slice(endIdx);
 
-  // Strip trailing horizontal whitespace/newlines immediately before the block
   before = before.replace(/[ \t]*(\r?\n)*$/, '');
-  // Strip leading horizontal whitespace/newlines immediately after the block
   after = after.replace(/^[ \t]*(\r?\n)*/, '');
 
   if (!before && !after) {
@@ -111,6 +113,7 @@ export function upsertRuleBlock(filePath, options = {}) {
   const block = options.block || SCRIPTDECK_RULE_BLOCK;
   const maxBytes = typeof options.maxBytes === 'number' ? options.maxBytes : null;
   const dryRun = Boolean(options.dryRun);
+  const isMdc = options.format === 'mdc';
 
   const exists = fs.existsSync(filePath);
   const raw = exists ? fs.readFileSync(filePath, 'utf8') : '';
@@ -133,7 +136,9 @@ export function upsertRuleBlock(filePath, options = {}) {
   } else {
     const trimmedRight = body.replace(/[ \t\r\n]+$/, '');
     if (!trimmedRight) {
-      nextBody = `${normalizedBlock}${eol}`;
+      nextBody = isMdc
+        ? `${normalizeLineEndings(CURSOR_MDC_HEADER, eol)}${eol}${eol}${normalizedBlock}${eol}`
+        : `${normalizedBlock}${eol}`;
     } else {
       nextBody = `${trimmedRight}${eol}${eol}${normalizedBlock}${eol}`;
     }
@@ -162,7 +167,7 @@ export function upsertRuleBlock(filePath, options = {}) {
 
 /**
  * Strips the marker-delimited ScriptDeck rule block from filePath.
- * Deletes the file when deleteIfEmpty is true and no non-whitespace user content remains.
+ * Deletes the file when deleteIfEmpty is true and no non-whitespace content (or MDC header only) remains.
  */
 export function removeRuleBlock(filePath, options = {}) {
   const dryRun = Boolean(options.dryRun);
@@ -181,8 +186,10 @@ export function removeRuleBlock(filePath, options = {}) {
 
   const eol = detectLineEnding(body);
   const nextBody = buildSplicedRemoval(body, region.startIdx, region.endIdx, eol);
+  const normalizedRemaining = nextBody.replace(/\r?\n/g, '\n').trim();
+  const onlyMdcHeader = options.format === 'mdc' && normalizedRemaining === CURSOR_MDC_HEADER;
 
-  if (deleteIfEmpty && nextBody.trim().length === 0) {
+  if (deleteIfEmpty && (normalizedRemaining.length === 0 || onlyMdcHeader)) {
     if (!dryRun) {
       fs.unlinkSync(filePath);
     }
@@ -218,328 +225,150 @@ export function inspectRuleFile(filePath, clientDetected = true) {
 }
 
 /**
- * Resolves the user-global ScriptDeck preferences file (~/.scriptdeck/config.json).
+ * Resolves `~/.scriptdeck/config.yaml`.
  */
 export function getScriptDeckConfigPath(options = {}) {
-  if (options.configPath) {
-    return options.configPath;
-  }
-  if (process.env.SCRIPTDECK_CONFIG_DIR) {
-    return path.join(process.env.SCRIPTDECK_CONFIG_DIR, 'config.json');
-  }
-  const homeDir = options.homeDir || os.homedir();
-  return path.join(homeDir, '.scriptdeck', 'config.json');
+  return getGlobalConfigPath(options);
 }
 
 /**
- * Reads persisted agent rules and hook enforcement preferences from ~/.scriptdeck/config.json.
+ * Reads persisted global agent rules and installer preferences from `~/.scriptdeck/config.yaml`.
  */
 export function readAgentRulesConfig(options = {}) {
-  const cfgPath = getScriptDeckConfigPath(options);
-  if (!fs.existsSync(cfgPath)) {
-    return { configPath: cfgPath, globalRulesEnabled: null, hookEnforcement: null, updatedAt: null };
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) || {};
-    return {
-      configPath: cfgPath,
-      globalRulesEnabled: typeof parsed.globalRulesEnabled === 'boolean' ? parsed.globalRulesEnabled : null,
-      hookEnforcement: typeof parsed.hookEnforcement === 'boolean' ? parsed.hookEnforcement : null,
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null
-    };
-  } catch {
-    return { configPath: cfgPath, globalRulesEnabled: null, hookEnforcement: null, updatedAt: null };
-  }
-}
-
-function updateScriptDeckConfig(mutator, options = {}) {
-  const cfgPath = getScriptDeckConfigPath(options);
-  let data = {};
-  if (fs.existsSync(cfgPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        data = parsed;
-      }
-    } catch {}
-  }
-
-  mutator(data);
-  data.updatedAt = new Date().toISOString();
-
-  if (!options.dryRun) {
-    writeFileAtomic(cfgPath, `${JSON.stringify(data, null, 2)}\n`);
-  }
-
+  const res = readGlobalConfig(options);
+  const g = res.data?.global || {};
+  const d = res.data?.defaults || {};
   return {
-    configPath: cfgPath,
-    globalRulesEnabled: typeof data.globalRulesEnabled === 'boolean' ? data.globalRulesEnabled : null,
-    hookEnforcement: typeof data.hookEnforcement === 'boolean' ? data.hookEnforcement : null,
-    updatedAt: data.updatedAt
+    configPath: res.configPath,
+    globalRulesEnabled: typeof g.global_rules_enabled === 'boolean' ? g.global_rules_enabled : null,
+    selectedAgents: Array.isArray(g.selected_agents) ? g.selected_agents : null,
+    defaultAllowed: typeof d.allowed === 'boolean' ? d.allowed : true,
+    updatedAt: typeof g.updated_at === 'string' ? g.updated_at : null
   };
 }
 
 /**
- * Non-destructively writes globalRulesEnabled to ~/.scriptdeck/config.json.
+ * Non-destructively writes `global.global_rules_enabled` into `~/.scriptdeck/config.yaml`.
  */
 export function writeAgentRulesConfig(globalRulesEnabled, options = {}) {
-  return updateScriptDeckConfig((data) => {
-    data.globalRulesEnabled = Boolean(globalRulesEnabled);
+  const updated = writeGlobalConfig((_doc, helpers) => {
+    helpers.set(['global', 'global_rules_enabled'], Boolean(globalRulesEnabled));
   }, options);
+  const g = updated.data?.global || {};
+  const d = updated.data?.defaults || {};
+  return {
+    configPath: updated.configPath,
+    globalRulesEnabled: typeof g.global_rules_enabled === 'boolean' ? g.global_rules_enabled : null,
+    selectedAgents: Array.isArray(g.selected_agents) ? g.selected_agents : null,
+    defaultAllowed: typeof d.allowed === 'boolean' ? d.allowed : true,
+    updatedAt: typeof g.updated_at === 'string' ? g.updated_at : null
+  };
 }
 
 /**
- * Non-destructively writes hookEnforcement to ~/.scriptdeck/config.json.
+ * Writes installer-selected agents and `defaults.allowed` into `~/.scriptdeck/config.yaml`.
  */
-export function writeHookEnforcementConfig(hookEnforcement, options = {}) {
-  return updateScriptDeckConfig((data) => {
-    data.hookEnforcement = Boolean(hookEnforcement);
+export function writeGlobalInstallerPrefs({ selectedAgents, defaultAllowed, globalRulesEnabled }, options = {}) {
+  const updated = writeGlobalConfig((_doc, helpers) => {
+    if (Array.isArray(selectedAgents)) {
+      helpers.set(['global', 'selected_agents'], selectedAgents);
+    }
+    if (typeof defaultAllowed === 'boolean') {
+      helpers.set(['defaults', 'allowed'], defaultAllowed);
+    }
+    if (typeof globalRulesEnabled === 'boolean') {
+      helpers.set(['global', 'global_rules_enabled'], globalRulesEnabled);
+    }
   }, options);
-}
-
-function buildGlobalClientCatalog(options = {}) {
-  const homeDir = options.homeDir || os.homedir();
-  const platform = options.platform || process.platform;
-  const appDataDir =
-    options.appDataDir !== undefined
-      ? options.appDataDir
-      : (process.env.APPDATA || (platform === 'win32' ? path.join(homeDir, 'AppData', 'Roaming') : ''));
-
-  const zedDir = platform === 'win32' && appDataDir
-    ? path.join(appDataDir, 'Zed')
-    : path.join(homeDir, '.config', 'zed');
-
-  return [
-    {
-      id: 'gemini',
-      label: 'Antigravity / Gemini CLI',
-      aliases: ['gemini', 'antigravity', 'gemini-cli'],
-      detected: fs.existsSync(path.join(homeDir, '.gemini')),
-      path: path.join(homeDir, '.gemini', 'GEMINI.md'),
-      maxBytes: null
-    },
-    {
-      id: 'claude',
-      label: 'Claude Code',
-      aliases: ['claude', 'claude-code'],
-      detected:
-        fs.existsSync(path.join(homeDir, '.claude')) ||
-        fs.existsSync(path.join(homeDir, '.claude.json')),
-      path: path.join(homeDir, '.claude', 'CLAUDE.md'),
-      maxBytes: null
-    },
-    {
-      id: 'codex',
-      label: 'OpenAI Codex',
-      aliases: ['codex', 'openai-codex'],
-      detected: fs.existsSync(path.join(homeDir, '.codex')),
-      path: path.join(homeDir, '.codex', 'AGENTS.md'),
-      maxBytes: null
-    },
-    {
-      id: 'opencode',
-      label: 'OpenCode',
-      aliases: ['opencode'],
-      detected: fs.existsSync(path.join(homeDir, '.config', 'opencode')),
-      path: path.join(homeDir, '.config', 'opencode', 'AGENTS.md'),
-      maxBytes: null
-    },
-    {
-      id: 'windsurf',
-      label: 'Windsurf',
-      aliases: ['windsurf'],
-      detected: fs.existsSync(path.join(homeDir, '.codeium', 'windsurf')),
-      path: path.join(homeDir, '.codeium', 'windsurf', 'memories', 'global_rules.md'),
-      maxBytes: WINDSURF_GLOBAL_RULES_MAX_BYTES
-    },
-    {
-      id: 'zed',
-      label: 'Zed',
-      aliases: ['zed'],
-      detected: fs.existsSync(zedDir),
-      path: path.join(zedDir, 'AGENTS.md'),
-      maxBytes: null
-    }
-  ];
-}
-
-function parseTargetTokens(target, validDefs, allowAll = true) {
-  if (!target) return null;
-  const rawTokens = Array.isArray(target)
-    ? target
-    : String(target).split(',').map(t => t.trim()).filter(Boolean);
-
-  if (rawTokens.length === 0) return null;
-
-  const selectedIds = new Set();
-  const validNames = validDefs.map(d => d.id);
-
-  for (const token of rawTokens) {
-    const lower = token.toLowerCase();
-    if (allowAll && lower === 'all') {
-      for (const id of validNames) selectedIds.add(id);
-      continue;
-    }
-    const matched = validDefs.find(d => d.id === lower || d.aliases.includes(lower));
-    if (!matched) {
-      throw new Error(
-        `Unknown rule target '${token}'. Valid targets: ${validNames.join(', ')}${allowAll ? ', all' : ''}`
-      );
-    }
-    selectedIds.add(matched.id);
-  }
-
-  return selectedIds;
+  return {
+    configPath: updated.configPath,
+    data: updated.data
+  };
 }
 
 /**
- * Discovers user-global agent instruction file targets for installed AI clients.
+ * Discovers user-global rule targets for installed AI clients (deduplicating shared paths).
  */
 export function getGlobalRuleTargets(options = {}) {
-  const catalog = buildGlobalClientCatalog(options);
-  const selectedIds = parseTargetTokens(options.target, catalog);
-  const filtered = selectedIds ? catalog.filter(c => selectedIds.has(c.id)) : catalog;
+  const catalog = buildAgentCatalog(options).filter((c) => Boolean(c.rule));
+  const selectedIds = parseAgentSelectionTokens(options.target, catalog);
+  const filtered = selectedIds ? catalog.filter((c) => selectedIds.has(c.id)) : catalog;
 
-  if (options.includeUndetected) {
-    return filtered;
+  const deduped = [];
+  const seenPaths = new Set();
+  for (const client of filtered) {
+    if (!options.includeUndetected && !client.detected) continue;
+    const rulePathKey = path.resolve(client.rule.path).toLowerCase();
+    if (seenPaths.has(rulePathKey)) {
+      const existing = deduped.find((d) => path.resolve(d.path).toLowerCase() === rulePathKey);
+      if (existing && client.detected) existing.detected = true;
+      continue;
+    }
+    seenPaths.add(rulePathKey);
+    deduped.push({
+      id: client.id,
+      label: client.label,
+      detected: client.detected,
+      path: client.rule.path,
+      maxBytes: client.rule.maxBytes,
+      format: client.rule.format
+    });
   }
-  return filtered.filter(c => c.detected);
+  return deduped;
 }
 
 /**
- * Resolves project-level instruction file targets in projectDir.
- * Defaults to AGENTS.md on enable, and checks AGENTS.md/GEMINI.md/CLAUDE.md on disable.
- */
-export function getProjectRuleTargets(projectDir = process.cwd(), options = {}) {
-  const rootDir = path.resolve(projectDir);
-  const action = options.action || 'status';
-  const selectedIds = parseTargetTokens(options.target, PROJECT_TARGET_DEFINITIONS);
-
-  if (selectedIds) {
-    return PROJECT_TARGET_DEFINITIONS
-      .filter(def => selectedIds.has(def.id))
-      .map(def => ({
-        id: def.id,
-        label: def.filename,
-        path: path.join(rootDir, def.filename),
-        detected: true,
-        maxBytes: null
-      }));
-  }
-
-  if (action === 'enable') {
-    return [
-      {
-        id: 'agents',
-        label: 'AGENTS.md',
-        path: path.join(rootDir, 'AGENTS.md'),
-        detected: true,
-        maxBytes: null
-      }
-    ];
-  }
-
-  if (action === 'disable') {
-    return PROJECT_TARGET_DEFINITIONS.map(def => ({
-      id: def.id,
-      label: def.filename,
-      path: path.join(rootDir, def.filename),
-      detected: true,
-      maxBytes: null
-    }));
-  }
-
-  // Status: always include AGENTS.md, plus GEMINI.md/CLAUDE.md if they exist on disk
-  return PROJECT_TARGET_DEFINITIONS
-    .filter(def => def.id === 'agents' || fs.existsSync(path.join(rootDir, def.filename)))
-    .map(def => ({
-      id: def.id,
-      label: def.filename,
-      path: path.join(rootDir, def.filename),
-      detected: true,
-      maxBytes: null
-    }));
-}
-
-/**
- * Executes enable, disable, or status across global or project scope.
+ * Executes enable, disable, or status across global user rule targets.
  */
 export function applyRules(options = {}) {
-  const scope = options.scope === 'global' ? 'global' : 'project';
   const action = options.action || 'status';
   const dryRun = Boolean(options.dryRun);
-  const projectDir = options.projectDir || process.cwd();
+  const saved = readAgentRulesConfig(options);
+  const effectiveTarget = options.target ?? (Array.isArray(saved.selectedAgents) ? saved.selectedAgents : null);
 
-  if (scope === 'global') {
-    const allTargets = getGlobalRuleTargets({ ...options, includeUndetected: true });
-    const detectedTargets = allTargets.filter(t => t.detected);
+  const allTargets = getGlobalRuleTargets({
+    ...options,
+    target: effectiveTarget,
+    includeUndetected: true
+  });
+  const detectedTargets = allTargets.filter((t) => t.detected);
 
-    if (action === 'status') {
-      const config = readAgentRulesConfig(options);
-      return {
-        scope: 'global',
-        action: 'status',
-        globalRulesEnabled: config.globalRulesEnabled,
-        configPath: config.configPath,
-        targets: allTargets.map(t => ({
-          id: t.id,
-          label: t.label,
-          ...inspectRuleFile(t.path, t.detected)
-        }))
-      };
-    }
-
-    const enabled = action === 'enable';
-    const results = detectedTargets.map((t) => {
-      const res = enabled
-        ? upsertRuleBlock(t.path, { maxBytes: t.maxBytes, dryRun })
-        : removeRuleBlock(t.path, { dryRun, deleteIfEmpty: true });
-      return { id: t.id, label: t.label, ...res };
-    });
-
-    const persistConfig = options.persistConfig !== false;
-    let config = readAgentRulesConfig(options);
-    if (persistConfig && !dryRun) {
-      config = writeAgentRulesConfig(enabled, options);
-    }
-
-    return {
-      scope: 'global',
-      action,
-      dryRun,
-      globalRulesEnabled: dryRun ? enabled : config.globalRulesEnabled,
-      configPath: config.configPath,
-      results
-    };
-  }
-
-  const projectTargets = getProjectRuleTargets(projectDir, { target: options.target, action });
   if (action === 'status') {
     return {
-      scope: 'project',
+      scope: 'global',
       action: 'status',
-      projectDir: path.resolve(projectDir),
-      targets: projectTargets.map(t => ({
+      globalRulesEnabled: saved.globalRulesEnabled,
+      selectedAgents: saved.selectedAgents,
+      defaultAllowed: saved.defaultAllowed,
+      configPath: saved.configPath,
+      targets: allTargets.map((t) => ({
         id: t.id,
         label: t.label,
-        ...inspectRuleFile(t.path, true)
+        ...inspectRuleFile(t.path, t.detected)
       }))
     };
   }
 
   const enabled = action === 'enable';
-  const results = projectTargets.map((t) => {
+  const results = detectedTargets.map((t) => {
     const res = enabled
-      ? upsertRuleBlock(t.path, { maxBytes: t.maxBytes, dryRun })
-      : removeRuleBlock(t.path, { dryRun, deleteIfEmpty: true });
+      ? upsertRuleBlock(t.path, { maxBytes: t.maxBytes, format: t.format, dryRun })
+      : removeRuleBlock(t.path, { format: t.format, dryRun, deleteIfEmpty: true });
     return { id: t.id, label: t.label, ...res };
   });
 
+  const persistConfig = options.persistConfig !== false;
+  let config = saved;
+  if (persistConfig && !dryRun) {
+    config = writeAgentRulesConfig(enabled, options);
+  }
+
   return {
-    scope: 'project',
+    scope: 'global',
     action,
     dryRun,
-    projectDir: path.resolve(projectDir),
+    globalRulesEnabled: dryRun ? enabled : config.globalRulesEnabled,
+    configPath: config.configPath,
     results
   };
 }

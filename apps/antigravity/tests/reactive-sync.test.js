@@ -205,3 +205,36 @@ test('ScriptDeckState & AntigravityDaemonClient: syncs updateInfo and calls /api
   assert.strictEqual(calls[1].url, 'http://127.0.0.1:54321/api/update');
   assert.strictEqual(calls[1].method, 'POST');
 });
+
+test('ScriptDeckState & AntigravityDaemonClient: tracks project enabled state and sends forceManual on UI run/restart', async () => {
+  const state = new ScriptDeckState();
+  state.setProjectScripts('PolicyApp', {
+    dir: 'E:\\dev\\PolicyApp',
+    labels: ['PolicyApp'],
+    enabled: false,
+    hasConfigFile: true,
+    configPath: 'E:\\dev\\PolicyApp\\.scriptdeck.yaml',
+    defaults: { allowed: false },
+    packageManager: { name: 'pnpm' },
+    scripts: [{ name: 'nuke', status: 'idle', allowed: false }]
+  });
+
+  const cached = state.getCachedProjectScripts('PolicyApp');
+  assert.strictEqual(cached.enabled, false);
+  assert.strictEqual(cached.hasConfigFile, true);
+  assert.strictEqual(cached.defaults.allowed, false);
+
+  const bodies = [];
+  const client = new AntigravityDaemonClient({
+    getPort: () => 54321,
+    fetchImpl: async (url, init) => {
+      bodies.push({ url, body: init?.body ? JSON.parse(init.body) : null });
+      return { ok: true, json: async () => ({ status: 'running' }) };
+    }
+  });
+
+  await client.runScript('nuke', 'PolicyApp');
+  await client.restartScript('nuke', 'PolicyApp');
+  assert.strictEqual(bodies[0].body.forceManual, true);
+  assert.strictEqual(bodies[1].body.forceManual, true);
+});

@@ -242,12 +242,24 @@ export class DaemonClient {
     return this.request('POST', `/api/scripts/${encodeURIComponent(scriptName)}/stop`, {}, project ? { project } : {});
   }
 
+  async restartScript(scriptName, options = {}, project = null) {
+    return this.request('POST', `/api/scripts/${encodeURIComponent(scriptName)}/restart`, options, project ? { project } : {});
+  }
+
   async getLogs(scriptName, project = null) {
     return this.request('GET', `/api/scripts/${encodeURIComponent(scriptName)}/logs`, null, project ? { project } : {});
   }
 
   async sendInput(scriptName, input, project = null) {
     return this.request('POST', `/api/scripts/${encodeURIComponent(scriptName)}/input`, { input }, project ? { project } : {});
+  }
+
+  async getConfig(project = null) {
+    return this.request('GET', '/api/config', null, project ? { project } : {});
+  }
+
+  async setConfig(payload = {}, project = null) {
+    return this.request('POST', '/api/config', payload, project ? { project } : {});
   }
 
   async stopDaemon() {

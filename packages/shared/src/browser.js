@@ -18,6 +18,7 @@ export const SCRIPT_STATUS = {
 export const API_ROUTES = {
   HEALTH: '/api/health',
   SCRIPTS: '/api/scripts',
+  CONFIG: '/api/config',
   STREAM: '/api/stream',
   VIEW_STATE: '/api/view-state',
   FAVORITES: '/api/favorites',
@@ -35,6 +36,7 @@ export const WS_EVENT_TYPES = {
   INPUT_ECHO: 'input_echo',
   STATUS: 'status',
   SCRIPTS_CHANGED: 'scripts_changed',
+  CONFIG_CHANGED: 'config_changed',
   FAVORITES_CHANGED: 'favorites_changed',
   PROJECTS_CHANGED: 'projects_changed',
   SYNC: 'sync',
@@ -189,6 +191,12 @@ export function sortScriptsWithFavorites(scripts, favoritesSet = null) {
     : (favoritesSet ? new Set(favoritesSet) : null);
 
   return [...scripts].sort((a, b) => {
+    const aAllowed = a?.allowed !== false;
+    const bAllowed = b?.allowed !== false;
+    if (aAllowed !== bAllowed) {
+      return aAllowed ? -1 : 1;
+    }
+
     const aFav = favs ? favs.has(a.name) : Boolean(a.isFavorite);
     const bFav = favs ? favs.has(b.name) : Boolean(b.isFavorite);
     if (aFav !== bFav) {

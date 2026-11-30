@@ -388,3 +388,35 @@ test('menu-popover: search filtering and keyboard navigation actions work with o
   });
   assert.strictEqual(closed, true);
 });
+
+test('menu-popover: sorts disallowed scripts last with muted class/badge and shows disabled project indicator', () => {
+  const popoverEl = {
+    innerHTML: '',
+    querySelector() { return null; },
+    querySelectorAll() { return []; }
+  };
+
+  renderPopover(popoverEl, {
+    project: 'web',
+    packageManager: 'pnpm',
+    projectEnabled: false,
+    scripts: [
+      { name: 'nuke', command: 'rm -rf dist', status: 'idle', allowed: false, isFavorite: true },
+      { name: 'build', command: 'vite build', status: 'idle', allowed: true },
+      { name: 'dev', command: 'vite', status: 'running', allowed: true }
+    ]
+  });
+
+  // Disabled project badge and banner rendered
+  assert.ok(popoverEl.innerHTML.includes('agy-disabled-project-badge'));
+  assert.ok(popoverEl.innerHTML.includes('Disabled'));
+  assert.ok(popoverEl.innerHTML.includes('agy-project-disabled-banner'));
+
+  // Disallowed script gets muted row class, disallowed badge, and appears after allowed scripts
+  assert.ok(popoverEl.innerHTML.includes('agy-script-item disallowed'));
+  assert.ok(popoverEl.innerHTML.includes('agy-disallowed-badge'));
+  const devIdx = popoverEl.innerHTML.indexOf('data-script="dev"');
+  const buildIdx = popoverEl.innerHTML.indexOf('data-script="build"');
+  const nukeIdx = popoverEl.innerHTML.indexOf('data-script="nuke"');
+  assert.ok(devIdx < nukeIdx && buildIdx < nukeIdx, 'disallowed script must sort after allowed scripts');
+});

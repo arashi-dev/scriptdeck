@@ -132,13 +132,19 @@ export function formatLsTable(scripts) {
     return 'No scripts found in current directory.';
   }
 
-  const headers = ['SCRIPT', 'RUNNER', 'SOURCE', 'COMMAND'];
-  const rows = scripts.map(s => [
-    s.name,
-    s.runner || 'npm',
-    s.source || 'package.json',
-    s.command || s.rawCommand || '-'
-  ]);
+  const headers = ['SCRIPT', 'RUNNER', 'ALLOWED', 'SOURCE', 'COMMAND'];
+  const rows = scripts.map((s) => {
+    const allowedLabel = s.allowed === false
+      ? (s.allowedSource === 'explicit' ? 'no' : 'no (default)')
+      : (s.allowedSource === 'explicit' ? 'yes' : 'yes (default)');
+    return [
+      s.name,
+      s.runner || 'npm',
+      allowedLabel,
+      s.source || 'package.json',
+      s.command || s.rawCommand || '-'
+    ];
+  });
 
   return buildTable(headers, rows);
 }

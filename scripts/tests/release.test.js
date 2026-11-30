@@ -142,7 +142,7 @@ test('generate-manifest: builds latest.json and SHA256SUMS.txt from platform arc
   }
 });
 
-test('package-release: stageAntigravityPluginFiles bundles rules, hooks.json, and hooks alongside skills and dist', () => {
+test('package-release: stageAntigravityPluginFiles bundles rules, both skills, and dist without hooks', () => {
   const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-stage-agy-'));
   try {
     const srcAgy = path.resolve(import.meta.dirname, '../../apps/antigravity');
@@ -150,9 +150,10 @@ test('package-release: stageAntigravityPluginFiles bundles rules, hooks.json, an
 
     assert.strictEqual(fs.existsSync(path.join(dest, 'plugin.json')), true);
     assert.strictEqual(fs.existsSync(path.join(dest, 'rules', 'AGENTS.md')), true);
-    assert.strictEqual(fs.existsSync(path.join(dest, 'hooks.json')), true);
-    assert.strictEqual(fs.existsSync(path.join(dest, 'hooks', 'pre-tool-use.mjs')), true);
     assert.strictEqual(fs.existsSync(path.join(dest, 'skills', 'scriptdeck', 'SKILL.md')), true);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'skills', 'scriptdeck-setup', 'SKILL.md')), true);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'hooks.json')), false);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'hooks', 'pre-tool-use.mjs')), false);
   } finally {
     fs.rmSync(dest, { recursive: true, force: true });
   }

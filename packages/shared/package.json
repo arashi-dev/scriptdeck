@@ -15,5 +15,8 @@
     "test": "node --test tests/*.test.js",
     "lint": "node -e \"console.log('Lint shared passed')\"",
     "build": "node -e \"console.log('Build shared passed')\""
+  },
+  "dependencies": {
+    "yaml": "^2.7.1"
   }
 }

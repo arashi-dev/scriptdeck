@@ -169,3 +169,47 @@ test('update banner & sidebar pill: displays update indicator, 1-click button, a
   renderPopover(popEl, { scripts: [{ name: 'dev', status: 'idle' }], updateBannerState: state.getUpdateBannerState() });
   assert.ok(popEl.innerHTML.includes('data-update-action="trigger-update"'));
 });
+
+test('command-deck: places disallowed scripts last and renders disallowed and project-disabled badges', () => {
+  const state = new ScriptDeckState();
+  state.applySyncSnapshot({
+    projects: [
+      { label: 'alpha', dir: 'E:\\dev\\alpha', labels: ['alpha'] },
+      { label: 'beta', dir: 'E:\\dev\\beta', labels: ['beta'] }
+    ],
+    statuses: []
+  });
+
+  state.setProjectScripts('alpha', {
+    dir: 'E:\\dev\\alpha',
+    labels: ['alpha'],
+    enabled: false,
+    packageManager: { name: 'pnpm' },
+    scripts: [
+      { name: 'nuke', command: 'rm -rf .', status: 'idle', allowed: false },
+      { name: 'build', command: 'tsc', status: 'idle', allowed: true }
+    ]
+  });
+
+  state.setProjectScripts('beta', {
+    dir: 'E:\\dev\\beta',
+    labels: ['beta'],
+    enabled: true,
+    packageManager: { name: 'pnpm' },
+    scripts: [
+      { name: 'test', command: 'vitest', status: 'idle', allowed: true }
+    ]
+  });
+
+  const { catalogItems } = buildCommandDeckItems({ state, searchQuery: '' });
+  assert.deepStrictEqual(
+    catalogItems.map((it) => `${it.projectLabel}:${it.name}`),
+    ['alpha:build', 'beta:test', 'alpha:nuke']
+  );
+
+  const deckEl = { innerHTML: '' };
+  renderCommandDeckOverlay(deckEl, { state });
+  assert.ok(deckEl.innerHTML.includes('agy-script-item disallowed'));
+  assert.ok(deckEl.innerHTML.includes('agy-disallowed-badge'));
+  assert.ok(deckEl.innerHTML.includes('agy-disabled-project-badge'));
+});

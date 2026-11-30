@@ -80,6 +80,52 @@ export function getInjectorStyles() {
       padding: 0 4px;
       line-height: 14px;
     }
+    .agy-disallowed-badge {
+      font-size: 9px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      padding: 0 5px;
+      line-height: 15px;
+      border-radius: 4px;
+      background: rgba(245, 158, 11, 0.14);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.3);
+      flex-shrink: 0;
+    }
+    .agy-disabled-project-badge {
+      font-size: 9px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(239, 68, 68, 0.15);
+      color: #f87171;
+      border: 1px solid rgba(239, 68, 68, 0.32);
+      flex-shrink: 0;
+    }
+    .agy-project-disabled-banner {
+      margin: 6px 8px 0;
+      padding: 6px 9px;
+      border-radius: 7px;
+      background: rgba(239, 68, 68, 0.1);
+      border: 1px solid rgba(239, 68, 68, 0.28);
+      color: #fca5a5;
+      font-size: 11px;
+      line-height: 1.35;
+    }
+    .agy-script-item.disallowed {
+      opacity: 0.62;
+      border-style: dashed;
+      border-color: rgba(148, 163, 184, 0.2);
+    }
+    .agy-script-item.disallowed:hover, .agy-script-item.disallowed.selected {
+      opacity: 0.88;
+    }
+    .agy-script-item.disallowed .agy-script-name {
+      color: var(--agy-text-muted, #94a3b8);
+    }
     .agy-search-wrap {
       padding: 6px 8px 4px;
       border-bottom: 1px solid var(--agy-header-border, var(--agy-border, rgba(255, 255, 255, 0.06)));

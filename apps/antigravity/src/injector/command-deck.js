@@ -1,5 +1,9 @@
 import { isActiveScriptStatus } from '@scriptdeck/shared';
-import { formatScriptDuration } from './menu-popover.js';
+import {
+  formatScriptDuration,
+  renderDisallowedBadgeHtml,
+  renderProjectDisabledBadgeHtml
+} from './menu-popover.js';
 import { sortScriptsWithFavorites } from './favorites.js';
 import { renderUpdateBannerHtml, syncUpdateBannerElement } from './update-banner.js';
 
@@ -141,8 +145,12 @@ export function buildCommandDeckItems({ state, searchQuery = '' }) {
     const isAttention = isActiveScriptStatus(task.status) || task.status === 'failed';
     if (isAttention) {
       seen.add(key);
+      const cachedProj = state.projectScriptsCache.get(task.canonicalKey);
+      const cachedScript = cachedProj?.scripts?.find((s) => s.name === task.name);
       attentionItems.push({
         ...task,
+        allowed: task.allowed ?? cachedScript?.allowed,
+        projectEnabled: cachedProj ? cachedProj.enabled !== false : true,
         projectLabel: task.displayProject || task.project || 'Workspace',
         section: 'attention'
       });
@@ -162,6 +170,7 @@ export function buildCommandDeckItems({ state, searchQuery = '' }) {
       catalogItems.push({
         ...s,
         canonicalKey: proj.key,
+        projectEnabled: cached.enabled !== false,
         projectLabel: proj.displayLabel,
         section: 'catalog'
       });
@@ -182,7 +191,11 @@ export function buildCommandDeckItems({ state, searchQuery = '' }) {
     .filter(filterItem)
     .sort((a, b) => (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' }));
 
-  const filteredCatalog = catalogItems.filter(filterItem);
+  const orderedCatalog = [
+    ...catalogItems.filter((item) => item.allowed !== false),
+    ...catalogItems.filter((item) => item.allowed === false)
+  ];
+  const filteredCatalog = orderedCatalog.filter(filterItem);
 
   return {
     attentionItems: filteredAttention,
@@ -201,13 +214,15 @@ function renderDeckRowHtml(item, isSelected) {
   const metaText = isFailed ? `exit ${item.exitCode ?? 1}` : (item.status === 'needs_interaction' ? 'input' : dur);
 
   return `
-    <div class="agy-script-item${isSelected ? ' selected' : ''}" data-deck-item="${safeName}" data-project="${encodedProj}">
+    <div class="agy-script-item${isSelected ? ' selected' : ''}${item.allowed === false ? ' disallowed' : ''}" data-deck-item="${safeName}" data-project="${encodedProj}">
       <div class="agy-script-row-main">
         <span class="agy-status-dot ${escapeHtml(item.status || 'idle')}"></span>
         <span class="agy-project-tag" title="${safeProj}">${safeProj}</span>
+        ${renderProjectDisabledBadgeHtml(item.projectEnabled)}
         <div class="agy-script-info">
           <div class="agy-script-title-line">
             <span class="agy-script-name">${safeName}</span>
+            ${renderDisallowedBadgeHtml(item)}
             ${item.runner ? `<span class="agy-runner-pill">${escapeHtml(item.runner)}</span>` : ''}
             ${metaText ? `<span class="agy-script-meta ${isFailed ? 'error' : ''}">${escapeHtml(metaText)}</span>` : ''}
           </div>

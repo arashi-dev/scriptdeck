@@ -60,8 +60,8 @@ function discoverActiveDaemonPort(homeDir, scriptdeckHome) {
 }
 
 /**
- * Cleanly uninstalls ScriptDeck daemon, Antigravity sidecar/plugin, and `~/.scriptdeck` runtime.
- * Preserves user config (`~/.scriptdeck/config.json`) and MCP/rules unless `purge: true` is passed.
+ * Cleanly uninstalls ScriptDeck daemon, Antigravity sidecar/plugin, legacy hooks, and `~/.scriptdeck` runtime.
+ * Preserves user config (`~/.scriptdeck/config.yaml`) and MCP/rules unless `purge: true` is passed.
  */
 export async function uninstallScriptDeck(options = {}) {
   const purge = Boolean(options.purge);
@@ -144,8 +144,7 @@ export async function uninstallScriptDeck(options = {}) {
     }
   }
 
-  // 4b. Always remove ScriptDeck hook entries from Gemini CLI / Claude Code settings.json
-  // so uninstalled runtimes do not leave dangling command hooks behind.
+  // 4b. Clean up any legacy ScriptDeck hook entries from Gemini CLI / Claude Code settings.json
   let setupMod = null;
   let agentPaths = null;
   try {
@@ -155,11 +154,12 @@ export async function uninstallScriptDeck(options = {}) {
       appDataDir: options.appDataDir,
       platform: options.platform
     });
-    if (agentPaths.geminiCliSettings && setupMod.unregisterHookInSettings(agentPaths.geminiCliSettings, 'BeforeTool')) {
-      log(`✅ Removed BeforeTool hook from: ${agentPaths.geminiCliSettings}`);
-    }
-    if (agentPaths.claudeCodeSettings && setupMod.unregisterHookInSettings(agentPaths.claudeCodeSettings, 'PreToolUse')) {
-      log(`✅ Removed PreToolUse hook from: ${agentPaths.claudeCodeSettings}`);
+    for (const cleanedPath of setupMod.cleanupLegacyHooks({
+      homeDir,
+      appDataDir: options.appDataDir,
+      platform: options.platform
+    })) {
+      log(`✅ Removed legacy ScriptDeck hook from: ${cleanedPath}`);
     }
   } catch {}
 
@@ -173,7 +173,8 @@ export async function uninstallScriptDeck(options = {}) {
           paths.geminiCliSettings,
           paths.claudeDesktop,
           paths.claudeCode,
-          paths.cursor
+          paths.cursor,
+          paths.windsurfMcp
         ]) {
           if (cfgPath && setupMod.unregisterMcpInConfig(cfgPath, 'scriptdeck')) {
             log(`✅ Removed MCP registration from: ${cfgPath}`);
@@ -182,27 +183,36 @@ export async function uninstallScriptDeck(options = {}) {
         if (paths.codexToml && setupMod.unregisterMcpInCodexToml(paths.codexToml, 'scriptdeck')) {
           log(`✅ Removed MCP registration from: ${paths.codexToml}`);
         }
+        if (paths.opencode && setupMod.unregisterMcpInOpenCode(paths.opencode, 'scriptdeck')) {
+          log(`✅ Removed MCP registration from: ${paths.opencode}`);
+        }
+        if (paths.zedSettings && setupMod.unregisterMcpInZed(paths.zedSettings, 'scriptdeck')) {
+          log(`✅ Removed MCP registration from: ${paths.zedSettings}`);
+        }
       }
 
-      const skillRoots = [
-        path.join(homeDir, '.gemini'),
-        path.join(homeDir, '.agents'),
-        path.join(homeDir, '.claude'),
-        path.join(homeDir, '.cursor'),
-        path.join(homeDir, '.codex')
-      ];
-      for (const root of skillRoots) {
-        const skillDir = path.join(root, 'skills', 'scriptdeck');
-        if (fs.existsSync(skillDir)) {
-          fs.rmSync(skillDir, { recursive: true, force: true });
-          removed.push(skillDir);
+      const catalogMod = await import(pathToFileURL(path.resolve(__dirname, '../apps/cli/src/agent-catalog.js')).href);
+      const catalog = catalogMod.buildAgentCatalog({
+        homeDir,
+        appDataDir: options.appDataDir,
+        platform: options.platform
+      });
+      for (const client of catalog) {
+        for (const root of client.skillRoots || []) {
+          for (const skillName of ['scriptdeck', 'scriptdeck-setup']) {
+            const skillDir = path.join(root, 'skills', skillName);
+            if (fs.existsSync(skillDir)) {
+              fs.rmSync(skillDir, { recursive: true, force: true });
+              removed.push(skillDir);
+            }
+          }
         }
       }
 
       const rulesMod = await import(pathToFileURL(path.resolve(__dirname, '../apps/cli/src/agent-rules.js')).href);
       rulesMod.applyRules({
-        scope: 'global',
         action: 'disable',
+        target: 'all',
         homeDir,
         appDataDir: options.appDataDir,
         platform: options.platform,
@@ -220,8 +230,11 @@ export async function uninstallScriptDeck(options = {}) {
 
   const binPath = path.join(scriptdeckHome, 'bin');
   log('\n✅ ScriptDeck uninstall complete.');
-  if (!purge && fs.existsSync(path.join(scriptdeckHome, 'config.json'))) {
-    log(`   Preserved preferences at ${path.join(scriptdeckHome, 'config.json')} (pass --purge to remove everything).`);
+  const preservedCfg = fs.existsSync(path.join(scriptdeckHome, 'config.yaml'))
+    ? path.join(scriptdeckHome, 'config.yaml')
+    : path.join(scriptdeckHome, 'config.json');
+  if (!purge && fs.existsSync(preservedCfg)) {
+    log(`   Preserved preferences at ${preservedCfg} (pass --purge to remove everything).`);
   }
   log(`   Note: If '${binPath}' was added to your shell profile or Windows User PATH, you may remove it anytime.`);
 

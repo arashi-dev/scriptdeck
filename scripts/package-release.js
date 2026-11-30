@@ -55,7 +55,7 @@ function writeCleanPackageJson(srcPkgPath, destPkgPath) {
 }
 
 /**
- * Copies Antigravity plugin runtime files, skills, rules, and hooks into a staged directory.
+ * Copies Antigravity plugin runtime files, skills, and rules into a staged directory.
  */
 export function stageAntigravityPluginFiles(srcAgyDir, destAgyDir) {
   fs.mkdirSync(destAgyDir, { recursive: true });
@@ -65,12 +65,7 @@ export function stageAntigravityPluginFiles(srcAgyDir, destAgyDir) {
   );
   fs.copyFileSync(path.join(srcAgyDir, 'plugin.json'), path.join(destAgyDir, 'plugin.json'));
 
-  const hooksJsonSrc = path.join(srcAgyDir, 'hooks.json');
-  if (fs.existsSync(hooksJsonSrc)) {
-    fs.copyFileSync(hooksJsonSrc, path.join(destAgyDir, 'hooks.json'));
-  }
-
-  for (const dirName of ['assets', 'skills', 'rules', 'hooks']) {
+  for (const dirName of ['assets', 'skills', 'rules']) {
     const srcSub = path.join(srcAgyDir, dirName);
     if (fs.existsSync(srcSub)) {
       fs.cpSync(srcSub, path.join(destAgyDir, dirName), { recursive: true });
@@ -88,6 +83,7 @@ function resolveDepDir(depName) {
   const candidates = [
     path.join(monorepoRoot, 'apps', 'core', 'node_modules', depName),
     path.join(monorepoRoot, 'apps', 'cli', 'node_modules', depName),
+    path.join(monorepoRoot, 'packages', 'shared', 'node_modules', depName),
     path.join(monorepoRoot, 'node_modules', depName)
   ];
   for (const cand of candidates) {
@@ -213,7 +209,7 @@ export async function packageRelease(rawOptions = {}) {
         version,
         private: true,
         type: 'module',
-        dependencies: { ws: '^8.18.0', 'node-pty': '^1.1.0' }
+        dependencies: { ws: '^8.18.0', 'node-pty': '^1.1.0', yaml: '^2.7.1' }
       }, null, 2),
       'utf8'
     );
@@ -239,11 +235,18 @@ export async function packageRelease(rawOptions = {}) {
     fs.copyFileSync(path.join(monorepoRoot, 'scripts', 'setup-agent.js'), path.join(stageDir, 'scripts', 'setup-agent.js'));
     fs.copyFileSync(path.join(monorepoRoot, 'scripts', 'uninstall-plugin.js'), path.join(stageDir, 'scripts', 'uninstall-plugin.js'));
 
-    // 3. Stage concrete @scriptdeck/shared + ws + node-pty dependencies
+    // 3. Stage concrete @scriptdeck/shared + ws + yaml + node-pty dependencies
     const sharedDest = path.join(stageDir, 'node_modules', '@scriptdeck', 'shared');
+    const sharedSchemasSrc = path.join(monorepoRoot, 'packages', 'shared', 'schemas');
     fs.mkdirSync(sharedDest, { recursive: true });
     fs.copyFileSync(path.join(monorepoRoot, 'packages', 'shared', 'package.json'), path.join(sharedDest, 'package.json'));
     fs.cpSync(path.join(monorepoRoot, 'packages', 'shared', 'src'), path.join(sharedDest, 'src'), { recursive: true });
+    fs.cpSync(sharedSchemasSrc, path.join(sharedDest, 'schemas'), { recursive: true });
+    fs.cpSync(sharedSchemasSrc, path.join(stageDir, 'packages', 'shared', 'schemas'), { recursive: true });
+
+    const yamlSrc = resolveDepDir('yaml');
+    if (!yamlSrc) throw new Error('Could not resolve dependency yaml from node_modules');
+    fs.cpSync(yamlSrc, path.join(stageDir, 'node_modules', 'yaml'), { recursive: true });
 
     const wsSrc = resolveDepDir('ws');
     if (!wsSrc) throw new Error('Could not resolve dependency ws from node_modules');
@@ -253,9 +256,10 @@ export async function packageRelease(rawOptions = {}) {
     if (!ptySrc) throw new Error('Could not resolve dependency node-pty from node_modules');
     copyNodePtyForTarget(ptySrc, path.join(stageDir, 'node_modules', 'node-pty'), target);
 
-    // 4. Create compressed archive & SHA-256 checksum
+    // 4. Create compressed archive & SHA-256 checksum + stage versioned config schema asset
     const baseName = `scriptdeck-v${version}-${target}`;
     const { archivePath, archiveName, sha256 } = createArchive(stageDir, opts.outDir, baseName, isWinTarget);
+    fs.copyFileSync(path.join(sharedSchemasSrc, 'config.schema.json'), path.join(opts.outDir, 'config.schema.json'));
     console.log(`[package-release] Created ${archivePath} (sha256: ${sha256})`);
 
     // 5. Smoke check outside the monorepo
@@ -271,21 +275,31 @@ export async function packageRelease(rawOptions = {}) {
         throw new Error(`Smoke check failed: expected 'scriptdeck v${version}', got '${cliOut}'`);
       }
 
+      const sharedConfigUrl = pathToFileURL(path.join(smokeDir, 'node_modules', '@scriptdeck', 'shared', 'src', 'config.js')).href;
       const coreServerUrl = pathToFileURL(path.join(smokeDir, 'apps', 'core', 'src', 'server.js')).href;
       const coreUpdaterUrl = pathToFileURL(path.join(smokeDir, 'apps', 'core', 'src', 'updater.js')).href;
       execFileSync(
         process.execPath,
-        ['--input-type=module', '-e', `await import(${JSON.stringify(coreServerUrl)}); await import(${JSON.stringify(coreUpdaterUrl)});`],
+        [
+          '--input-type=module',
+          '-e',
+          `const cfg = await import(${JSON.stringify(sharedConfigUrl)}); if (!cfg.getBundledSchemaPath()) throw new Error('Missing bundled schema'); await import(${JSON.stringify(coreServerUrl)}); await import(${JSON.stringify(coreUpdaterUrl)});`
+        ],
         { cwd: smokeDir, stdio: 'pipe' }
       );
       for (const relRequired of [
         path.join('apps', 'antigravity', 'rules', 'AGENTS.md'),
-        path.join('apps', 'antigravity', 'hooks.json'),
-        path.join('apps', 'antigravity', 'hooks', 'pre-tool-use.mjs')
+        path.join('apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'),
+        path.join('apps', 'antigravity', 'skills', 'scriptdeck-setup', 'SKILL.md'),
+        path.join('node_modules', '@scriptdeck', 'shared', 'schemas', 'config.schema.json'),
+        path.join('packages', 'shared', 'schemas', 'config.schema.json')
       ]) {
         if (!fs.existsSync(path.join(smokeDir, relRequired))) {
           throw new Error(`Smoke check failed: missing ${relRequired} in staged archive`);
         }
+      }
+      if (fs.existsSync(path.join(smokeDir, 'apps', 'antigravity', 'hooks.json'))) {
+        throw new Error('Smoke check failed: legacy hooks.json must not be staged');
       }
       console.log(`[package-release] Smoke check passed outside monorepo: ${cliOut}`);
     }

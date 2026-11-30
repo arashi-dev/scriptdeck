@@ -258,6 +258,10 @@ export class ProcessManager extends EventEmitter {
   runScript(scriptName, pm, customCwd = null, project = null, options = {}) {
     const rawWorkingDir = customCwd || this.workspaceDir;
     const workingDir = canonicalizeDiskPath(path.resolve(rawWorkingDir)) || rawWorkingDir;
+    const policy = options.policy || null;
+    const spawnCwd = policy?.cwd
+      ? (canonicalizeDiskPath(path.resolve(workingDir, policy.cwd)) || path.resolve(workingDir, policy.cwd))
+      : workingDir;
     const state = this.getOrCreateScriptState(scriptName, project, workingDir, Boolean(options.authoritativeDir));
 
     // If already running, do not re-spawn
@@ -278,9 +282,20 @@ export class ProcessManager extends EventEmitter {
       execCmd = buildScriptCommand(pm, scriptName);
     }
 
-    if (Array.isArray(options.args) && options.args.length > 0) {
-      execCmd.args = [...execCmd.args, ...options.args];
+    const policyArgs = Array.isArray(policy?.args) ? policy.args.map(String) : [];
+    const runtimeArgs = (policy?.allow_args !== false && Array.isArray(options.args))
+      ? options.args.map(String)
+      : [];
+    const extraArgs = [...policyArgs, ...runtimeArgs];
+    if (extraArgs.length > 0) {
+      execCmd.args = [...execCmd.args, ...extraArgs];
     }
+    const mergedEnv = {
+      ...process.env,
+      ...(policy?.env && typeof policy.env === 'object' ? policy.env : {}),
+      FORCE_COLOR: '1',
+      TERM: 'xterm-256color'
+    };
     state.command = execCmd.command;
     state.args = execCmd.args;
     state.status = 'running';
@@ -294,7 +309,7 @@ export class ProcessManager extends EventEmitter {
 
     // Append system start message to logs
     const startNotice = state.logBuffer.append(
-      `[antigravity-runner] Starting '${scriptName}'${eventProject ? ` (${eventProject})` : ''} via '${execCmd.command} ${execCmd.args.join(' ')}' in ${workingDir}\n`,
+      `[antigravity-runner] Starting '${scriptName}'${eventProject ? ` (${eventProject})` : ''} via '${execCmd.command} ${execCmd.args.join(' ')}' in ${spawnCwd}\n`,
       'system'
     );
     this.emit('log', scriptName, startNotice, eventProject);
@@ -308,7 +323,8 @@ export class ProcessManager extends EventEmitter {
       durationMs: 0
     }, eventProject);
 
-    const shouldPty = (options.usePty !== false) && Boolean(pty);
+    const requestedPty = options.usePty !== undefined ? options.usePty : policy?.pty;
+    const shouldPty = (requestedPty !== false) && Boolean(pty);
 
     if (shouldPty) {
       try {
@@ -322,12 +338,10 @@ export class ProcessManager extends EventEmitter {
           name: 'xterm-256color',
           cols: options.cols || 120,
           rows: options.rows || 30,
-          cwd: workingDir,
+          cwd: spawnCwd,
           useConpty: isWin,
           env: {
-            ...process.env,
-            FORCE_COLOR: '1',
-            TERM: 'xterm-256color',
+            ...mergedEnv,
             TURBO_UI: 'tui'
           }
         });
@@ -398,16 +412,12 @@ export class ProcessManager extends EventEmitter {
 
     try {
       const child = spawn(execCmd.command, execCmd.args, {
-        cwd: workingDir,
+        cwd: spawnCwd,
         shell: true,
         detached: process.platform !== 'win32',
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          FORCE_COLOR: '1',
-          TERM: 'xterm-256color'
-        }
+        env: mergedEnv
       });
 
       state.pid = child.pid;

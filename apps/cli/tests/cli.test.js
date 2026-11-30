@@ -49,18 +49,21 @@ test('formatter: formatPsTable produces expected ASCII columns', () => {
   assert.ok(table.includes('finished (0)'));
 });
 
-test('formatter: formatLsTable formats discovered scripts', () => {
+test('formatter: formatLsTable formats discovered scripts including ALLOWED column', () => {
   const scripts = [
-    { name: 'build', runner: 'pnpm', source: 'package.json', command: 'pnpm run build' },
-    { name: 'run', runner: 'cargo', source: 'Cargo.toml', command: 'cargo run' }
+    { name: 'build', runner: 'pnpm', source: 'package.json', command: 'pnpm run build', allowed: true, allowedSource: 'explicit' },
+    { name: 'run', runner: 'cargo', source: 'Cargo.toml', command: 'cargo run', allowed: false, allowedSource: 'default' }
   ];
 
   const table = formatLsTable(scripts);
   assert.ok(table.includes('SCRIPT'));
   assert.ok(table.includes('RUNNER'));
+  assert.ok(table.includes('ALLOWED'));
   assert.ok(table.includes('SOURCE'));
   assert.ok(table.includes('COMMAND'));
   assert.ok(table.includes('build'));
+  assert.ok(table.includes('yes'));
+  assert.ok(table.includes('no (default)'));
   assert.ok(table.includes('cargo'));
 });
 
@@ -123,7 +126,7 @@ test('cli: runCli handles ls and ps with mock client', async () => {
   }
 });
 
-test('cli: rules subcommand manages project and global rules with JSON, dry-run, and cleanup', async () => {
+test('cli: rules subcommand manages global rules with JSON, dry-run, and cleanup', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-cli-rules-'));
   const homeDir = path.join(tmpRoot, 'home');
   const repoDir = path.join(tmpRoot, 'repo');
@@ -142,62 +145,36 @@ test('cli: rules subcommand manages project and global rules with JSON, dry-run,
     await runCli(['rules', '--help'], dummyClient, runtimeOpts);
     assert.ok(capturedLog.includes('Usage: scriptdeck rules'));
 
-    // 2. project enable (default -> AGENTS.md)
+    // 2. enable updates ~/.gemini/GEMINI.md and ~/.scriptdeck/config.yaml without touching repo
     capturedLog = '';
     await runCli(['rules', 'enable', '--json'], dummyClient, runtimeOpts);
-    const enableProj = JSON.parse(capturedLog);
-    assert.strictEqual(enableProj.scope, 'project');
-    assert.strictEqual(enableProj.results[0].label, 'AGENTS.md');
-    assert.strictEqual(fs.existsSync(path.join(repoDir, 'AGENTS.md')), true);
-
-    // 3. project status using --project flag before --json (ensuring --project does not swallow --json)
-    capturedLog = '';
-    await runCli(['rules', 'status', '--project', '--json'], dummyClient, runtimeOpts);
-    const projStatus = JSON.parse(capturedLog);
-    assert.strictEqual(projStatus.scope, 'project');
-    assert.strictEqual(projStatus.targets[0].status, 'installed');
-
-    // 4. global enable --global --json persists preference and updates ~/.gemini/GEMINI.md
-    capturedLog = '';
-    await runCli(['rules', 'enable', '--global', '--json'], dummyClient, runtimeOpts);
     const enableGlobal = JSON.parse(capturedLog);
     assert.strictEqual(enableGlobal.scope, 'global');
     assert.strictEqual(enableGlobal.globalRulesEnabled, true);
     assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), true);
-    assert.strictEqual(fs.existsSync(path.join(homeDir, '.scriptdeck', 'config.json')), true);
-
-    // 5. combined status --json reports both global and project
-    capturedLog = '';
-    await runCli(['rules', '--json'], dummyClient, runtimeOpts);
-    const combinedStatus = JSON.parse(capturedLog);
-    assert.strictEqual(combinedStatus.global.globalRulesEnabled, true);
-    assert.strictEqual(combinedStatus.project.targets[0].status, 'installed');
-
-    // 6. project disable via 'remove' alias deletes empty AGENTS.md
-    capturedLog = '';
-    await runCli(['rules', 'remove', '--project', repoDir], dummyClient, runtimeOpts);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.scriptdeck', 'config.yaml')), true);
     assert.strictEqual(fs.existsSync(path.join(repoDir, 'AGENTS.md')), false);
-    assert.ok(capturedLog.includes('deleted'));
 
-    // 7. global disable --dry-run does not mutate disk
+    // 3. status --json reports installed
     capturedLog = '';
-    await runCli(['rules', 'disable', '-g', '--dry-run', '--json'], dummyClient, runtimeOpts);
+    await runCli(['rules', 'status', '--json'], dummyClient, runtimeOpts);
+    const globalStatus = JSON.parse(capturedLog);
+    assert.strictEqual(globalStatus.globalRulesEnabled, true);
+    assert.strictEqual(globalStatus.targets.find((t) => t.id === 'antigravity').status, 'installed');
+
+    // 4. disable --dry-run does not mutate disk
+    capturedLog = '';
+    await runCli(['rules', 'disable', '--dry-run', '--json'], dummyClient, runtimeOpts);
     const dryDisable = JSON.parse(capturedLog);
     assert.strictEqual(dryDisable.dryRun, true);
     assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), true);
 
-    // 8. global disable removes GEMINI.md and saves globalRulesEnabled=false
+    // 5. disable removes GEMINI.md and saves globalRulesEnabled=false
     capturedLog = '';
-    await runCli(['rules', 'disable', '-g', '--json'], dummyClient, runtimeOpts);
+    await runCli(['rules', 'disable', '--json'], dummyClient, runtimeOpts);
     const realDisable = JSON.parse(capturedLog);
     assert.strictEqual(realDisable.globalRulesEnabled, false);
     assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')), false);
-
-    // 9. conflicting --global and --project rejects cleanly
-    await assert.rejects(
-      () => runCli(['rules', 'status', '--global', '--project'], dummyClient, runtimeOpts),
-      /Cannot combine --global and --project/
-    );
   } finally {
     console.log = originalLog;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -399,61 +376,94 @@ test('cli: run handles alreadyRunning detached and attached reattach with log ta
   }
 });
 
-test('cli: enforce toggles hookEnforcement config and hook routes antigravity/gemini/claude payloads', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-cli-hook-'));
+test('cli: bare scriptdeck launches TUI in TTY, prints help in non-TTY, and allow/disallow/config gate run', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-cli-policy-'));
   const homeDir = path.join(tmpDir, 'home');
   const repoDir = path.join(tmpDir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
   fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({
     name: 'demo',
-    scripts: { dev: 'vite dev', test: 'vitest run' }
+    scripts: { dev: 'vite dev', deploy: 'node deploy.js' }
   }), 'utf8');
 
   let capturedLog = '';
   const originalLog = console.log;
   console.log = (msg) => { capturedLog += msg + '\n'; };
 
+  let tuiCalledWith = null;
+  const fakeClient = {
+    runScript: async () => ({ status: 'running', pid: 42 })
+  };
+
   try {
-    // 1. Default status is effectiveEnabled=true (null stored)
-    await runCli(['enforce', 'status', '--json'], null, { homeDir, suppressUpdateNotice: true });
-    const s0 = JSON.parse(capturedLog);
-    assert.strictEqual(s0.hookEnforcement, null);
-    assert.strictEqual(s0.effectiveEnabled, true);
-
-    // 2. Disable enforcement
-    capturedLog = '';
-    await runCli(['enforce', 'disable', '--json'], null, { homeDir, suppressUpdateNotice: true });
-    const s1 = JSON.parse(capturedLog);
-    assert.strictEqual(s1.hookEnforcement, false);
-    assert.strictEqual(s1.effectiveEnabled, false);
-
-    // 3. Hook allows while disabled
-    let hookOut = '';
-    await runCli(['hook', 'antigravity'], null, {
+    // 1. Bare command in TTY invokes tuiRunner
+    await runCli([], fakeClient, {
       homeDir,
-      env: {},
+      cwd: repoDir,
+      isTTY: true,
       suppressUpdateNotice: true,
-      readStdin: () => JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'pnpm dev', IsDaemon: true } }, cwd: repoDir }),
-      writeStdout: (s) => { hookOut += s; }
+      tuiRunner: async (_c, opts) => { tuiCalledWith = opts; }
     });
-    assert.deepStrictEqual(JSON.parse(hookOut), { decision: 'allow' });
+    assert.strictEqual(tuiCalledWith.project, repoDir);
 
-    // 4. Re-enable and deny via --client claude
+    // 2. Bare command in non-TTY falls back to help
     capturedLog = '';
-    await runCli(['enforce', 'enable', '--json'], null, { homeDir, suppressUpdateNotice: true });
-    assert.strictEqual(JSON.parse(capturedLog).effectiveEnabled, true);
-
-    hookOut = '';
-    await runCli(['hook', '--client', 'claude'], null, {
+    await runCli([], fakeClient, {
       homeDir,
-      env: {},
-      suppressUpdateNotice: true,
-      readStdin: () => JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'pnpm test' }, cwd: repoDir }),
-      writeStdout: (s) => { hookOut += s; }
+      cwd: repoDir,
+      isTTY: false,
+      suppressUpdateNotice: true
     });
-    const claudeRes = JSON.parse(hookOut);
-    assert.strictEqual(claudeRes.hookSpecificOutput.permissionDecision, 'deny');
-    assert.ok(claudeRes.hookSpecificOutput.permissionDecisionReason.includes('"test"'));
+    assert.ok(capturedLog.includes('Usage: scriptdeck'));
+
+    // 3. disallow blocks `scriptdeck run deploy` and `scriptdeck deploy`
+    capturedLog = '';
+    await runCli(['disallow', 'deploy', '--json'], fakeClient, {
+      homeDir,
+      cwd: repoDir,
+      directDiskConfig: true,
+      suppressUpdateNotice: true
+    });
+    const disallowJson = JSON.parse(capturedLog);
+    assert.strictEqual(disallowJson.allowed, false);
+    assert.ok(fs.existsSync(path.join(repoDir, '.scriptdeck.yaml')));
+
+    await assert.rejects(
+      () => runCli(['run', 'deploy'], fakeClient, { homeDir, cwd: repoDir, suppressUpdateNotice: true }),
+      /not allowed/
+    );
+    await assert.rejects(
+      () => runCli(['deploy'], fakeClient, { homeDir, cwd: repoDir, suppressUpdateNotice: true }),
+      /not allowed/
+    );
+
+    // 4. allow re-enables and config set/show/sync-schema work cleanly
+    capturedLog = '';
+    await runCli(['allow', 'deploy', '--json'], fakeClient, {
+      homeDir,
+      cwd: repoDir,
+      directDiskConfig: true,
+      suppressUpdateNotice: true
+    });
+    assert.strictEqual(JSON.parse(capturedLog).allowed, true);
+
+    capturedLog = '';
+    await runCli(['config', 'set', 'defaults.timeout_seconds', '90', '--json'], fakeClient, {
+      homeDir,
+      cwd: repoDir,
+      suppressUpdateNotice: true
+    });
+    assert.strictEqual(JSON.parse(capturedLog).defaults.timeout_seconds, 90);
+
+    capturedLog = '';
+    await runCli(['config', 'sync-schema', '--json'], fakeClient, {
+      homeDir,
+      cwd: repoDir,
+      suppressUpdateNotice: true
+    });
+    const synced = JSON.parse(capturedLog);
+    assert.strictEqual(synced.ok, true);
+    assert.ok(synced.projectSynced.endsWith('.scriptdeck.yaml'));
   } finally {
     console.log = originalLog;
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -122,3 +122,49 @@ test('package-watcher: proactively watches known multi-project directories and C
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('package-watcher: emits config_changed for .scriptdeck.yaml and global config.yaml', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pkg-watcher-yaml-'));
+  const projDir = path.join(tmpRoot, 'proj');
+  const globalDir = path.join(tmpRoot, 'global-cfg');
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(globalDir, { recursive: true });
+  fs.writeFileSync(path.join(projDir, 'package.json'), JSON.stringify({ name: 'proj', scripts: { dev: 'vite' } }));
+
+  const watcher = new PackageWatcher(projDir, { configDir: globalDir });
+  try {
+    watcher.startWatching();
+    await new Promise((r) => setTimeout(r, 100));
+
+    const projEvent = new Promise((resolve) => {
+      const handler = (evt) => {
+        if (!evt.global) {
+          watcher.off('config_changed', handler);
+          resolve(evt);
+        }
+      };
+      watcher.on('config_changed', handler);
+    });
+
+    fs.writeFileSync(path.join(projDir, '.scriptdeck.yaml'), 'scripts:\n  dev:\n    allowed: false\n');
+    const evt1 = await projEvent;
+    assert.strictEqual(evt1.file, '.scriptdeck.yaml');
+
+    const globalEvent = new Promise((resolve) => {
+      const handler = (evt) => {
+        if (evt.global) {
+          watcher.off('config_changed', handler);
+          resolve(evt);
+        }
+      };
+      watcher.on('config_changed', handler);
+    });
+
+    fs.writeFileSync(path.join(globalDir, 'config.yaml'), 'defaults:\n  allowed: false\n');
+    const evt2 = await globalEvent;
+    assert.strictEqual(evt2.global, true);
+  } finally {
+    watcher.stopWatching();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

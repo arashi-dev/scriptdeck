@@ -4,10 +4,19 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { WebSocket } from 'ws';
 import { DaemonClient } from './daemon-client.js';
 import { formatLsTable, formatPsTable } from './formatter.js';
-import { getWsStreamUrl, getRuntimeVersion } from '@scriptdeck/shared';
+import {
+  getWsStreamUrl,
+  getRuntimeVersion,
+  resolveEffectiveProjectConfig,
+  updateProjectConfigDocument,
+  writeGlobalConfig,
+  readGlobalConfig,
+  syncGlobalConfigOnUpdate,
+  applySchemaHeader
+} from '@scriptdeck/shared';
 import { runMcpServer } from './mcp-server.js';
-import { applyRules, readAgentRulesConfig, writeHookEnforcementConfig } from './agent-rules.js';
-import { runHookCommand } from './hook.js';
+import { applyRules, readAgentRulesConfig } from './agent-rules.js';
+import { runTui } from './tui.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,8 +59,9 @@ const RESERVED_COMMANDS = new Set([
   'daemon',
   'mcp',
   'rules',
-  'hook',
-  'enforce',
+  'allow',
+  'disallow',
+  'config',
   'setup',
   'update', 'upgrade',
   'uninstall',
@@ -61,7 +71,6 @@ const RESERVED_COMMANDS = new Set([
 
 const NOTICE_SUPPRESSED_COMMANDS = new Set([
   'mcp',
-  'hook',
   'update', 'upgrade',
   'uninstall',
   'setup',
@@ -112,7 +121,7 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
 
   const client = clientOverride || new DaemonClient(port);
 
-  if (filteredArgv.length === 0 || filteredArgv[0] === 'help' || filteredArgv[0] === '--help' || filteredArgv[0] === '-h') {
+  if (filteredArgv[0] === 'help' || filteredArgv[0] === '--help' || filteredArgv[0] === '-h') {
     printHelp();
     return;
   }
@@ -125,13 +134,46 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
 
   const resolvedProject = project || runtimeOptions.cwd || process.cwd();
 
+  if (filteredArgv.length === 0) {
+    const isTTY = runtimeOptions.isTTY !== undefined
+      ? Boolean(runtimeOptions.isTTY)
+      : Boolean(process.stdin.isTTY && process.stdout.isTTY);
+    if (!isTTY) {
+      printHelp();
+      return;
+    }
+    const tuiRunner = runtimeOptions.tuiRunner || runTui;
+    await tuiRunner(client, {
+      project: resolvedProject,
+      runtimeOptions,
+      attachFn: (scriptName, proj) => attachInteractivePty(client, scriptName, proj),
+      logsFn: async (script, proj) => {
+        if (script.status === 'running' || script.status === 'needs_interaction') {
+          await attachInteractivePty(client, script.name, proj);
+        } else {
+          await handleLogs(client, ['--tail', '100', script.name], proj);
+          await new Promise((resolve) => {
+            process.stdout.write('\nPress Enter to return to ScriptDeck TUI...');
+            const onKey = () => {
+              process.stdin.off('data', onKey);
+              resolve();
+            };
+            process.stdin.resume();
+            process.stdin.on('data', onKey);
+          });
+        }
+      }
+    });
+    return;
+  }
+
   const firstArg = filteredArgv[0];
   await maybePrintUpdateNotice(firstArg, filteredArgv, runtimeOptions);
 
   // 1. Check if first arg is a known subcommand or an implicit script run
   if (!RESERVED_COMMANDS.has(firstArg)) {
     // Treat as implicit `scriptdeck run <script> [args...]`
-    await handleRun(client, filteredArgv, false, resolvedProject);
+    await handleRun(client, filteredArgv, false, resolvedProject, runtimeOptions);
     return;
   }
 
@@ -144,7 +186,7 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
       await handlePs(client, filteredArgv.slice(1), resolvedProject);
       break;
     case 'run':
-      await handleRun(client, filteredArgv.slice(1), true, resolvedProject);
+      await handleRun(client, filteredArgv.slice(1), true, resolvedProject, runtimeOptions);
       break;
     case 'logs':
       await handleLogs(client, filteredArgv.slice(1), resolvedProject);
@@ -170,11 +212,14 @@ export async function runCli(argv = process.argv.slice(2), clientOverride = null
     case 'rules':
       await handleRules(filteredArgv.slice(1), resolvedProject, explicitProjectFlag, runtimeOptions);
       break;
-    case 'hook':
-      await handleHook(filteredArgv.slice(1), runtimeOptions);
+    case 'allow':
+      await handleAllowToggle(client, filteredArgv.slice(1), true, resolvedProject, runtimeOptions);
       break;
-    case 'enforce':
-      await handleEnforce(filteredArgv.slice(1), runtimeOptions);
+    case 'disallow':
+      await handleAllowToggle(client, filteredArgv.slice(1), false, resolvedProject, runtimeOptions);
+      break;
+    case 'config':
+      await handleConfig(client, filteredArgv.slice(1), resolvedProject, runtimeOptions);
       break;
     case 'setup':
       await handleSetup(filteredArgv.slice(1), runtimeOptions);
@@ -207,9 +252,10 @@ Commands:
   send <script> "<input>"  Send standard input to a running script
   daemon [status|stop]     Inspect or manage the background daemon
   mcp                      Start Model Context Protocol (MCP) server over stdio
-  rules [enable|disable|status] Manage AI agent rules globally or per project
-  enforce [enable|disable|status] Toggle strict PreToolUse hook enforcement globally
-  hook <client>            Evaluate PreToolUse/BeforeTool hook payload from stdin
+  rules [enable|disable|status] Manage global AI agent rules
+  allow <script>           Allow a script in .scriptdeck.yaml
+  disallow <script>        Disallow a script in .scriptdeck.yaml
+  config <action>          Inspect or modify .scriptdeck.yaml / global config
   setup                    Configure Antigravity plugin, MCP servers, skills, and rules
   update [--check]         Check for updates or upgrade staged ScriptDeck runtime
   uninstall [--purge]      Remove ScriptDeck plugin, sidecar, and staged runtime
@@ -351,20 +397,18 @@ function printRulesHelp() {
 Usage: scriptdeck rules <enable|disable|status> [options]
        scriptdeck rules <add|remove> [options]
 
-Manage ScriptDeck agent instruction blocks (<!-- scriptdeck:start/end -->)
-globally across detected AI agents or per project (AGENTS.md by default).
+Manage global ScriptDeck AI agent instruction blocks (<!-- scriptdeck:start/end -->)
+across detected AI clients (~/.gemini/GEMINI.md, ~/.claude/CLAUDE.md, Cursor, Codex,
+OpenCode, Windsurf, Zed). Disable ScriptDeck per project via .scriptdeck.yaml (enabled: false).
 
 Subcommands:
-  enable, add              Install or update the ScriptDeck rule block
-  disable, remove          Remove the ScriptDeck rule block (deletes file if empty)
-  status                   Show rule status and global preference (default)
+  enable, add              Install or update global ScriptDeck rule blocks
+  disable, remove          Remove global ScriptDeck rule blocks (deletes file if empty)
+  status                   Show global rule status and saved preference (default)
 
 Options:
-  -g, --global             Apply to detected global agent files (~/.gemini/GEMINI.md,
-                           ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, OpenCode, Windsurf, Zed)
-  --project [dir]          Apply to project directory (default for enable/disable)
-  --target <list>          Comma-separated target filter (project: agents,gemini,claude,all;
-                           global: gemini,claude,codex,opencode,windsurf,zed,all)
+  --target <list>          Comma-separated client filter (antigravity, gemini, claude,
+                           cursor, codex, opencode, windsurf, zed, all)
   --dry-run                Preview planned file changes without writing to disk
   --json                   Output machine-readable JSON
   -h, --help               Show this help message
@@ -373,14 +417,10 @@ Options:
 
 function formatRuleReport(report) {
   const lines = [];
-  if (report.scope === 'global') {
-    lines.push(`Global ScriptDeck rules (${report.action}${report.dryRun ? ', dry-run' : ''}):`);
-    if (report.globalRulesEnabled !== undefined) {
-      const prefLabel = report.globalRulesEnabled === null ? 'unset' : String(report.globalRulesEnabled);
-      lines.push(`  Preference (${report.configPath}): globalRulesEnabled=${prefLabel}`);
-    }
-  } else {
-    lines.push(`Project ScriptDeck rules (${report.action}${report.dryRun ? ', dry-run' : ''}) [${report.projectDir}]:`);
+  lines.push(`Global ScriptDeck rules (${report.action}${report.dryRun ? ', dry-run' : ''}):`);
+  if (report.globalRulesEnabled !== undefined) {
+    const prefLabel = report.globalRulesEnabled === null ? 'unset' : String(report.globalRulesEnabled);
+    lines.push(`  Preference (${report.configPath}): global_rules_enabled=${prefLabel}`);
   }
 
   const items = report.targets || report.results || [];
@@ -398,14 +438,12 @@ function formatRuleReport(report) {
   return lines.join('\n');
 }
 
-async function handleRules(args, resolvedProject, explicitProjectFlag, runtimeOptions = {}) {
+async function handleRules(args, _resolvedProject, _explicitProjectFlag, runtimeOptions = {}) {
   if (args.includes('--help') || args.includes('-h')) {
     printRulesHelp();
     return;
   }
 
-  let isGlobal = false;
-  let isProject = explicitProjectFlag;
   let isDryRun = false;
   let isJson = false;
   let target = null;
@@ -414,7 +452,7 @@ async function handleRules(args, resolvedProject, explicitProjectFlag, runtimeOp
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--global' || a === '-g') {
-      isGlobal = true;
+      // Global is now the sole scope; kept for compatibility
     } else if (a === '--dry-run') {
       isDryRun = true;
     } else if (a === '--json') {
@@ -430,10 +468,6 @@ async function handleRules(args, resolvedProject, explicitProjectFlag, runtimeOp
     }
   }
 
-  if (isGlobal && isProject) {
-    throw new Error('Cannot combine --global and --project flags.');
-  }
-
   const actionMap = {
     enable: 'enable',
     add: 'enable',
@@ -447,30 +481,16 @@ async function handleRules(args, resolvedProject, explicitProjectFlag, runtimeOp
     throw new Error(`Unknown rules subcommand '${subcommand}'. Use enable, disable, or status.`);
   }
 
-  const sharedOpts = {
+  const report = applyRules({
     action,
     target,
     dryRun: isDryRun,
-    projectDir: resolvedProject,
     homeDir: runtimeOptions.homeDir,
     appDataDir: runtimeOptions.appDataDir,
     configPath: runtimeOptions.configPath,
     platform: runtimeOptions.platform
-  };
+  });
 
-  if (action === 'status' && !isGlobal && !isProject) {
-    const globalReport = applyRules({ ...sharedOpts, scope: 'global' });
-    const projectReport = applyRules({ ...sharedOpts, scope: 'project' });
-    if (isJson) {
-      console.log(JSON.stringify({ global: globalReport, project: projectReport }, null, 2));
-      return;
-    }
-    console.log(`${formatRuleReport(globalReport)}\n\n${formatRuleReport(projectReport)}`);
-    return;
-  }
-
-  const scope = isGlobal ? 'global' : 'project';
-  const report = applyRules({ ...sharedOpts, scope });
   if (isJson) {
     console.log(JSON.stringify(report, null, 2));
     return;
@@ -478,116 +498,173 @@ async function handleRules(args, resolvedProject, explicitProjectFlag, runtimeOp
   console.log(formatRuleReport(report));
 }
 
-async function handleHook(args, runtimeOptions = {}) {
+function parseConfigCliValue(raw) {
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  if (raw === 'null') return null;
+  if (/^-?\d+(\.\d+)?$/.test(raw)) return Number(raw);
+  if ((raw.startsWith('[') && raw.endsWith(']')) || (raw.startsWith('{') && raw.endsWith('}'))) {
+    try { return JSON.parse(raw); } catch {}
+  }
+  return raw;
+}
+
+async function handleAllowToggle(client, args, allowValue, project, runtimeOptions = {}) {
   if (args.includes('--help') || args.includes('-h')) {
+    const cmdName = allowValue ? 'allow' : 'disallow';
     console.log(`
-Usage: scriptdeck hook [antigravity|gemini|claude] [options]
+Usage: scriptdeck ${cmdName} <script> [--reset] [--json]
 
-Evaluate a shell tool hook payload from stdin and print the client decision JSON.
-
-Options:
-  --client <name>          Hook wire format: antigravity (default), gemini, or claude
-  -h, --help               Show this help message
+Sets or clears explicit execution permission in .scriptdeck.yaml.
 `);
     return;
   }
 
-  let client = null;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === '--client' && i + 1 < args.length) {
-      client = args[++i];
-    } else if (a.startsWith('--client=')) {
-      client = a.slice(9);
-    } else if (!a.startsWith('-') && client === null) {
-      client = a;
-    } else if (a.startsWith('-')) {
-      throw new Error(`Unknown option for 'hook': ${a}`);
+  const isJson = args.includes('--json');
+  const isReset = args.includes('--reset') || args.includes('--unset');
+  const scriptName = args.find((a) => !a.startsWith('-'));
+  if (!scriptName) {
+    throw new Error(`Missing script name. Usage: scriptdeck ${allowValue ? 'allow' : 'disallow'} <script>`);
+  }
+
+  const nextVal = isReset ? null : Boolean(allowValue);
+  let result;
+  if (client && typeof client.setConfig === 'function' && runtimeOptions.directDiskConfig !== true) {
+    try {
+      result = await client.setConfig({ setAllowed: { script: scriptName, allowed: nextVal } }, project);
+    } catch (err) {
+      if (err?.code && err.code !== 'ECONNREFUSED') throw err;
     }
   }
-
-  const normalized = (client || 'antigravity').toLowerCase();
-  if (!['antigravity', 'gemini', 'claude'].includes(normalized)) {
-    throw new Error(`Unknown hook client '${client}'. Use antigravity, gemini, or claude.`);
+  if (!result) {
+    result = updateProjectConfigDocument(project, (_doc, helpers) => {
+      helpers.setScriptAllowed(scriptName, nextVal);
+    }, { fromDir: __dirname, ...runtimeOptions });
   }
 
-  await runHookCommand({
-    client: normalized,
-    homeDir: runtimeOptions.homeDir,
-    configPath: runtimeOptions.configPath,
-    env: runtimeOptions.env,
-    readStdin: runtimeOptions.readStdin,
-    writeStdout: runtimeOptions.writeStdout,
-    coreProviders: runtimeOptions.coreProviders
-  });
+  if (isJson) {
+    console.log(JSON.stringify({ ok: true, script: scriptName, allowed: nextVal, configPath: result.configPath }, null, 2));
+    return;
+  }
+  const verb = nextVal === null ? 'Reset' : (nextVal ? 'Allowed' : 'Disallowed');
+  console.log(`\x1b[32m[scriptdeck]\x1b[0m ${verb} '${scriptName}' in ${result.configPath}`);
 }
 
-async function handleEnforce(args, runtimeOptions = {}) {
+async function handleConfig(client, args, project, runtimeOptions = {}) {
   if (args.includes('--help') || args.includes('-h')) {
     console.log(`
-Usage: scriptdeck enforce <enable|disable|status> [options]
-
-Toggle or inspect global strict hook enforcement (~/.scriptdeck/config.json).
-
-Subcommands:
-  enable                   Enable strict manifest-aware PreToolUse/BeforeTool hook blocking
-  disable                  Disable strict hook blocking (fail-open allow)
-  status                   Show current hook enforcement setting (default)
+Usage: scriptdeck config <show|init|set|unset|sync-schema> [key] [value] [options]
 
 Options:
+  --global                 Target ~/.scriptdeck/config.yaml instead of project .scriptdeck.yaml
   --json                   Output machine-readable JSON
   -h, --help               Show this help message
 `);
     return;
   }
 
-  let isJson = false;
-  let subcommand = null;
-  for (const a of args) {
-    if (a === '--json') {
-      isJson = true;
-    } else if (!a.startsWith('-') && subcommand === null) {
-      subcommand = a.toLowerCase();
-    } else if (a.startsWith('-')) {
-      throw new Error(`Unknown option for 'enforce': ${a}`);
+  const isGlobal = args.includes('--global') || args.includes('-g');
+  const isJson = args.includes('--json');
+  const positionals = args.filter((a) => !a.startsWith('-'));
+  const sub = (positionals[0] || 'show').toLowerCase();
+  const cfgOpts = { fromDir: __dirname, ...runtimeOptions };
+
+  if (sub === 'show') {
+    if (isGlobal) {
+      const globalCfg = readGlobalConfig(cfgOpts);
+      if (isJson) {
+        console.log(JSON.stringify(globalCfg, null, 2));
+        return;
+      }
+      console.log(`Global config (${globalCfg.configPath}):`);
+      console.log(JSON.stringify(globalCfg.data, null, 2));
+      return;
     }
-  }
-
-  const action = subcommand || 'status';
-  if (!['enable', 'disable', 'status'].includes(action)) {
-    throw new Error(`Unknown enforce subcommand '${subcommand}'. Use enable, disable, or status.`);
-  }
-
-  const cfgOpts = {
-    homeDir: runtimeOptions.homeDir,
-    configPath: runtimeOptions.configPath
-  };
-
-  let state;
-  if (action === 'enable') {
-    state = writeHookEnforcementConfig(true, cfgOpts);
-  } else if (action === 'disable') {
-    state = writeHookEnforcementConfig(false, cfgOpts);
-  } else {
-    state = readAgentRulesConfig(cfgOpts);
-  }
-
-  const effectiveEnabled = state.hookEnforcement !== false;
-  const result = {
-    action,
-    hookEnforcement: state.hookEnforcement,
-    effectiveEnabled,
-    configPath: state.configPath
-  };
-
-  if (isJson) {
-    console.log(JSON.stringify(result, null, 2));
+    const cfg = resolveEffectiveProjectConfig(project, cfgOpts);
+    if (isJson) {
+      console.log(JSON.stringify({
+        dir: cfg.dir,
+        enabled: cfg.enabled,
+        hasConfigFile: cfg.hasConfigFile,
+        configPath: cfg.configPath,
+        rootConfigPath: cfg.rootConfigPath,
+        globalConfigPath: cfg.globalConfigPath,
+        schemaUrl: cfg.schemaUrl,
+        defaults: cfg.defaults,
+        scripts: cfg.scripts
+      }, null, 2));
+      return;
+    }
+    console.log(`Project config (${cfg.configPath}, exists=${cfg.hasConfigFile}, enabled=${cfg.enabled}):`);
+    console.log(JSON.stringify({ defaults: cfg.defaults, scripts: cfg.scripts }, null, 2));
     return;
   }
 
-  const label = state.hookEnforcement === null ? 'default (enabled)' : String(state.hookEnforcement);
-  console.log(`ScriptDeck hook enforcement (${action}): hookEnforcement=${label} [effective=${effectiveEnabled ? 'enabled' : 'disabled'}]`);
-  console.log(`  Config: ${state.configPath}`);
+  if (sub === 'init') {
+    const updated = updateProjectConfigDocument(project, (_doc, helpers) => {
+      helpers.set(['enabled'], true);
+    }, cfgOpts);
+    if (isJson) {
+      console.log(JSON.stringify({ ok: true, configPath: updated.configPath, schemaUrl: updated.schemaUrl }, null, 2));
+      return;
+    }
+    console.log(`\x1b[32m[scriptdeck]\x1b[0m Initialized ${updated.configPath}`);
+    return;
+  }
+
+  if (sub === 'sync-schema') {
+    const synced = syncGlobalConfigOnUpdate({ ...cfgOpts, createIfMissing: true });
+    let projectSynced = null;
+    const existingCfg = resolveEffectiveProjectConfig(project, cfgOpts);
+    if (existingCfg.hasConfigFile) {
+      const raw = fs.readFileSync(existingCfg.configPath, 'utf8');
+      fs.writeFileSync(existingCfg.configPath, applySchemaHeader(raw, cfgOpts), 'utf8');
+      projectSynced = existingCfg.configPath;
+    }
+    const payload = { ok: true, ...synced, projectSynced };
+    if (isJson) {
+      console.log(JSON.stringify(payload, null, 2));
+      return;
+    }
+    console.log(`\x1b[32m[scriptdeck]\x1b[0m Synced schema (${synced.schemaUrl})`);
+    return;
+  }
+
+  if (sub === 'set' || sub === 'unset') {
+    const keyPath = positionals[1];
+    if (!keyPath) throw new Error(`Missing key path for 'config ${sub}'`);
+    const parts = keyPath.split('.').filter(Boolean);
+    const val = sub === 'set' ? parseConfigCliValue(positionals[2] ?? '') : undefined;
+    if (sub === 'set' && positionals.length < 3) {
+      throw new Error(`Missing value for 'config set ${keyPath}'`);
+    }
+
+    if (isGlobal) {
+      const updated = writeGlobalConfig((_doc, helpers) => {
+        if (sub === 'unset') helpers.unset(parts);
+        else helpers.set(parts, val);
+      }, cfgOpts);
+      if (isJson) {
+        console.log(JSON.stringify({ ok: true, ...updated }, null, 2));
+        return;
+      }
+      console.log(`\x1b[32m[scriptdeck]\x1b[0m Updated ${updated.configPath}`);
+      return;
+    }
+
+    const updated = updateProjectConfigDocument(project, (_doc, helpers) => {
+      if (sub === 'unset') helpers.unset(parts);
+      else helpers.set(parts, val);
+    }, cfgOpts);
+    if (isJson) {
+      console.log(JSON.stringify({ ok: true, configPath: updated.configPath, enabled: updated.enabled, defaults: updated.defaults, scripts: updated.scripts }, null, 2));
+      return;
+    }
+    console.log(`\x1b[32m[scriptdeck]\x1b[0m Updated ${updated.configPath}`);
+    return;
+  }
+
+  throw new Error(`Unknown config subcommand '${sub}'. Use show, init, set, unset, or sync-schema.`);
 }
 
 async function handleMcp(client, args) {
@@ -711,7 +788,7 @@ function formatRecentLogTail(entries, maxLines = 30) {
   return `${lines.slice(-maxLines).join('\n')}\n`;
 }
 
-async function handleRun(client, args, explicitRun = false, project = null) {
+async function handleRun(client, args, explicitRun = false, project = null, runtimeOptions = {}) {
   let isDetached = false;
   let isJson = false;
   let usePty = true;
@@ -742,6 +819,15 @@ async function handleRun(client, args, explicitRun = false, project = null) {
   if (!scriptName) {
     console.error('Error: No script specified.');
     process.exit(1);
+  }
+
+  const effectiveCfg = resolveEffectiveProjectConfig(project, { fromDir: __dirname, ...runtimeOptions });
+  if (effectiveCfg.enabled === false) {
+    throw new Error(`ScriptDeck is disabled for this project (${effectiveCfg.configPath}).`);
+  }
+  const scriptPolicy = effectiveCfg.resolveScriptPolicy(scriptName);
+  if (scriptPolicy.allowed === false) {
+    throw new Error(`Script '${scriptName}' is not allowed by ScriptDeck configuration (${effectiveCfg.configPath}).`);
   }
 
   const runPayload = {

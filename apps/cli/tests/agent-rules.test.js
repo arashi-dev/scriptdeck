@@ -13,9 +13,8 @@ import {
   inspectRuleFile,
   readAgentRulesConfig,
   writeAgentRulesConfig,
-  writeHookEnforcementConfig,
+  writeGlobalInstallerPrefs,
   getGlobalRuleTargets,
-  getProjectRuleTargets,
   applyRules
 } from '../src/agent-rules.js';
 
@@ -28,19 +27,17 @@ function withTempDir(fn) {
   }
 }
 
-test('agent-rules: rule block contains required guidance and stays compact', () => {
+test('agent-rules: rule block enforces MCP-only guidance with policy awareness and no CLI fallback', () => {
   assert.ok(SCRIPTDECK_RULE_BLOCK.startsWith(SCRIPTDECK_MARKER_START));
   assert.ok(SCRIPTDECK_RULE_BLOCK.endsWith(SCRIPTDECK_MARKER_END));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('scriptdeck_list_scripts'));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('scriptdeck_run_script'));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('scriptdeck_get_logs'));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('scriptdeck_stop_script'));
-  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('IsDaemon'));
-  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('detach: true'));
-  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('detach: false'));
-  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('sub-package'));
-  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('raw shell'));
-  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('infra-runner'));
+  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('allowed: false'));
+  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('enabled: false'));
+  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('MCP only'));
+  assert.ok(!SCRIPTDECK_RULE_BLOCK.includes('scriptdeck run'));
   assert.ok(Buffer.byteLength(SCRIPTDECK_RULE_BLOCK, 'utf8') < 2000);
 });
 
@@ -138,7 +135,7 @@ test('agent-rules: global discovery only writes detected clients and respects --
     fs.mkdirSync(path.join(homeDir, '.codex'), { recursive: true });
 
     const detected = getGlobalRuleTargets({ homeDir, platform: 'linux', appDataDir: '' });
-    assert.deepStrictEqual(detected.map(d => d.id), ['gemini', 'codex']);
+    assert.deepStrictEqual(detected.map(d => d.id), ['antigravity', 'codex']);
 
     const filtered = getGlobalRuleTargets({
       homeDir,
@@ -149,7 +146,6 @@ test('agent-rules: global discovery only writes detected clients and respects --
     assert.deepStrictEqual(filtered.map(d => d.id), ['codex']);
 
     const applyRes = applyRules({
-      scope: 'global',
       action: 'enable',
       homeDir,
       platform: 'linux',
@@ -164,20 +160,18 @@ test('agent-rules: global discovery only writes detected clients and respects --
 
     // Status reports detected vs undetected clearly
     const statusRes = applyRules({
-      scope: 'global',
       action: 'status',
       homeDir,
       platform: 'linux',
       appDataDir: ''
     });
-    const geminiStatus = statusRes.targets.find(t => t.id === 'gemini');
+    const antigravityStatus = statusRes.targets.find(t => t.id === 'antigravity');
     const claudeStatus = statusRes.targets.find(t => t.id === 'claude');
-    assert.strictEqual(geminiStatus.status, 'installed');
+    assert.strictEqual(antigravityStatus.status, 'installed');
     assert.strictEqual(claudeStatus.status, 'client_not_detected');
 
-    // Disabling global cleans up and updates config
+    // Disabling global cleans up and updates config.yaml
     const disableRes = applyRules({
-      scope: 'global',
       action: 'disable',
       homeDir,
       platform: 'linux',
@@ -189,58 +183,41 @@ test('agent-rules: global discovery only writes detected clients and respects --
   });
 });
 
-test('agent-rules: project targets default to AGENTS.md and support --target and dryRun', () => {
-  withTempDir((repoDir) => {
-    const defaultTargets = getProjectRuleTargets(repoDir, { action: 'enable' });
-    assert.deepStrictEqual(defaultTargets.map(t => t.label), ['AGENTS.md']);
+test('agent-rules: Cursor .mdc rule includes alwaysApply frontmatter and cleans up cleanly', () => {
+  withTempDir((homeDir) => {
+    fs.mkdirSync(path.join(homeDir, '.cursor'), { recursive: true });
+    applyRules({ action: 'enable', target: 'cursor', homeDir, platform: 'linux', appDataDir: '' });
+    const mdcPath = path.join(homeDir, '.cursor', 'rules', 'scriptdeck.mdc');
+    assert.strictEqual(fs.existsSync(mdcPath), true);
+    const content = fs.readFileSync(mdcPath, 'utf8');
+    assert.ok(content.includes('alwaysApply: true'));
+    assert.ok(content.includes(SCRIPTDECK_MARKER_START));
 
-    const dry = applyRules({ scope: 'project', action: 'enable', projectDir: repoDir, dryRun: true });
-    assert.strictEqual(dry.results[0].action, 'created');
-    assert.strictEqual(fs.existsSync(path.join(repoDir, 'AGENTS.md')), false);
-
-    applyRules({ scope: 'project', action: 'enable', projectDir: repoDir });
-    assert.strictEqual(fs.existsSync(path.join(repoDir, 'AGENTS.md')), true);
-    assert.strictEqual(fs.existsSync(path.join(repoDir, 'GEMINI.md')), false);
-    assert.strictEqual(fs.existsSync(path.join(repoDir, 'CLAUDE.md')), false);
-
-    // Explicitly add GEMINI.md and CLAUDE.md, then disable without --target cleans all three
-    applyRules({ scope: 'project', action: 'enable', projectDir: repoDir, target: 'gemini,claude' });
-    assert.strictEqual(fs.existsSync(path.join(repoDir, 'GEMINI.md')), true);
-    assert.strictEqual(fs.existsSync(path.join(repoDir, 'CLAUDE.md')), true);
-
-    const status = applyRules({ scope: 'project', action: 'status', projectDir: repoDir });
-    assert.strictEqual(status.targets.length, 3);
-    assert.ok(status.targets.every(t => t.status === 'installed'));
-
-    applyRules({ scope: 'project', action: 'disable', projectDir: repoDir });
-    assert.strictEqual(fs.existsSync(path.join(repoDir, 'AGENTS.md')), false);
-    assert.strictEqual(fs.existsSync(path.join(repoDir, 'GEMINI.md')), false);
-    assert.strictEqual(fs.existsSync(path.join(repoDir, 'CLAUDE.md')), false);
+    applyRules({ action: 'disable', target: 'cursor', homeDir, platform: 'linux', appDataDir: '' });
+    assert.strictEqual(fs.existsSync(mdcPath), false);
   });
 });
 
-test('agent-rules: config persistence preserves existing keys in ~/.scriptdeck/config.json', () => {
+test('agent-rules: YAML config persistence stores selectedAgents, defaultAllowed, and globalRulesEnabled', () => {
   withTempDir((homeDir) => {
-    const cfgPath = path.join(homeDir, '.scriptdeck', 'config.json');
-    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
-    fs.writeFileSync(cfgPath, JSON.stringify({ customKey: 'keep' }), 'utf8');
-
     const initial = readAgentRulesConfig({ homeDir });
     assert.strictEqual(initial.globalRulesEnabled, null);
-    assert.strictEqual(initial.hookEnforcement, null);
+    assert.strictEqual(initial.defaultAllowed, true);
+
+    writeGlobalInstallerPrefs(
+      { selectedAgents: ['antigravity', 'cursor'], defaultAllowed: false, globalRulesEnabled: true },
+      { homeDir }
+    );
+    const reloaded = readAgentRulesConfig({ homeDir });
+    assert.deepStrictEqual(reloaded.selectedAgents, ['antigravity', 'cursor']);
+    assert.strictEqual(reloaded.defaultAllowed, false);
+    assert.strictEqual(reloaded.globalRulesEnabled, true);
+    assert.ok(reloaded.configPath.endsWith('config.yaml'));
 
     writeAgentRulesConfig(false, { homeDir });
-    writeHookEnforcementConfig(true, { homeDir });
-    const reloaded = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    assert.strictEqual(reloaded.customKey, 'keep');
-    assert.strictEqual(reloaded.globalRulesEnabled, false);
-    assert.strictEqual(reloaded.hookEnforcement, true);
-    assert.ok(typeof reloaded.updatedAt === 'string');
-
-    writeHookEnforcementConfig(false, { homeDir });
-    const afterHookDisable = readAgentRulesConfig({ homeDir });
-    assert.strictEqual(afterHookDisable.globalRulesEnabled, false);
-    assert.strictEqual(afterHookDisable.hookEnforcement, false);
+    const afterDisable = readAgentRulesConfig({ homeDir });
+    assert.strictEqual(afterDisable.globalRulesEnabled, false);
+    assert.strictEqual(afterDisable.defaultAllowed, false);
   });
 });
 

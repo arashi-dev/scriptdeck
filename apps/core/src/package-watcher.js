@@ -1,9 +1,11 @@
 import fs from 'fs';
 import path from 'path';
 import { EventEmitter } from 'events';
+import { getGlobalConfigDir, PROJECT_CONFIG_FILENAMES } from '@scriptdeck/shared';
 import { detectPackageManager } from './pm-detector.js';
 import { canonicalizeDiskPath } from './project-resolver.js';
 
+const WATCHED_CONFIG_FILES = new Set(PROJECT_CONFIG_FILENAMES);
 const WATCHED_MANIFEST_FILES = new Set([
   'package.json',
   'Cargo.toml',
@@ -15,14 +17,19 @@ const WATCHED_MANIFEST_FILES = new Set([
   'bun.lockb',
   'uv.lock',
   'poetry.lock',
-  'Pipfile'
+  'Pipfile',
+  ...PROJECT_CONFIG_FILENAMES
 ]);
 
 export class PackageWatcher extends EventEmitter {
-  constructor(workspaceDir = process.cwd()) {
+  constructor(workspaceDir = process.cwd(), options = {}) {
     super();
     this.workspaceDir = canonicalizeDiskPath(path.resolve(workspaceDir)) || path.resolve(workspaceDir);
     this.packageJsonPath = path.join(this.workspaceDir, 'package.json');
+    this.configOptions = options;
+    this.globalConfigDir = getGlobalConfigDir(options);
+    this.globalWatcher = null;
+    this.globalDebounceTimer = null;
     this.watcher = null;
     this.debounceTimer = null;
     this.currentData = {
@@ -93,31 +100,57 @@ export class PackageWatcher extends EventEmitter {
     }
 
     const data = this.readPackageJson(dir);
-    let watcher = null;
     const entry = { currentData: data, watcher: null, debounceTimer: null };
     this.dirCache.set(dir, entry);
 
-    try {
-      const watchTarget = fs.existsSync(dir) ? dir : (fs.existsSync(path.join(dir, 'package.json')) ? path.join(dir, 'package.json') : null);
-      if (watchTarget) {
-        watcher = fs.watch(watchTarget, (_eventType, filename) => {
-          const baseName = filename ? path.basename(String(filename)) : null;
-          if (!baseName || WATCHED_MANIFEST_FILES.has(baseName) || watchTarget !== dir) {
-            if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
-            entry.debounceTimer = setTimeout(() => {
-              const oldScripts = entry.currentData?.scripts || {};
-              const updated = this.readPackageJson(dir);
-              entry.currentData = updated;
-              this.emit('change', updated, oldScripts, dir);
-            }, 150);
-          }
-        });
-        watcher.on('error', () => {});
-        entry.watcher = watcher;
-      }
-    } catch {}
+    const watchTarget = fs.existsSync(dir) ? dir : (fs.existsSync(path.join(dir, 'package.json')) ? path.join(dir, 'package.json') : null);
+    entry.watcher = this._attachDirWatcher(watchTarget, dir, entry, () => {
+      const oldScripts = entry.currentData?.scripts || {};
+      const updated = this.readPackageJson(dir);
+      entry.currentData = updated;
+      return { updated, oldScripts };
+    });
 
     return data;
+  }
+
+  _attachDirWatcher(watchTarget, dir, timerHolder, onReload) {
+    if (!watchTarget) return null;
+    try {
+      const watcher = fs.watch(watchTarget, (_eventType, filename) => {
+        const baseName = filename ? path.basename(String(filename)) : null;
+        if (!baseName || WATCHED_MANIFEST_FILES.has(baseName) || watchTarget !== dir) {
+          if (timerHolder.debounceTimer) clearTimeout(timerHolder.debounceTimer);
+          timerHolder.debounceTimer = setTimeout(() => {
+            const { updated, oldScripts } = onReload();
+            this.emit('change', updated, oldScripts, dir);
+            if (!baseName || WATCHED_CONFIG_FILES.has(baseName)) {
+              this.emit('config_changed', { dir, file: baseName || '.scriptdeck.yaml' });
+            }
+          }, 150);
+        }
+      });
+      watcher.on('error', () => {});
+      return watcher;
+    } catch {
+      return null;
+    }
+  }
+
+  _startGlobalConfigWatch() {
+    if (this.globalWatcher || !this.globalConfigDir || !fs.existsSync(this.globalConfigDir)) return;
+    try {
+      this.globalWatcher = fs.watch(this.globalConfigDir, (_eventType, filename) => {
+        const baseName = filename ? path.basename(String(filename)) : null;
+        if (!baseName || baseName === 'config.yaml' || baseName === 'config.yml') {
+          if (this.globalDebounceTimer) clearTimeout(this.globalDebounceTimer);
+          this.globalDebounceTimer = setTimeout(() => {
+            this.emit('config_changed', { dir: null, global: true, file: baseName || 'config.yaml' });
+          }, 150);
+        }
+      });
+      this.globalWatcher.on('error', () => {});
+    } catch {}
   }
 
   /**
@@ -152,25 +185,17 @@ export class PackageWatcher extends EventEmitter {
    */
   startWatching() {
     this.readPackageJson();
+    this._startGlobalConfigWatch();
 
     try {
       const target = fs.existsSync(this.workspaceDir)
         ? this.workspaceDir
         : (fs.existsSync(this.packageJsonPath) ? this.packageJsonPath : null);
-      if (target) {
-        this.watcher = fs.watch(target, (_eventType, filename) => {
-          const baseName = filename ? path.basename(String(filename)) : null;
-          if (!baseName || WATCHED_MANIFEST_FILES.has(baseName) || target === this.packageJsonPath) {
-            if (this.debounceTimer) clearTimeout(this.debounceTimer);
-            this.debounceTimer = setTimeout(() => {
-              const oldScripts = this.currentData.scripts;
-              const updated = this.readPackageJson();
-              this.emit('change', updated, oldScripts, this.workspaceDir);
-            }, 150);
-          }
-        });
-        this.watcher.on('error', () => {});
-      }
+      this.watcher = this._attachDirWatcher(target, this.workspaceDir, this, () => {
+        const oldScripts = this.currentData.scripts;
+        const updated = this.readPackageJson();
+        return { updated, oldScripts };
+      });
     } catch (err) {
       console.warn(`[package-watcher] Failed to start filesystem watcher:`, err.message);
     }
@@ -186,9 +211,17 @@ export class PackageWatcher extends EventEmitter {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    if (this.globalDebounceTimer) {
+      clearTimeout(this.globalDebounceTimer);
+      this.globalDebounceTimer = null;
+    }
     if (this.watcher) {
       this.watcher.close();
       this.watcher = null;
+    }
+    if (this.globalWatcher) {
+      this.globalWatcher.close();
+      this.globalWatcher = null;
     }
 
     for (const entry of this.dirCache.values()) {

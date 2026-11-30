@@ -56,6 +56,18 @@ export function formatScriptDuration(script) {
   return `${min}m ${sec % 60}s`;
 }
 
+export function renderDisallowedBadgeHtml(script) {
+  return script?.allowed === false
+    ? '<span class="agy-disallowed-badge" title="Disallowed for AI agents in .scriptdeck.yaml (manual UI run allowed)">disallowed</span>'
+    : '';
+}
+
+export function renderProjectDisabledBadgeHtml(enabled) {
+  return enabled === false
+    ? '<span class="agy-disabled-project-badge" title="ScriptDeck AI execution disabled in .scriptdeck.yaml">Disabled</span>'
+    : '';
+}
+
 function isYesNoPrompt(promptText) {
   return /\([yY]\/[nN]\)|\[[yY]\/[nN]\]/.test(promptText || '');
 }
@@ -81,7 +93,7 @@ function buildActionButtonsHtml(s, showRunnerPill = false) {
            <rect x="5" y="5" width="14" height="14" rx="2"></rect>
          </svg>
        </button>`
-    : `<button class="agy-btn-action run icon-btn" data-action="run" data-name="${safeName}" title="Run script" aria-label="Run ${safeName}">
+    : `<button class="agy-btn-action run icon-btn" data-action="run" data-name="${safeName}" title="${s.allowed === false ? 'Run manually (disallowed for AI)' : 'Run script'}" aria-label="Run ${safeName}">
          <svg class="agy-action-icon" viewBox="0 0 24 24" width="12" height="12" fill="currentColor">
            <polygon points="6 4 20 12 6 20 6 4"></polygon>
          </svg>
@@ -153,6 +165,7 @@ function buildRowInnerHtml(s, isFav, isSelected, showRunnerPill) {
         <div class="agy-script-title-line">
           <span class="agy-status-dot ${escapeHtml(status)}"></span>
           <span class="agy-script-name">${safeName}</span>
+          ${renderDisallowedBadgeHtml(s)}
           ${runnerBadge}
           ${metaText ? `<span class="${metaClass}">${escapeHtml(metaText)}</span>` : ''}
         </div>
@@ -201,6 +214,7 @@ export function renderPopover(popoverEl, options) {
     scripts = [],
     packageManager,
     project,
+    projectEnabled = true,
     searchQuery = '',
     selectedIndex = -1,
     focusSearch = false,
@@ -257,7 +271,8 @@ export function renderPopover(popoverEl, options) {
       itemsHtml = visibleScripts.map((s, idx) => {
         const isFav = favorites.has(s.name);
         const isSelected = idx === selectedIndex;
-        return `<div class="agy-script-item${isSelected ? ' selected' : ''}" data-script="${escapeHtml(s.name)}">${buildRowInnerHtml(s, isFav, isSelected, showRunnerPill)}</div>`;
+        const disallowedCls = s.allowed === false ? ' disallowed' : '';
+        return `<div class="agy-script-item${isSelected ? ' selected' : ''}${disallowedCls}" data-script="${escapeHtml(s.name)}">${buildRowInnerHtml(s, isFav, isSelected, showRunnerPill)}</div>`;
       }).join('');
     }
 
@@ -266,6 +281,9 @@ export function renderPopover(popoverEl, options) {
     const bannerHtml = updateBannerState
       ? renderUpdateBannerHtml({ ...updateBannerState, activeCount: effectiveActiveCount })
       : '';
+    const disabledBannerHtml = projectEnabled === false
+      ? '<div class="agy-project-disabled-banner">ScriptDeck disabled for AI in .scriptdeck.yaml (manual UI runs allowed)</div>'
+      : '';
 
     popoverEl.innerHTML = `
       <div class="agy-popover-header">
@@ -273,6 +291,7 @@ export function renderPopover(popoverEl, options) {
           ${TERMINAL_ICON_HEADER_SVG}
           <span class="project-title truncate" style="max-width: 190px;" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
           <span class="agy-pm-badge">${escapeHtml(pm)}</span>
+          ${renderProjectDisabledBadgeHtml(projectEnabled)}
         </div>
         <div class="agy-popover-header-actions">
           ${activeCount > 0 ? `<button class="agy-btn-action stop-all-btn" id="agy-btn-popover-stop-all" title="Stop all running scripts">Stop All (${activeCount})</button>` : ''}
@@ -280,6 +299,7 @@ export function renderPopover(popoverEl, options) {
         </div>
       </div>
       ${bannerHtml}
+      ${disabledBannerHtml}
       <div class="agy-script-list">${itemsHtml}</div>
     `;
 
@@ -329,6 +349,7 @@ export function renderPopover(popoverEl, options) {
           ${TERMINAL_ICON_HEADER_SVG}
           <span class="project-title" title=""></span>
           <span class="agy-pm-badge"></span>
+          <span class="agy-disabled-project-badge" id="agy-popover-disabled-badge" style="display:none;" title="ScriptDeck AI execution disabled in .scriptdeck.yaml">Disabled</span>
         </div>
         <div class="agy-popover-header-actions">
           <button class="agy-btn-action stop-all-btn" id="agy-btn-popover-stop-all" style="display:none;" title="Stop all running scripts">Stop All</button>
@@ -336,6 +357,7 @@ export function renderPopover(popoverEl, options) {
         </div>
       </div>
       <div class="agy-update-slot" id="agy-popover-update-slot"></div>
+      <div class="agy-project-disabled-banner" id="agy-popover-disabled-banner" style="display:none;">ScriptDeck disabled for AI in .scriptdeck.yaml (manual UI runs allowed)</div>
       <div class="agy-search-wrap">
         <input class="agy-search-input" type="text" placeholder="Filter scripts... (↑↓ Enter Esc)" aria-label="Filter scripts" />
       </div>
@@ -479,6 +501,14 @@ export function renderPopover(popoverEl, options) {
   if (pmBadge && pmBadge.textContent !== pm) {
     pmBadge.textContent = pm;
   }
+  const disabledBadge = popoverEl.querySelector('#agy-popover-disabled-badge');
+  if (disabledBadge) {
+    disabledBadge.style.display = projectEnabled === false ? 'inline-flex' : 'none';
+  }
+  const disabledBanner = popoverEl.querySelector('#agy-popover-disabled-banner');
+  if (disabledBanner) {
+    disabledBanner.style.display = projectEnabled === false ? 'block' : 'none';
+  }
   const stopAllBtn = popoverEl.querySelector('#agy-btn-popover-stop-all');
   if (stopAllBtn) {
     stopAllBtn.style.display = activeCount > 0 ? 'inline-flex' : 'none';
@@ -544,7 +574,11 @@ export function renderPopover(popoverEl, options) {
       row.className = 'agy-script-item';
     }
 
-    const nextClass = isSelected ? 'agy-script-item selected' : 'agy-script-item';
+    const nextClass = [
+      'agy-script-item',
+      isSelected ? 'selected' : '',
+      s.allowed === false ? 'disallowed' : ''
+    ].filter(Boolean).join(' ');
     if (row.className !== nextClass) {
       row.className = nextClass;
     }
@@ -557,6 +591,7 @@ export function renderPopover(popoverEl, options) {
     const nextSignature = JSON.stringify([
       s.status || 'idle',
       isFav,
+      s.allowed !== false,
       s.command || '',
       s.runner || '',
       s.exitCode ?? null,

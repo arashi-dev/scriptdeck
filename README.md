@@ -1,34 +1,36 @@
 # ScriptDeck
 
-Universal workspace script runner, interactive PTY terminal, and AI agent MCP control plane. Discover project scripts across ecosystems, control processes from IDE UI, CLI, or AI assistants, and keep runtime updated with single click or command.
+> Discover, configure, and run project scripts across an interactive terminal TUI, Antigravity IDE, and AI coding agents via MCP.
 
-- **Zero repo clone.** Single install command fetches signed release binary bundle.
-- **No build tools needed.** Node.js `>=18` only — no `pnpm`, `bun`, `turbo`, or C++ compiler required.
-- **Auto-update ready.** Daemon checks releases in background; UI banner + CLI hint prompt 1-step upgrade.
+---
 
 ## Showcase
 
 ### Workspace Sidebar & Popover
-Sidebar workspace headers with live process counts, search, favorites, stdin prompts, and instant script controls:
+Sidebar workspace headers with live process counts, search, favorites, stdin prompts, policy indicators (`disallowed` scripts sorted last with manual run support, `Disabled` project badge), and instant script controls:
 
 ![Workspace Sidebar & Popover](docs/screenshots/sidebar-popover.png)
 
 ### Global Command Deck & Update Banner
-Cross-project dashboard (`Ctrl+Shift+R` / `Cmd+Shift+R` / `Alt+Shift+S`), sidebar Command Deck pill, and 1-click update banner:
+Cross-project switcher (`Ctrl+Shift+R` / `Cmd+Shift+R` / `Alt+Shift+S`) with live active/failed triage and 1-click self-updates:
 
 ![Global Command Deck & Update Banner](docs/screenshots/command-deck.png)
 
 ### CLI Tables & Self-Update
-Color TTY workspace/process tables (`scriptdeck ls`, `scriptdeck ps`) and `scriptdeck update`:
+Rich CLI inspection tables with runner & allowance columns, running process overview, and zero-downtime version upgrades:
 
 ![CLI Terminal Output](docs/screenshots/cli-terminal.png)
 
 ### Live PTY Attach & Log Stream
-Interactive terminal attach (`scriptdeck attach`) with live output and `Ctrl+P, Ctrl+Q` detach:
+Attach interactively to running scripts (`stdin` pass-through + Ctrl+C signal forwarding) or inspect buffered output:
 
 ![Live PTY Attach](docs/screenshots/terminal-attach.png)
 
-## 1-Command Install
+---
+
+## 1-Command Global Install
+
+ScriptDeck installs globally once — no per-project setup files or `PreToolUse` shell hooks are required.
 
 ### Windows (PowerShell)
 ```powershell
@@ -42,119 +44,194 @@ curl -fsSL https://github.com/arashi-dev/scriptdeck/releases/latest/download/ins
 
 ### Cross-Platform (`npx`)
 ```bash
-npx -y scriptdeck setup
+npx scriptdeck
 ```
 
-Installer requirements & actions:
-- Requires **Node.js `>=18`**.
-- Downloads platform archive from GitHub Releases and verifies SHA-256 against `SHA256SUMS.txt` / `latest.json`.
-- Stages versioned runtime in `~/.scriptdeck/versions/<version>/` and activates `~/.scriptdeck/current.json`.
-- Installs `scriptdeck` CLI into `~/.scriptdeck/bin` and updates shell `PATH`.
-- Integrates Antigravity UI plugin + always-on background sidecar (`~/.gemini/config/plugins/scriptdeck`).
-- Registers `scriptdeck` MCP server across detected AI tools: Antigravity, Gemini CLI, Claude Code, Cursor, Codex, Windsurf, Zed, and OpenCode.
-- Optional flags: pass `--global-rule` or `--no-global-rule` to control global AI rule setup (or manage later via `scriptdeck rules`).
+During interactive installation (`scriptdeck setup-agent`), you can:
+1. Pick which detected AI clients to configure using a multi-select checklist (all detected clients selected by default) across **Antigravity**, **Gemini CLI**, **Claude Code**, **Claude Desktop**, **Cursor**, **Codex**, **OpenCode**, **Windsurf**, and **Zed**.
+2. Choose global **`defaults.allowed`** (`Y/n`, default `true`) stored in `~/.scriptdeck/config.yaml`.
+3. Enable or skip global MCP-first AI rules (`~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, `~/.cursor/rules/scriptdeck.mdc`, etc.), plus install both `/scriptdeck` and `/scriptdeck-setup` skills globally.
 
-## Core Features
+Non-interactive setup flags:
+```bash
+scriptdeck setup-agent --agents antigravity,claude,cursor --default-allowed --global-rule
+scriptdeck setup-agent --yes                  # Accept defaults for detected clients
+scriptdeck setup-agent --no-default-allowed   # Deny scripts unless explicitly allowed in .scriptdeck.yaml
+```
 
-- **Multi-Ecosystem Discovery:** Parses `package.json`, `Makefile`, `Taskfile.yml`, `justfile`, `Cargo.toml`, `pyproject.toml`, and `composer.json`.
-- **IDE UI + Global Command Deck:** Native sidebar headers, live badges, favorites, pinned scripts, collapsible log drawer, and cross-workspace Command Deck (`Ctrl+Shift+R` / `Cmd+Shift+R` / `Alt+Shift+S`).
-- **Full Interactive PTY:** Allocates real pseudo-terminals via `node-pty` so interactive dev servers, prompts, and ANSI UIs work cleanly.
-- **Process-Tree Cleanup:** Stops script plus spawned child processes cleanly with no orphan dev servers left behind.
-- **AI Agent MCP Bridge:** Exposes structured script discovery, execution, log inspection, stdin forwarding, and process termination over stdio MCP.
-- **Always-Fresh Daemon:** Sidecar lifecycle stays persistent across projects with 6h background update checks.
+---
+
+## Interactive TUI
+
+Run bare `scriptdeck` inside any project folder in a TTY to open the interactive terminal interface:
+
+```bash
+scriptdeck
+```
+
+| Key | Action |
+| :--- | :--- |
+| `↑` / `↓`, `j` / `k` | Navigate discovered scripts |
+| `Space` | Toggle per-script `allowed` (`yes` / `no`) in `.scriptdeck.yaml` |
+| `u` | Unset explicit script override (inherit `defaults.allowed`) |
+| `r` / `Enter` | Run manually in foreground (works even if `allowed: false`) |
+| `d` | Run manually detached in background |
+| `x` | Stop running script |
+| `l` | Attach to running script or view logs |
+| `e` | Open `.scriptdeck.yaml` in `$EDITOR` |
+| `/` | Filter scripts |
+| `q` | Quit TUI |
+
+Running `scriptdeck` in a non-TTY stream or passing `help` / `-h` / `--help` prints standard CLI usage help instead.
+
+---
+
+## Policy & YAML Configuration
+
+ScriptDeck resolves configuration in order from global defaults, optional enclosing monorepo root, and the package directory:
+
+1. Global: `~/.scriptdeck/config.yaml` (auto-migrates legacy `config.json`)
+2. Monorepo root: `<monorepo-root>/.scriptdeck.yaml` (if in a pnpm/npm/yarn/bun workspace)
+3. Package: `<project>/.scriptdeck.yaml` (`.scriptdeck.yml` read fallback)
+
+Every generated YAML config includes a version-pinned schema directive for IDE autocomplete & validation:
+
+```yaml
+# yaml-language-server: $schema=https://github.com/arashi-dev/scriptdeck/releases/download/v1.0.1/config.schema.json
+schema_version: 1
+enabled: true
+
+defaults:
+  allowed: true
+  detach: false
+  timeout_seconds: 45
+  pty: true
+  lines: 50
+  strip_ansi: true
+  allow_args: true
+
+scripts:
+  dev:
+    allowed: true
+    detach: true
+    description: Start local dev server
+  db:reset:
+    allowed: false
+    description: Destructive database reset (manual run only)
+```
+
+### Policy & Safety Model
+- **Safety-locked fields** (`enabled`, `allowed`, `env`, `cwd`, `allow_args`) can only be configured by humans (via `.scriptdeck.yaml`, TUI, CLI, or approval-gated `/scriptdeck-setup`); MCP runtime arguments for these fields are ignored.
+- **Overridable defaults** (`detach`, `timeout_seconds`, `pty`, `lines`, `strip_ansi`, and `args` when `allow_args: true`) apply automatically when omitted and can be tuned per MCP call.
+- **Enforcement without shell hooks:** Direct shell commands (`pnpm dev`) run freely without interception. ScriptDeck enforces `enabled` (`PROJECT_DISABLED`) and `allowed` (`SCRIPT_DISALLOWED`) on MCP and CLI runs, while human clicks in Antigravity UI and the TUI always allow manual execution (`forceManual: true`).
+- **Favorites stay UI-only:** Script stars/favorites live strictly in Antigravity IDE/daemon storage (`favorites-store.js`), never inside `.scriptdeck.yaml`.
+
+---
 
 ## Updates & Self-Upgrade
 
-ScriptDeck notifies when new release exists on GitHub Releases:
-
-- **Antigravity UI:** Sidebar pill shows `↑ vX.Y.Z`; Popover and Command Deck show Update banner. Click **Update Now** to upgrade in background (if scripts active, confirmation guard warns before stopping daemon and restarting sidecar).
 - **CLI:**
   ```bash
-  scriptdeck update --check   # Check latest release without installing
-  scriptdeck update           # Download, verify SHA-256, stage, swap runtime
-  scriptdeck update --force   # Re-stage even if version matches current
+  scriptdeck update --check   # Check GitHub Releases for a newer version
+  scriptdeck update           # Stage new runtime, refresh schema, and restart daemon
+  scriptdeck update --force   # Update immediately even if scripts are active
   ```
-- Interactive CLI prints quiet stderr hint when newer release cached (suppressed for `--json`, `mcp`, `update`, `uninstall`, `setup`, `--help`, `--version`).
-- Local monorepo dev checkouts run in `dev` mode and block self-overwrite (`DEV_MODE` guard).
+- **Antigravity UI:** Click the update banner inside the Popover or Command Deck.
+- Every update refreshes `~/.scriptdeck/config.schema.json`, migrates `config.yaml`, and updates the `$schema` URL to match the new version.
+
+---
 
 ## CLI Usage
 
-| Command | Action | Flags |
-| --- | --- | --- |
-| `scriptdeck ls` (`list`) | List workspace scripts | `--project <dir>`, `--json` |
-| `scriptdeck ps` | List running processes | `-a` (all workspaces), `--json` |
-| `scriptdeck run <script>` | Run workspace script | `-d` / `--detach`, `--project <dir>` |
-| `scriptdeck logs <script>` | View or stream logs | `-f`, `--tail <N>`, `--no-color` |
-| `scriptdeck stop <script>` | Stop running process tree | `-f` (force) |
-| `scriptdeck attach <script>` | Attach interactive PTY | Detach: `Ctrl+P, Ctrl+Q` |
-| `scriptdeck exec "<cmd>"` | Run shell command | `-d` / `--detach` |
-| `scriptdeck send <script> "<text>"` | Send stdin input line | — |
-| `scriptdeck daemon [status\|start\|stop]` | Manage background daemon | `-p` / `--port <port>` |
-| `scriptdeck mcp` | Start stdio MCP server | — |
-| `scriptdeck rules [enable\|disable\|status]` | Manage global AI rule | — |
-| `scriptdeck setup` | Re-run agent/plugin setup | `--global-rule`, `--no-global-rule` |
-| `scriptdeck update` | Self-update runtime | `--check`, `--force` |
-| `scriptdeck uninstall` | Remove integration/runtime | `--purge` |
-| `scriptdeck --version` (`-v`) | Print runtime version | — |
+```bash
+scriptdeck                                   # Open interactive TUI (in TTY)
+scriptdeck ls                                # List discovered scripts & policy status
+scriptdeck run <script> [--detach] [-- args] # Run script (enforces enabled/allowed)
+scriptdeck <script> [args]                   # Implicit run shorthand
+scriptdeck stop <script|all>                 # Stop a running script or all in project
+scriptdeck restart <script>                  # Restart a script cleanly
+scriptdeck logs <script> [-f]                # View logs or attach live
+scriptdeck ps                                # List active scripts across workspaces
 
-## MCP Tools (AI Agents)
+scriptdeck allow <script>                    # Set scripts.<name>.allowed: true
+scriptdeck disallow <script>                 # Set scripts.<name>.allowed: false
+scriptdeck config show                       # Inspect effective merged config & layers
+scriptdeck config init                       # Create .scriptdeck.yaml with versioned schema
+scriptdeck config set <key> <value>          # Update config key
+scriptdeck config unset <key>                # Remove override key
+scriptdeck config sync-schema                # Refresh local schema & YAML $schema headers
+
+scriptdeck setup-agent [flags]               # Re-run multi-client setup & skill sync
+scriptdeck rules [status|enable|disable]     # Manage global AI agent rule blocks
+scriptdeck daemon [start|stop|status]        # Control shared Core Daemon
+scriptdeck mcp                               # Start stdio MCP server for AI agents
+scriptdeck update [--check] [--force]        # Self-update ScriptDeck
+```
+
+---
+
+## MCP Tools & `/scriptdeck-setup` (AI Agents)
+
+AI agents interact with ScriptDeck **strictly through MCP tools** (no CLI fallback is instructed in agent rules or skills):
 
 | Tool | Purpose |
-| --- | --- |
-| `scriptdeck_list_scripts` | Discover scripts across configured ecosystems |
-| `scriptdeck_run_script` | Run script (`detach: true` fast return for servers; `detach: false` waits for output) |
-| `scriptdeck_get_logs` | Read captured stdout/stderr (`lines`, `strip_ansi: true`) |
-| `scriptdeck_stop_script` | Stop running script and child process tree |
-| `scriptdeck_send_input` | Send stdin / interactive answers to running process |
+| :--- | :--- |
+| `scriptdeck_list_scripts` | Discover scripts, effective `allowed` / `enabled` policy, defaults, and live statuses |
+| `scriptdeck_run_script` | Run an allowed script with configured defaults and optional overridable args |
+| `scriptdeck_stop_script` | Stop an active script in a project |
+| `scriptdeck_restart_script` | Restart a running or failed script cleanly |
+| `scriptdeck_get_logs` | Read buffered logs (respecting configured `lines` and `strip_ansi` defaults) |
+| `scriptdeck_list_projects` | List known workspace projects and whether each is enabled |
+| `scriptdeck_get_config` | Inspect effective config layers and `.scriptdeck.yaml` path |
+| `scriptdeck_set_config` | Apply `.scriptdeck.yaml` changes (requires explicit `user_approved: true`) |
+
+Agents also receive two global skills:
+- **`/scriptdeck`** — Operate dev servers, tests, builds, and logs exclusively through MCP tools while respecting disabled/disallowed policy.
+- **`/scriptdeck-setup`** — Audit project scripts via `scriptdeck_list_scripts`, clarify ambiguous scripts with the user, present a proposed `.scriptdeck.yaml` policy table, wait for explicit approval, and apply via `scriptdeck_set_config`.
+
+---
 
 ## Uninstall
 
-Remove staged runtime, CLI wrapper, Antigravity plugin, and sidecar while keeping `~/.scriptdeck/config.json`:
-
 ```bash
-scriptdeck uninstall
+node ~/.scriptdeck/current/scripts/uninstall-plugin.js
 ```
 
-Remove everything including `~/.scriptdeck`, MCP registrations, skills, and global rules:
+To remove the global runtime binary folder as well, delete `~/.scriptdeck` (`%USERPROFILE%\.scriptdeck` on Windows).
 
-```bash
-scriptdeck uninstall --purge
-```
+---
 
 ## Monorepo & Development
 
 ```text
 apps/
-  core/              Daemon, HTTP/WS API, PTY manager, self-updater
-  cli/               CLI client + stdio MCP bridge
-  antigravity/       IDE UI injector bundle, sidecar manifest, skills
+  core/          # Background Core Daemon (HTTP/WS server, PTY runner, YAML watcher, updater)
+  cli/           # `scriptdeck` CLI, raw-ANSI TUI, MCP stdio server, 9-client rules registry
+  antigravity/   # Antigravity IDE injector UI bundle, skills (/scriptdeck, /scriptdeck-setup), rules
 packages/
-  shared/            Shared constants, API routes, semver/manifest helpers
-  scriptdeck-npm/    Thin `scriptdeck` npm bootstrapper
-scripts/             Setup, OS installers, packager, release bumper, screenshots
+  shared/        # Workspace config/YAML engine, versioned JSON Schema, shared routes & helpers
+  scriptdeck-npm/# Thin `npx scriptdeck` installer wrapper
+scripts/         # setup-agent, install.ps1/.sh, package-release, generate-manifest, release
 ```
-
-Run local development workflow (requires Node.js `>=18`, `pnpm`, `bun`):
 
 ```bash
 pnpm install
 pnpm run build
 pnpm run lint
 pnpm test
-pnpm run setup:agent
-node scripts/capture-screenshots.mjs
+node --test scripts/tests/*.test.js
 ```
 
 ### Releasing (Maintainers)
 
-Tag-driven GitHub Actions pipeline builds platform archives, publishes `latest.json` + `SHA256SUMS.txt` + `CHANGELOG.md` notes, and publishes `scriptdeck` to npm:
-
 ```bash
-pnpm release patch --dry-run
-pnpm release patch
+node scripts/release.js patch --dry-run
+node scripts/release.js minor
 ```
 
-Full setup, `NPM_TOKEN` / Trusted Publishing config, `workflow_dispatch` fallback, and rollback runbook: [docs/RELEASING.md](docs/RELEASING.md).
+Publishing a `vX.Y.Z` tag triggers `.github/workflows/release.yml` to package self-contained runtime archives, generate `latest.json` + `SHA256SUMS.txt`, upload `config.schema.json` alongside installers to GitHub Releases, and publish the `scriptdeck` npm wrapper.
+
+---
 
 ## License
 

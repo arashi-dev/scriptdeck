@@ -213,10 +213,11 @@ jobs:
           path: dist/releases
           merge-multiple: true
 
-      - name: Copy installer scripts & generate latest.json + SHA256SUMS.txt
+      - name: Copy installer scripts, config schema & generate latest.json + SHA256SUMS.txt
         run: |
           cp scripts/install.sh dist/releases/install.sh
           cp scripts/install.ps1 dist/releases/install.ps1
+          cp packages/shared/schemas/config.schema.json dist/releases/config.schema.json
           node scripts/generate-manifest.js --dir dist/releases --version "${{ needs.prepare.outputs.version }}" --tag "${{ needs.prepare.outputs.tag }}" --repo "${{ github.repository }}"
 
       - name: Create GitHub Release

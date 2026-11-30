@@ -3,7 +3,14 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { WS_EVENT_TYPES, getRuntimeVersion, getInstallMode } from '@scriptdeck/shared';
+import {
+  WS_EVENT_TYPES,
+  getRuntimeVersion,
+  getInstallMode,
+  resolveEffectiveProjectConfig,
+  applyProjectConfigPatch,
+  updateProjectConfigDocument
+} from '@scriptdeck/shared';
 import { ProjectResolver } from './project-resolver.js';
 import { FavoritesStore, normalizeProjectKey } from './favorites-store.js';
 import { ScriptDiscoveryRegistry } from './discovery/registry.js';
@@ -152,6 +159,52 @@ export class ScriptRunnerServer {
         packageManager: updated.packageManager
       });
     });
+
+    // Forward YAML config changes
+    this.packageWatcher.on('config_changed', (evt) => {
+      const meta = evt?.dir ? this._resolveProjectMeta(null, evt.dir) : { dir: null, labels: [] };
+      this.broadcast({
+        type: WS_EVENT_TYPES.CONFIG_CHANGED,
+        dir: meta.dir || evt?.dir || null,
+        labels: meta.labels || [],
+        global: Boolean(evt?.global),
+        file: evt?.file || null
+      });
+    });
+  }
+
+  _getProjectConfig(targetDir) {
+    return resolveEffectiveProjectConfig(targetDir, this.runtimeOptions);
+  }
+
+  _evaluateRunGate(targetDir, scriptName, runOptions = {}) {
+    const cfg = this._getProjectConfig(targetDir);
+    const policy = cfg.resolveScriptPolicy(scriptName);
+    const forceManual = Boolean(runOptions.forceManual || runOptions.manualOverride);
+
+    if (!forceManual && cfg.enabled === false) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'PROJECT_DISABLED',
+        error: `ScriptDeck is disabled for this project (${cfg.configPath}).`,
+        cfg,
+        policy
+      };
+    }
+
+    if (!forceManual && policy.allowed === false) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'SCRIPT_DISALLOWED',
+        error: `Script '${scriptName}' is not allowed by ScriptDeck configuration (${cfg.configPath}).`,
+        cfg,
+        policy
+      };
+    }
+
+    return { ok: true, cfg, policy };
   }
 
   /**
@@ -382,13 +435,31 @@ export class ScriptRunnerServer {
           const pm = pkgData.packageManager;
           const statuses = this.processManager.getAllScriptStatuses(projectParam, targetDir, authoritativeDir);
           const favorites = this.favoritesStore.getFavorites(projectParam, targetDir);
+          const projectCfg = this._getProjectConfig(targetDir);
 
           const scriptMap = new Map();
+
+          const attachPolicyFields = (entry) => {
+            const policy = projectCfg.resolveScriptPolicy(entry.name);
+            return {
+              ...entry,
+              allowed: policy.allowed,
+              allowedSource: policy.allowedSource,
+              description: policy.description,
+              detach: policy.detach,
+              timeout_seconds: policy.timeout_seconds,
+              pty: policy.pty,
+              lines: policy.lines,
+              strip_ansi: policy.strip_ansi,
+              args: policy.args,
+              allow_args: policy.allow_args
+            };
+          };
 
           // 1. Multi-ecosystem discovered scripts (Node, Rust, Python, etc.)
           const discovered = this.discoveryRegistry.discover(targetDir);
           for (const item of discovered) {
-            scriptMap.set(item.name, {
+            scriptMap.set(item.name, attachPolicyFields({
               name: item.name,
               command: item.command,
               rawCommand: item.rawCommand || item.command,
@@ -401,14 +472,14 @@ export class ScriptRunnerServer {
               isFavorite: favorites.has(item.name),
               prompt: statuses[item.name]?.prompt || null,
               metadata: item.metadata || null
-            });
+            }));
           }
 
           // 2. Fallback for mock or packageWatcher memory cache
           if (pkgData && pkgData.scripts) {
             for (const [name, command] of Object.entries(pkgData.scripts)) {
               if (!scriptMap.has(name)) {
-                scriptMap.set(name, {
+                scriptMap.set(name, attachPolicyFields({
                   name,
                   command: `${pm?.command || 'npm'} ${[...(pm?.runArgs || ['run']), name].join(' ')}`.trim(),
                   rawCommand: command,
@@ -421,7 +492,7 @@ export class ScriptRunnerServer {
                   isFavorite: favorites.has(name),
                   prompt: statuses[name]?.prompt || null,
                   metadata: { packageManager: pm }
-                });
+                }));
               }
             }
           }
@@ -435,8 +506,88 @@ export class ScriptRunnerServer {
             dir: targetDir,
             labels: meta.labels,
             packageManager: pm,
+            enabled: projectCfg.enabled,
+            hasConfigFile: projectCfg.hasConfigFile,
+            configPath: projectCfg.configPath,
+            defaults: projectCfg.defaults,
             scripts: list
           }));
+          return;
+        }
+
+        // REST API: Read resolved & raw project configuration
+        if (url.pathname === '/api/config' && req.method === 'GET') {
+          const targetDir = resolveTargetDir();
+          const cfg = this._getProjectConfig(targetDir);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            project: projectParam,
+            dir: cfg.dir,
+            enabled: cfg.enabled,
+            hasConfigFile: cfg.hasConfigFile,
+            configPath: cfg.configPath,
+            rootConfigPath: cfg.rootConfigPath,
+            globalConfigPath: cfg.globalConfigPath,
+            schemaUrl: cfg.schemaUrl,
+            parseError: cfg.parseError,
+            defaults: cfg.defaults,
+            scripts: cfg.scripts,
+            rawTarget: cfg.rawTarget,
+            globalData: cfg.globalData
+          }));
+          return;
+        }
+
+        // REST API: Update project .scriptdeck.yaml configuration
+        if (url.pathname === '/api/config' && req.method === 'POST') {
+          const targetDir = resolveTargetDir();
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', () => {
+            try {
+              const payload = body && body.trim() ? JSON.parse(body) : {};
+              let updated;
+              if (payload.setAllowed && typeof payload.setAllowed === 'object') {
+                const { script, allowed } = payload.setAllowed;
+                if (!script) throw new Error('Missing script name for setAllowed');
+                updated = updateProjectConfigDocument(targetDir, (_doc, helpers) => {
+                  helpers.setScriptAllowed(script, allowed);
+                }, this.runtimeOptions);
+              } else {
+                const patch = payload.patch && typeof payload.patch === 'object' ? payload.patch : payload;
+                updated = applyProjectConfigPatch(targetDir, patch, this.runtimeOptions);
+              }
+
+              const meta = this._resolveProjectMeta(projectParam, targetDir);
+              this.broadcast({
+                type: WS_EVENT_TYPES.CONFIG_CHANGED,
+                project: projectParam,
+                dir: meta.dir || targetDir,
+                labels: meta.labels || [],
+                enabled: updated.enabled
+              });
+
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: true,
+                project: projectParam,
+                dir: updated.dir,
+                enabled: updated.enabled,
+                hasConfigFile: updated.hasConfigFile,
+                configPath: updated.configPath,
+                schemaUrl: updated.schemaUrl,
+                defaults: updated.defaults,
+                scripts: updated.scripts,
+                rawTarget: updated.rawTarget
+              }));
+            } catch (err) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: false,
+                error: err.message
+              }));
+            }
+          });
           return;
         }
 
@@ -554,6 +705,20 @@ export class ScriptRunnerServer {
               if (body) runOptions = JSON.parse(body);
             } catch {}
 
+            const gate = this._evaluateRunGate(targetDir, scriptName, runOptions);
+            if (!gate.ok) {
+              res.writeHead(gate.status, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: false,
+                code: gate.code,
+                script: scriptName,
+                project: projectParam,
+                dir: targetDir,
+                error: gate.error
+              }));
+              return;
+            }
+
             const discoveredScript = this.discoveryRegistry.findScript(targetDir, scriptName);
             const pkgData = this.packageWatcher.getPackageDataForDir(targetDir);
             const pm = discoveredScript?.metadata?.packageManager || pkgData?.packageManager;
@@ -573,7 +738,8 @@ export class ScriptRunnerServer {
               {
                 ...runOptions,
                 authoritativeDir,
-                discoveredScript
+                discoveredScript,
+                policy: gate.policy
               }
             );
 
@@ -621,6 +787,20 @@ export class ScriptRunnerServer {
               if (body) runOptions = JSON.parse(body);
             } catch {}
 
+            const gate = this._evaluateRunGate(targetDir, scriptName, runOptions);
+            if (!gate.ok) {
+              res.writeHead(gate.status, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: false,
+                code: gate.code,
+                script: scriptName,
+                project: projectParam,
+                dir: targetDir,
+                error: gate.error
+              }));
+              return;
+            }
+
             const discoveredScript = this.discoveryRegistry.findScript(targetDir, scriptName);
             const pkgData = this.packageWatcher.getPackageDataForDir(targetDir);
             const pm = discoveredScript?.metadata?.packageManager || pkgData?.packageManager;
@@ -633,7 +813,8 @@ export class ScriptRunnerServer {
               {
                 ...runOptions,
                 authoritativeDir,
-                discoveredScript
+                discoveredScript,
+                policy: gate.policy
               }
             );
 

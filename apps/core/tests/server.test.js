@@ -614,3 +614,99 @@ test('ScriptRunnerServer: emits WS sync snapshot, canonical dir/labels, and hand
     } catch {}
   }
 });
+
+test('ScriptRunnerServer: enforces .scriptdeck.yaml policy, exposes /api/config, and allows forceManual', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-server-policy-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const projDir = path.join(tmpRoot, 'app');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(projDir, 'package.json'),
+    JSON.stringify({ name: 'policy-app', scripts: { dev: 'node -e "console.log(1)"', danger: 'node -e "console.log(2)"' } }),
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(projDir, '.scriptdeck.yaml'),
+    'scripts:\n  dev:\n    allowed: true\n    detach: true\n    description: Local server\n  danger:\n    allowed: false\n',
+    'utf8'
+  );
+
+  const pkgWatcher = new PackageWatcher(projDir, { homeDir, env: {} });
+  pkgWatcher.startWatching();
+  const procMgr = new ProcessManager(projDir);
+  const notif = new NotificationService();
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    runtimeOptions: { homeDir, env: {}, version: '1.2.0' },
+    port: 0
+  });
+
+  const port = await server.start();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const scriptsRes = await fetch(`${baseUrl}/api/scripts?project=${encodeURIComponent(projDir)}`);
+    assert.strictEqual(scriptsRes.status, 200);
+    const scriptsJson = await scriptsRes.json();
+    assert.strictEqual(scriptsJson.enabled, true);
+    assert.strictEqual(scriptsJson.hasConfigFile, true);
+    const devItem = scriptsJson.scripts.find((s) => s.name === 'dev');
+    const dangerItem = scriptsJson.scripts.find((s) => s.name === 'danger');
+    assert.strictEqual(devItem.allowed, true);
+    assert.strictEqual(devItem.detach, true);
+    assert.strictEqual(devItem.description, 'Local server');
+    assert.strictEqual(dangerItem.allowed, false);
+    assert.strictEqual(dangerItem.allowedSource, 'explicit');
+
+    // Disallowed script rejected without forceManual
+    const blockedRes = await fetch(`${baseUrl}/api/scripts/danger/run?project=${encodeURIComponent(projDir)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usePty: false })
+    });
+    assert.strictEqual(blockedRes.status, 403);
+    const blockedJson = await blockedRes.json();
+    assert.strictEqual(blockedJson.code, 'SCRIPT_DISALLOWED');
+
+    // Manual override succeeds
+    const manualRes = await fetch(`${baseUrl}/api/scripts/danger/run?project=${encodeURIComponent(projDir)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usePty: false, forceManual: true })
+    });
+    assert.strictEqual(manualRes.status, 200);
+    const manualJson = await manualRes.json();
+    assert.strictEqual(manualJson.ok, true);
+
+    // Disable project via POST /api/config and verify PROJECT_DISABLED
+    const cfgPost = await fetch(`${baseUrl}/api/config?project=${encodeURIComponent(projDir)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false })
+    });
+    assert.strictEqual(cfgPost.status, 200);
+    const cfgJson = await cfgPost.json();
+    assert.strictEqual(cfgJson.enabled, false);
+
+    const disabledRun = await fetch(`${baseUrl}/api/scripts/dev/run?project=${encodeURIComponent(projDir)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usePty: false })
+    });
+    assert.strictEqual(disabledRun.status, 403);
+    const disabledJson = await disabledRun.json();
+    assert.strictEqual(disabledJson.code, 'PROJECT_DISABLED');
+
+    const cfgGet = await fetch(`${baseUrl}/api/config?project=${encodeURIComponent(projDir)}`);
+    assert.strictEqual(cfgGet.status, 200);
+    const cfgGetJson = await cfgGet.json();
+    assert.strictEqual(cfgGetJson.enabled, false);
+  } finally {
+    await procMgr.stopAll();
+    pkgWatcher.stopWatching();
+    await server.stop();
+    try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+  }
+});

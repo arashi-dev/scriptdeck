@@ -55,7 +55,7 @@ try {
     console.log('Cleaned up previous plugin directory.');
   }
 
-  copyDirRecursive(pluginDir, targetPluginDir, new Set(['node_modules', '.turbo', 'tests', 'sidecars']));
+  copyDirRecursive(pluginDir, targetPluginDir, new Set(['node_modules', '.turbo', 'tests', 'sidecars', 'hooks', 'hooks.json']));
   console.log('✅ Installed plugin into Antigravity plugins directory.');
 
   const { antigravityMcp } = getAgentConfigPaths();

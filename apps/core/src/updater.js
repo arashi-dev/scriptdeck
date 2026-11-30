@@ -17,7 +17,8 @@ import {
   readCurrentManifest,
   writeCurrentManifest,
   writeFileAtomic,
-  ensureStagedLaunchers
+  ensureStagedLaunchers,
+  syncGlobalConfigOnUpdate
 } from '@scriptdeck/shared';
 
 const execFileAsync = promisify(execFile);
@@ -265,7 +266,17 @@ async function downloadToFile(url, destPath, fetchImpl = globalThis.fetch) {
   return destPath;
 }
 
-async function refreshPluginAndIntegrations(stagedVersionDir, options = {}) {
+async function refreshPluginAndIntegrations(stagedVersionDir, targetVersion, options = {}) {
+  try {
+    const stagedSchema = path.join(stagedVersionDir, 'packages', 'shared', 'schemas', 'config.schema.json');
+    syncGlobalConfigOnUpdate({
+      ...options,
+      version: targetVersion,
+      fromDir: stagedVersionDir,
+      ...(fs.existsSync(stagedSchema) ? { schemaPath: stagedSchema } : {})
+    });
+  } catch {}
+
   const setupScriptPath = path.join(stagedVersionDir, 'scripts', 'setup-agent.js');
   if (fs.existsSync(setupScriptPath)) {
     try {
@@ -370,7 +381,7 @@ export async function stageUpdateVersion(options = {}) {
     fs.renameSync(stagingDir, targetDir);
 
     ensureStagedLaunchers({ ...options, scriptdeckHome: home });
-    await refreshPluginAndIntegrations(targetDir, options);
+    await refreshPluginAndIntegrations(targetDir, targetVersion, options);
 
     return {
       ok: true,

@@ -258,3 +258,49 @@ test('updater: selectPlatformAsset falls back from win32-arm64 to win32-x64 and 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('updater: applyUpdate syncs ~/.scriptdeck/config.schema.json and updates config.yaml $schema URL', async () => {
+  const { tmpRoot, homeDir, scriptdeckHome, currentVerDir } = makeTempEnv();
+  try {
+    fs.writeFileSync(
+      path.join(scriptdeckHome, 'config.yaml'),
+      '# yaml-language-server: $schema=https://github.com/arashi-dev/scriptdeck/releases/download/v1.0.0/config.schema.json\nschema_version: 1\ndefaults:\n  allowed: false\n',
+      'utf8'
+    );
+
+    const payloadSrc = path.join(tmpRoot, 'payload-schema');
+    fs.mkdirSync(path.join(payloadSrc, 'packages', 'shared', 'schemas'), { recursive: true });
+    fs.writeFileSync(path.join(payloadSrc, 'runtime-manifest.json'), JSON.stringify({ version: '1.5.0' }), 'utf8');
+    fs.writeFileSync(path.join(payloadSrc, 'packages', 'shared', 'schemas', 'config.schema.json'), '{"title":"v1.5.0"}', 'utf8');
+
+    const archivePath = path.join(tmpRoot, 'scriptdeck-1.5.0.tar.gz');
+    await execFileAsync('tar', ['-czf', archivePath, '-C', payloadSrc, '.']);
+    const archiveBuf = fs.readFileSync(archivePath);
+    const sha256 = crypto.createHash('sha256').update(archiveBuf).digest('hex');
+
+    const platKey = `${process.platform}-${process.arch}`;
+    const res = await applyUpdate({
+      homeDir,
+      scriptdeckHome,
+      fromDir: currentVerDir,
+      ignoreEnv: true,
+      viaDaemon: false,
+      manifest: {
+        version: '1.5.0',
+        platforms: {
+          [platKey]: { url: 'https://example.invalid/scriptdeck-1.5.0.tar.gz', sha256 }
+        }
+      },
+      fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => archiveBuf })
+    });
+
+    assert.strictEqual(res.ok, true);
+    const syncedSchema = fs.readFileSync(path.join(scriptdeckHome, 'config.schema.json'), 'utf8');
+    assert.strictEqual(syncedSchema, '{"title":"v1.5.0"}');
+    const syncedYaml = fs.readFileSync(path.join(scriptdeckHome, 'config.yaml'), 'utf8');
+    assert.ok(syncedYaml.includes('/v1.5.0/config.schema.json'));
+    assert.ok(syncedYaml.includes('allowed: false'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

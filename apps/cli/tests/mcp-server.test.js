@@ -11,9 +11,13 @@ import {
   TOOLS,
   handleListScripts,
   handleRunScript,
+  handleRestartScript,
   handleGetLogs,
   handleStopScript,
-  handleSendInput
+  handleSendInput,
+  handleListProjects,
+  handleGetConfig,
+  handleSetConfig
 } from '../src/mcp-server.js';
 
 test('mcp-server: stripAnsi correctly strips ANSI color and escape codes', () => {
@@ -359,4 +363,96 @@ test('mcp-server: runCli suppresses update notice when invoking mcp even when up
     console.log = origLog;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('mcp-server: enforces allowed:false / enabled:false, merges config defaults, and handles new MCP tools', async () => {
+  const sent = [];
+  let setConfigCalls = 0;
+  let lastRunOpts = null;
+
+  const mockClient = {
+    getScripts: async () => ({
+      enabled: true,
+      hasConfigFile: true,
+      configPath: '/proj/.scriptdeck.yaml',
+      defaults: { allowed: true, detach: false, timeout_seconds: 45 },
+      scripts: [
+        { name: 'dev', command: 'pnpm dev', allowed: true, allowedSource: 'explicit', detach: true, description: 'Dev server' },
+        { name: 'danger', command: 'pnpm danger', allowed: false, allowedSource: 'explicit' },
+        { name: 'locked', command: 'pnpm locked', allowed: true, allow_args: false, args: ['--safe'] }
+      ]
+    }),
+    runScript: async (name, opts) => {
+      lastRunOpts = opts;
+      return { status: 'running', pid: 777 };
+    },
+    restartScript: async (name, opts) => {
+      lastRunOpts = opts;
+      return { status: 'running', pid: 888 };
+    },
+    getLogs: async () => ({ status: 'running', logs: [{ text: 'ready\n' }] }),
+    getProjects: async () => ({ projects: [{ label: 'proj', dir: '/proj' }] }),
+    getPs: async () => ({ scripts: [{ name: 'dev', status: 'running', pid: 777 }] }),
+    getConfig: async () => ({ enabled: true, configPath: '/proj/.scriptdeck.yaml', defaults: { allowed: true } }),
+    setConfig: async (patch) => {
+      setConfigCalls++;
+      return { ok: true, applied: patch };
+    }
+  };
+
+  const server = new McpServer(mockClient, (r) => sent.push(r), '/proj');
+
+  // 1. Disallowed script returns isError: true
+  await server.handleMessage({
+    jsonrpc: '2.0',
+    id: 10,
+    method: 'tools/call',
+    params: { name: 'scriptdeck_run_script', arguments: { script: 'danger' } }
+  });
+  assert.strictEqual(sent[0].result.isError, true);
+  assert.ok(sent[0].result.content[0].text.includes('not allowed'));
+
+  // 2. Omitted detach inherits script config detach: true
+  const devRes = await handleRunScript(mockClient, { script: 'dev', project: '/proj' });
+  assert.strictEqual(devRes.mode, 'detached');
+  assert.strictEqual(devRes.pid, 777);
+
+  // 3. allow_args: false rejects runtime args
+  await assert.rejects(
+    () => handleRunScript(mockClient, { script: 'locked', args: ['--extra'], project: '/proj' }),
+    /disallows extra CLI arguments/
+  );
+
+  // 4. scriptdeck_restart_script uses config defaults
+  const restartRes = await handleRestartScript(mockClient, { script: 'dev', project: '/proj' });
+  assert.strictEqual(restartRes.pid, 888);
+  assert.strictEqual(restartRes.mode, 'detached');
+  assert.ok(lastRunOpts);
+
+  // 5. scriptdeck_list_projects & scriptdeck_get_config
+  const projRes = await handleListProjects(mockClient);
+  assert.strictEqual(projRes.projects.length, 1);
+  assert.strictEqual(projRes.processes.length, 1);
+  const cfgRes = await handleGetConfig(mockClient, { project: '/proj' });
+  assert.strictEqual(cfgRes.enabled, true);
+
+  // 6. scriptdeck_set_config requires user_approved: true
+  await assert.rejects(
+    () => handleSetConfig(mockClient, { project: '/proj', scripts: { danger: { allowed: true } } }),
+    /user_approved: true/
+  );
+  const setRes = await handleSetConfig(mockClient, {
+    project: '/proj',
+    scripts: { dev: { detach: true } },
+    user_approved: true
+  });
+  assert.strictEqual(setConfigCalls, 1);
+  assert.strictEqual(setRes.ok, true);
+
+  // 7. Disabled project rejects run
+  mockClient.getScripts = async () => ({ enabled: false, configPath: '/proj/.scriptdeck.yaml', scripts: [{ name: 'dev', allowed: true }] });
+  await assert.rejects(
+    () => handleRunScript(mockClient, { script: 'dev', project: '/proj' }),
+    /disabled for this project/
+  );
 });

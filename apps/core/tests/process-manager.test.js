@@ -370,3 +370,50 @@ test('ProcessManager: stopAll supports project-scoped termination', async () => 
   await mgr.stopAll();
   assert.strictEqual(mgr.findScriptState('s2', 'proj-2').status, 'stopped');
 });
+
+test('ProcessManager: applies policy env, cwd, pty, and base args with allow_args enforcement', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-policy-test-'));
+  const subDir = path.join(tmpRoot, 'sub');
+  const scriptFile = path.join(tmpRoot, 'inspect.mjs');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(
+    scriptFile,
+    'console.log(JSON.stringify({ cwd: process.cwd(), val: process.env.SD_TEST_ENV, argv: process.argv.slice(2) }));\n',
+    'utf8'
+  );
+
+  try {
+    const mgr = new ProcessManager(tmpRoot);
+    const out = await new Promise((resolve) => {
+      mgr.on('exit', (name) => {
+        if (name === 'inspect') {
+          resolve(mgr.getLogs('inspect', tmpRoot, tmpRoot, true).map((l) => l.text).join(''));
+        }
+      });
+      mgr.runScript(
+        'inspect',
+        { name: 'node', command: 'node', runArgs: [scriptFile] },
+        tmpRoot,
+        tmpRoot,
+        {
+          authoritativeDir: true,
+          args: ['--blocked-extra'],
+          policy: {
+            pty: false,
+            cwd: 'sub',
+            env: { SD_TEST_ENV: 'from-policy' },
+            args: ['--base-flag'],
+            allow_args: false
+          }
+        }
+      );
+    });
+
+    assert.ok(out.includes(path.basename(subDir)), `Expected sub cwd in output:\n${out}`);
+    assert.ok(out.includes('from-policy'), `Expected policy env in output:\n${out}`);
+    assert.ok(out.includes('--base-flag'), `Expected base arg in output:\n${out}`);
+    assert.ok(!out.includes('--blocked-extra'), `Did not expect blocked extra arg in output:\n${out}`);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -294,7 +294,7 @@ export class AntigravityDaemonClient {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify({ forceManual: true, ...(payload || {}) })
       },
       { recoverDaemon: true }
     );
@@ -314,7 +314,7 @@ export class AntigravityDaemonClient {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify({ forceManual: true, ...(payload || {}) })
       },
       { recoverDaemon: true }
     );

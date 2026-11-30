@@ -168,4 +168,16 @@ test('sortScriptsWithFavorites: favorites top alpha-numeric, non-favorites non-i
       'format'
     ]
   );
+
+  // Disallowed scripts always sort last regardless of favorite or running status
+  const policySorted = sortScriptsWithFavorites([
+    { name: 'nuke', status: 'idle', allowed: false, isFavorite: true },
+    { name: 'dev', status: 'running', allowed: true },
+    { name: 'build', status: 'idle', allowed: true },
+    { name: 'deploy', status: 'running', allowed: false }
+  ]);
+  assert.deepStrictEqual(
+    policySorted.map((s) => s.name),
+    ['dev', 'build', 'nuke', 'deploy']
+  );
 });

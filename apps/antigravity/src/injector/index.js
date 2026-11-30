@@ -152,6 +152,7 @@ import { TerminalLauncher } from './terminal-launcher.js';
       scripts: cached.scripts,
       packageManager: cached.packageManager,
       project: state.activeProject,
+      projectEnabled: cached.enabled !== false,
       searchQuery: state.searchFilter,
       selectedIndex: popoverSelectedIndex,
       focusSearch,
@@ -504,7 +505,7 @@ import { TerminalLauncher } from './terminal-launcher.js';
   async function runScript(name, project) {
     const proj = project ? decodeURIComponentIfNeeded(project) : state.activeProject;
     try {
-      await daemonClient.runScript(name, proj);
+      await daemonClient.runScript(name, proj, { forceManual: true });
       fetchScriptsAndRender(proj, { silentIfCached: true });
     } catch (err) {
       showToast(`Failed to start '${name}': ${err.message}`, true);
@@ -524,7 +525,7 @@ import { TerminalLauncher } from './terminal-launcher.js';
   async function restartScript(name, project) {
     const proj = project ? decodeURIComponentIfNeeded(project) : state.activeProject;
     try {
-      await daemonClient.restartScript(name, proj);
+      await daemonClient.restartScript(name, proj, { forceManual: true });
       fetchScriptsAndRender(proj, { silentIfCached: true });
     } catch (err) {
       showToast(`Failed to restart '${name}': ${err.message}`, true);
@@ -649,7 +650,19 @@ import { TerminalLauncher } from './terminal-launcher.js';
             renderActivePopover();
           }
           if (state.isCommandDeckOpen) renderCommandDeck();
-        } else if (data.type === WS_EVENT_TYPES.SCRIPTS_CHANGED) {
+        } else if (data.type === WS_EVENT_TYPES.SCRIPTS_CHANGED || data.type === WS_EVENT_TYPES.CONFIG_CHANGED) {
+          if (data.type === WS_EVENT_TYPES.CONFIG_CHANGED && (!data.dir || data.scope === 'global')) {
+            if (state.isMenuOpen && state.activeProject) {
+              fetchScriptsAndRender(state.activeProject, { silentIfCached: true });
+            }
+            for (const [key, cached] of state.projectScriptsCache.entries()) {
+              const projLabel = cached?.projectLabel || state.matcher.getDisplayLabel(key);
+              if (projLabel && (!state.isMenuOpen || projLabel !== state.activeProject)) {
+                fetchScriptsAndRender(projLabel, { silentIfCached: true });
+              }
+            }
+            return;
+          }
           const eventKey = state.matcher.registerProjectMeta({ dir: data.dir, labels: data.labels });
           if (state.isMenuOpen && state.matcher.matchesProject(state.activeProject, data)) {
             fetchScriptsAndRender(state.activeProject, { silentIfCached: true });

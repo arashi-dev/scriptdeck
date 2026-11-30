@@ -156,6 +156,10 @@ export class ScriptDeckState {
       packageManager: pm,
       dir: apiResponse?.dir || null,
       projectLabel: projectLabel || this.matcher.getDisplayLabel(key),
+      enabled: apiResponse?.enabled !== false,
+      hasConfigFile: Boolean(apiResponse?.hasConfigFile),
+      configPath: apiResponse?.configPath || null,
+      defaults: apiResponse?.defaults || null,
       updatedAt: Date.now()
     });
 

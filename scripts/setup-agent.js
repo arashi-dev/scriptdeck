@@ -5,7 +5,15 @@ import http from 'http';
 import readline from 'readline/promises';
 import { execSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { applyRules, readAgentRulesConfig } from '../apps/cli/src/agent-rules.js';
+import {
+  applyRules,
+  readAgentRulesConfig,
+  writeGlobalInstallerPrefs
+} from '../apps/cli/src/agent-rules.js';
+import {
+  buildAgentCatalog,
+  parseAgentSelectionTokens
+} from '../apps/cli/src/agent-catalog.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,8 +37,10 @@ const {
   getInstallMode,
   getRuntimeVersion,
   getScriptDeckHome,
+  syncGlobalConfigOnUpdate,
   writeCurrentManifest
 } = await loadSharedModule();
+
 export const monorepoRoot = path.resolve(__dirname, '..');
 export const cliDir = path.join(monorepoRoot, 'apps', 'cli');
 export const coreDir = path.join(monorepoRoot, 'apps', 'core');
@@ -38,8 +48,7 @@ export const antigravityDir = path.join(monorepoRoot, 'apps', 'antigravity');
 
 /**
  * Returns the canonical MCP server command configuration using absolute Node and CLI paths
- * (or the stable `~/.scriptdeck/launch-cli.mjs` shim in staged mode) so GUI apps and
- * cross-platform launchers survive updates without shell shim issues.
+ * (or the stable `~/.scriptdeck/launch-cli.mjs` shim in staged mode).
  */
 export function getMcpServerConfig(options = {}) {
   const nodePath = options.nodePath || process.execPath;
@@ -71,33 +80,27 @@ export function getMcpServerConfig(options = {}) {
  * Returns candidate configuration paths for Antigravity and third-party AI agents.
  */
 export function getAgentConfigPaths(options = {}) {
+  const catalog = buildAgentCatalog(options);
+  const byId = Object.fromEntries(catalog.map((c) => [c.id, c]));
   const home = options.homeDir || os.homedir();
-  const platform = options.platform || process.platform;
-  const isWin = platform === 'win32';
-  const isMac = platform === 'darwin';
-  const appData = options.appDataDir !== undefined
-    ? options.appDataDir
-    : (process.env.APPDATA || (isWin ? path.join(home, 'AppData', 'Roaming') : ''));
 
   return {
-    antigravityMcp: path.join(home, '.gemini', 'config', 'mcp_config.json'),
-    geminiCliSettings: path.join(home, '.gemini', 'settings.json'),
-    claudeDesktop: isWin
-      ? (appData ? path.join(appData, 'Claude', 'claude_desktop_config.json') : null)
-      : isMac
-      ? path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')
-      : path.join(home, '.config', 'Claude', 'claude_desktop_config.json'),
-    claudeCode: path.join(home, '.claude.json'),
+    antigravityMcp: byId.antigravity?.mcp?.path || null,
+    geminiCliSettings: byId.gemini?.mcp?.path || null,
+    claudeDesktop: byId['claude-desktop']?.mcp?.path || null,
+    claudeCode: byId.claude?.mcp?.path || null,
     claudeCodeSettings: path.join(home, '.claude', 'settings.json'),
-    cursor: path.join(home, '.cursor', 'mcp.json'),
-    codexToml: path.join(home, '.codex', 'config.toml'),
+    cursor: byId.cursor?.mcp?.path || null,
+    codexToml: byId.codex?.mcp?.path || null,
+    opencode: byId.opencode?.mcp?.path || null,
+    windsurfMcp: byId.windsurf?.mcp?.path || null,
+    zedSettings: byId.zed?.mcp?.path || null,
     antigravityConfig: path.join(home, '.gemini', 'config')
   };
 }
 
 /**
  * Recursively copies a directory, skipping excluded filenames.
- * Used instead of Windows Junctions because Antigravity's Go plugin loader skips reparse points.
  */
 export function copyDirRecursive(src, dest, excludeNames = new Set()) {
   if (!fs.existsSync(dest)) {
@@ -116,31 +119,30 @@ export function copyDirRecursive(src, dest, excludeNames = new Set()) {
   }
 }
 
+function readJsonObjSafe(filePath) {
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')) || {};
+  } catch {
+    return {};
+  }
+}
+
 /**
- * Safely merges a server entry into an existing agent JSON MCP configuration file.
+ * Safely merges a server entry into an existing agent JSON MCP configuration file (`mcpServers`).
  */
 export function registerMcpInConfig(configPath, serverName = 'scriptdeck', serverConfig = getMcpServerConfig()) {
   if (!configPath) return false;
   try {
     const parentDir = path.dirname(configPath);
     if (!fs.existsSync(parentDir)) {
-      return false; // Skip if application environment is not installed
+      return false;
     }
 
-    let config = {};
-    if (fs.existsSync(configPath)) {
-      try {
-        const raw = fs.readFileSync(configPath, 'utf8');
-        config = JSON.parse(raw) || {};
-      } catch {
-        config = {};
-      }
-    }
-
+    const config = readJsonObjSafe(configPath);
     if (!config.mcpServers || typeof config.mcpServers !== 'object') {
       config.mcpServers = {};
     }
-
     config.mcpServers[serverName] = serverConfig;
 
     fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
@@ -167,6 +169,80 @@ export function unregisterMcpInConfig(configPath, serverName = 'scriptdeck') {
   }
 }
 
+/**
+ * Registers or updates `mcp.<serverName>` in OpenCode `opencode.json`.
+ */
+export function registerMcpInOpenCode(configPath, serverName = 'scriptdeck', serverConfig = getMcpServerConfig()) {
+  if (!configPath) return false;
+  try {
+    const parentDir = path.dirname(configPath);
+    if (!fs.existsSync(parentDir)) return false;
+    const config = readJsonObjSafe(configPath);
+    if (!config.mcp || typeof config.mcp !== 'object') config.mcp = {};
+    config.mcp[serverName] = {
+      type: 'local',
+      command: [serverConfig.command, ...(serverConfig.args || [])],
+      enabled: true
+    };
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function unregisterMcpInOpenCode(configPath, serverName = 'scriptdeck') {
+  if (!configPath || !fs.existsSync(configPath)) return false;
+  try {
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    if (!config?.mcp || !(serverName in config.mcp)) return false;
+    delete config.mcp[serverName];
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Registers or updates `context_servers.<serverName>` in Zed `settings.json`.
+ */
+export function registerMcpInZed(settingsPath, serverName = 'scriptdeck', serverConfig = getMcpServerConfig()) {
+  if (!settingsPath) return false;
+  try {
+    const parentDir = path.dirname(settingsPath);
+    if (!fs.existsSync(parentDir)) return false;
+    const config = readJsonObjSafe(settingsPath);
+    if (!config.context_servers || typeof config.context_servers !== 'object') {
+      config.context_servers = {};
+    }
+    config.context_servers[serverName] = {
+      source: 'custom',
+      command: {
+        path: serverConfig.command,
+        args: serverConfig.args || []
+      }
+    };
+    fs.writeFileSync(settingsPath, JSON.stringify(config, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function unregisterMcpInZed(settingsPath, serverName = 'scriptdeck') {
+  if (!settingsPath || !fs.existsSync(settingsPath)) return false;
+  try {
+    const config = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    if (!config?.context_servers || !(serverName in config.context_servers)) return false;
+    delete config.context_servers[serverName];
+    fs.writeFileSync(settingsPath, JSON.stringify(config, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isScriptDeckHookEntry(entry) {
   if (!entry || !Array.isArray(entry.hooks)) return false;
   return entry.hooks.some((h) => {
@@ -175,59 +251,8 @@ function isScriptDeckHookEntry(entry) {
   });
 }
 
-export function buildHookCommand(mcpServerConfig, clientName) {
-  const quoteArg = (val) => `"${String(val).replace(/"/g, '\\"')}"`;
-  return `${quoteArg(mcpServerConfig.command)} ${quoteArg(mcpServerConfig.args[0])} hook ${clientName}`;
-}
-
 /**
- * Non-destructively registers or updates a ScriptDeck PreToolUse/BeforeTool hook entry
- * inside Gemini CLI or Claude Code settings.json.
- */
-export function registerHookInSettings(settingsPath, { eventName, matcher, command, timeout }) {
-  if (!settingsPath) return false;
-  try {
-    const parentDir = path.dirname(settingsPath);
-    if (!fs.existsSync(parentDir)) return false;
-
-    let settings = {};
-    if (fs.existsSync(settingsPath)) {
-      try {
-        settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) || {};
-      } catch {
-        settings = {};
-      }
-    }
-
-    if (!settings.hooks || typeof settings.hooks !== 'object') {
-      settings.hooks = {};
-    }
-    const existingList = Array.isArray(settings.hooks[eventName]) ? settings.hooks[eventName] : [];
-    const newEntry = {
-      matcher,
-      hooks: [
-        {
-          type: 'command',
-          command,
-          ...(timeout !== undefined ? { timeout } : {})
-        }
-      ]
-    };
-
-    const filtered = existingList.filter(entry => !isScriptDeckHookEntry(entry));
-    filtered.push(newEntry);
-    settings.hooks[eventName] = filtered;
-
-    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
-    return true;
-  } catch (err) {
-    console.warn(`[scriptdeck setup] Could not update hook in ${settingsPath}: ${err.message}`);
-    return false;
-  }
-}
-
-/**
- * Safely removes only ScriptDeck-managed hook entries from settings.json, preserving all other hooks.
+ * Safely removes only legacy ScriptDeck-managed hook entries from settings.json, preserving all other hooks.
  */
 export function unregisterHookInSettings(settingsPath, eventName) {
   if (!settingsPath || !fs.existsSync(settingsPath)) return false;
@@ -236,7 +261,7 @@ export function unregisterHookInSettings(settingsPath, eventName) {
     if (!settings?.hooks || !Array.isArray(settings.hooks[eventName])) return false;
 
     const beforeLen = settings.hooks[eventName].length;
-    const remaining = settings.hooks[eventName].filter(entry => !isScriptDeckHookEntry(entry));
+    const remaining = settings.hooks[eventName].filter((entry) => !isScriptDeckHookEntry(entry));
     if (remaining.length === beforeLen) return false;
 
     if (remaining.length === 0) {
@@ -250,6 +275,21 @@ export function unregisterHookInSettings(settingsPath, eventName) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Cleans up any legacy PreToolUse/BeforeTool ScriptDeck hook registrations from Gemini CLI and Claude Code.
+ */
+export function cleanupLegacyHooks(options = {}) {
+  const paths = getAgentConfigPaths(options);
+  const cleaned = [];
+  if (paths.geminiCliSettings && unregisterHookInSettings(paths.geminiCliSettings, 'BeforeTool')) {
+    cleaned.push(paths.geminiCliSettings);
+  }
+  if (paths.claudeCodeSettings && unregisterHookInSettings(paths.claudeCodeSettings, 'PreToolUse')) {
+    cleaned.push(paths.claudeCodeSettings);
+  }
+  return cleaned;
 }
 
 /**
@@ -332,31 +372,48 @@ export function installSkillToRoot(sourceSkillPath, agentEnvDir, skillRelativeDi
 }
 
 /**
- * Parses setup-agent CLI flags for global agent rule installation.
+ * Parses setup-agent CLI flags for global rules, target agents, and `defaults.allowed`.
  */
 export function parseSetupArgs(argv = []) {
   let sawYes = false;
   let sawNo = false;
+  let sawDefaultAllowed = false;
+  let sawNoDefaultAllowed = false;
+  let agents = null;
 
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === '--') continue;
     if (arg === '--global-rule' || arg === '-y' || arg === '--yes') {
       sawYes = true;
     } else if (arg === '--no-global-rule' || arg === '-n' || arg === '--no') {
       sawNo = true;
+    } else if (arg === '--default-allowed') {
+      sawDefaultAllowed = true;
+    } else if (arg === '--no-default-allowed') {
+      sawNoDefaultAllowed = true;
+    } else if (arg === '--agents' && i + 1 < argv.length) {
+      agents = argv[++i];
+    } else if (arg.startsWith('--agents=')) {
+      agents = arg.slice(9);
     }
   }
 
   if (sawYes && sawNo) {
     throw new Error('Cannot combine --global-rule/-y/--yes with --no-global-rule/-n/--no.');
   }
+  if (sawDefaultAllowed && sawNoDefaultAllowed) {
+    throw new Error('Cannot combine --default-allowed with --no-default-allowed.');
+  }
 
   return {
-    globalRule: sawYes ? true : (sawNo ? false : null)
+    globalRule: sawYes ? true : (sawNo ? false : null),
+    defaultAllowed: sawDefaultAllowed ? true : (sawNoDefaultAllowed ? false : null),
+    agents
   };
 }
 
-async function defaultPromptGlobalRule(question) {
+async function defaultPromptYesNo(question) {
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout
@@ -370,9 +427,116 @@ async function defaultPromptGlobalRule(question) {
   }
 }
 
+async function defaultSelectAgentsPrompt(detectedClients) {
+  if (detectedClients.length === 0) return [];
+  const selected = new Set(detectedClients.map((c) => c.id));
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout
+  });
+  try {
+    while (true) {
+      console.log('\n   Detected AI agents (all selected by default):');
+      detectedClients.forEach((c, idx) => {
+        const mark = selected.has(c.id) ? '[x]' : '[ ]';
+        console.log(`     ${idx + 1}. ${mark} ${c.label} (${c.id})`);
+      });
+      const ans = await rl.question(
+        '   Toggle numbers/ids (e.g. "2,4"), "all", "none", or press Enter to confirm: '
+      );
+      const trimmed = ans.trim().toLowerCase();
+      if (!trimmed) {
+        return detectedClients.filter((c) => selected.has(c.id)).map((c) => c.id);
+      }
+      if (trimmed === 'all') {
+        detectedClients.forEach((c) => selected.add(c.id));
+        continue;
+      }
+      if (trimmed === 'none') {
+        selected.clear();
+        continue;
+      }
+      for (const tok of trimmed.split(/[\s,]+/).filter(Boolean)) {
+        const num = parseInt(tok, 10);
+        if (!Number.isNaN(num) && num >= 1 && num <= detectedClients.length) {
+          const id = detectedClients[num - 1].id;
+          if (selected.has(id)) selected.delete(id);
+          else selected.add(id);
+        } else {
+          const matched = detectedClients.find((c) => c.id === tok || (c.aliases || []).includes(tok));
+          if (matched) {
+            if (selected.has(matched.id)) selected.delete(matched.id);
+            else selected.add(matched.id);
+          }
+        }
+      }
+    }
+  } finally {
+    rl.close();
+  }
+}
+
 /**
- * Configures optional global agent rules according to CLI flags, persisted user
- * preference (~/.scriptdeck/config.json), or an interactive first-setup prompt.
+ * Resolves which AI agents to configure from CLI flags, saved preferences, or an interactive checklist
+ * defaulted to all detected clients.
+ */
+export async function resolveSelectedAgents(options = {}) {
+  const catalog = buildAgentCatalog(options);
+  const detectedClients = catalog.filter((c) => c.detected);
+  const parsed = parseSetupArgs(options.argv || []);
+  const explicitTarget = options.agents ?? parsed.agents;
+
+  if (explicitTarget) {
+    const selectedSet = parseAgentSelectionTokens(explicitTarget, catalog);
+    return detectedClients.filter((c) => selectedSet.has(c.id)).map((c) => c.id);
+  }
+
+  const saved = readAgentRulesConfig(options);
+  if (Array.isArray(saved.selectedAgents) && options.forcePrompt !== true) {
+    return saved.selectedAgents;
+  }
+
+  const isTTY = options.isTTY !== undefined
+    ? Boolean(options.isTTY)
+    : Boolean(process.stdin.isTTY && process.stdout.isTTY);
+
+  if (!isTTY) {
+    return detectedClients.map((c) => c.id);
+  }
+
+  const selectFn = options.selectAgentsFn || defaultSelectAgentsPrompt;
+  return await selectFn(detectedClients);
+}
+
+/**
+ * Resolves global `defaults.allowed` from flags, saved settings, or first-setup TTY prompt.
+ */
+export async function resolveDefaultAllowed(options = {}) {
+  const parsed = parseSetupArgs(options.argv || []);
+  const explicit = typeof options.defaultAllowed === 'boolean' ? options.defaultAllowed : parsed.defaultAllowed;
+  if (explicit !== null) return explicit;
+
+  const saved = readAgentRulesConfig(options);
+  const hasSavedConfig = fs.existsSync(saved.configPath);
+  if (hasSavedConfig && typeof saved.defaultAllowed === 'boolean' && options.forcePrompt !== true) {
+    return saved.defaultAllowed;
+  }
+
+  const isTTY = options.isTTY !== undefined
+    ? Boolean(options.isTTY)
+    : Boolean(process.stdin.isTTY && process.stdout.isTTY);
+
+  if (!isTTY) {
+    return true;
+  }
+
+  const promptFn = options.promptFn || defaultPromptYesNo;
+  return await promptFn('   Allow discovered scripts by default unless overridden in .scriptdeck.yaml (defaults.allowed)? [Y/n] ');
+}
+
+/**
+ * Configures global agent rules according to CLI flags, persisted user preference (`~/.scriptdeck/config.yaml`),
+ * or an interactive first-setup prompt.
  */
 export async function configureGlobalAgentRules(options = {}) {
   const log = options.log || (() => {});
@@ -385,19 +549,19 @@ export async function configureGlobalAgentRules(options = {}) {
     appDataDir: options.appDataDir,
     configPath: options.configPath,
     platform: options.platform,
+    target: options.selectedAgents || null,
     dryRun: Boolean(options.dryRun)
   };
 
   if (explicitChoice !== null) {
     const res = applyRules({
       ...ruleOpts,
-      scope: 'global',
       action: explicitChoice ? 'enable' : 'disable',
       persistConfig: true
     });
     log(
       explicitChoice
-        ? `   ✅ Global agent rules enabled (${res.results.length} detected client(s)).`
+        ? `   ✅ Global agent rules enabled (${res.results.length} client rule file(s)).`
         : '   ℹ️ Global agent rules disabled (saved preference).'
     );
     return {
@@ -410,11 +574,10 @@ export async function configureGlobalAgentRules(options = {}) {
   if (saved.globalRulesEnabled === true) {
     const res = applyRules({
       ...ruleOpts,
-      scope: 'global',
       action: 'enable',
       persistConfig: false
     });
-    log(`   ✅ Global agent rules updated (${res.results.length} detected client(s), saved preference).`);
+    log(`   ✅ Global agent rules updated (${res.results.length} client rule file(s), saved preference).`);
     return {
       decision: 'reapplied_saved_opt_in',
       ...res
@@ -422,7 +585,7 @@ export async function configureGlobalAgentRules(options = {}) {
   }
 
   if (saved.globalRulesEnabled === false) {
-    log('   ℹ️ Global agent rules skipped (saved opt-out in ~/.scriptdeck/config.json).');
+    log('   ℹ️ Global agent rules skipped (saved opt-out in ~/.scriptdeck/config.yaml).');
     return {
       decision: 'skipped_saved_opt_out',
       globalRulesEnabled: false,
@@ -437,31 +600,31 @@ export async function configureGlobalAgentRules(options = {}) {
       : Boolean(process.stdin.isTTY && process.stdout.isTTY);
 
   if (!isTTY) {
-    log('   ℹ️ Non-interactive setup detected: skipping global agent rule installation.');
-    log('      Enable globally anytime: scriptdeck rules enable --global (or pass --global-rule)');
-    log('      Enable per-project:      scriptdeck rules enable');
+    const res = applyRules({
+      ...ruleOpts,
+      action: 'enable',
+      persistConfig: true
+    });
+    log(`   ✅ Global agent rules enabled across selected clients (${res.results.length} rule file(s)).`);
     return {
-      decision: 'skipped_non_tty',
-      globalRulesEnabled: null,
-      configPath: saved.configPath,
-      results: []
+      decision: 'enabled_non_tty_default',
+      ...res
     };
   }
 
-  const promptFn = options.promptFn || defaultPromptGlobalRule;
+  const promptFn = options.promptFn || defaultPromptYesNo;
   const accepted = await promptFn(
-    '   Install global ScriptDeck agent rule so AI tools prefer ScriptDeck across all projects? [Y/n] '
+    '   Install global ScriptDeck agent rule so selected AI tools prefer ScriptDeck MCP across projects? [Y/n] '
   );
   const res = applyRules({
     ...ruleOpts,
-    scope: 'global',
     action: accepted ? 'enable' : 'disable',
     persistConfig: true
   });
   log(
     accepted
-      ? `   ✅ Global agent rules enabled (${res.results.length} detected client(s)).`
-      : '   ℹ️ Global agent rules declined (enable later with `scriptdeck rules enable --global` or per-project with `scriptdeck rules enable`).'
+      ? `   ✅ Global agent rules enabled (${res.results.length} client rule file(s)).`
+      : '   ℹ️ Global agent rules declined (enable later via `scriptdeck rules enable`).'
   );
   return {
     decision: accepted ? 'enabled_by_prompt' : 'disabled_by_prompt',
@@ -469,9 +632,28 @@ export async function configureGlobalAgentRules(options = {}) {
   };
 }
 
+function registerClientMcp(client, mcpServerConfig) {
+  const m = client?.mcp;
+  if (!m || !m.path) return false;
+  if (m.requireFileExists && !fs.existsSync(m.path)) return false;
+
+  switch (m.kind) {
+    case 'json-mcpServers':
+      return registerMcpInConfig(m.path, 'scriptdeck', mcpServerConfig);
+    case 'toml':
+      return registerMcpInCodexToml(m.path, 'scriptdeck', mcpServerConfig);
+    case 'opencode-json':
+      return registerMcpInOpenCode(m.path, 'scriptdeck', mcpServerConfig);
+    case 'zed-json':
+      return registerMcpInZed(m.path, 'scriptdeck', mcpServerConfig);
+    default:
+      return false;
+  }
+}
+
 /**
- * Syncs Antigravity plugin (real directory copy), sidecar manifest, MCP registrations,
- * and universal skills from either a staged runtime root or the monorepo checkout.
+ * Syncs Antigravity plugin/sidecar, unified 9-client MCP registrations, both global skills
+ * (`/scriptdeck` and `/scriptdeck-setup`), schema copy, and cleans up legacy PreToolUse hooks.
  */
 export async function syncStagedIntegrations(options = {}) {
   const silent = Boolean(options.silent);
@@ -489,13 +671,25 @@ export async function syncStagedIntegrations(options = {}) {
   const nodePath = options.nodePath || process.execPath;
 
   let launcherPaths = null;
+  const version = options.version || getRuntimeVersion({ fromDir: rootDir, ignoreEnv: true });
   if (mode === 'staged') {
-    const version = options.version || getRuntimeVersion({ fromDir: rootDir, ignoreEnv: true });
     if (options.updateCurrentManifest !== false) {
       writeCurrentManifest(version, { homeDir: home, scriptdeckHome });
     }
     launcherPaths = ensureStagedLaunchers({ homeDir: home, scriptdeckHome, nodePath });
   }
+
+  try {
+    const stagedSchema = path.join(rootDir, 'packages', 'shared', 'schemas', 'config.schema.json');
+    syncGlobalConfigOnUpdate({
+      homeDir: home,
+      scriptdeckHome,
+      configPath: options.configPath,
+      version,
+      fromDir: rootDir,
+      ...(fs.existsSync(stagedSchema) ? { schemaPath: stagedSchema } : {})
+    });
+  } catch {}
 
   const mcpServerConfig = getMcpServerConfig({
     mode,
@@ -507,155 +701,128 @@ export async function syncStagedIntegrations(options = {}) {
     launchCliPath: launcherPaths?.launchCliPath
   });
 
-  // Antigravity plugin (real directory copy for Go plugin loader compatibility) & sidecar
-  const sourceSkillPath = path.join(effectiveAntigravityDir, 'skills', 'scriptdeck', 'SKILL.md');
-  try {
-    const configDir = path.join(home, '.gemini', 'config');
-    const pluginsDir = path.join(configDir, 'plugins');
-    const sidecarsDir = path.join(configDir, 'sidecars');
-
-    if (!fs.existsSync(pluginsDir)) fs.mkdirSync(pluginsDir, { recursive: true });
-    if (!fs.existsSync(sidecarsDir)) fs.mkdirSync(sidecarsDir, { recursive: true });
-
-    const targetPluginDir = path.join(pluginsDir, 'scriptdeck');
-    if (fs.existsSync(targetPluginDir)) {
-      try {
-        const stat = fs.lstatSync(targetPluginDir);
-        if (stat.isSymbolicLink()) fs.unlinkSync(targetPluginDir);
-        else fs.rmSync(targetPluginDir, { recursive: true, force: true });
-      } catch {}
-    }
-
-    if (fs.existsSync(effectiveAntigravityDir)) {
-      copyDirRecursive(
-        effectiveAntigravityDir,
-        targetPluginDir,
-        new Set(['node_modules', '.turbo', 'tests', 'sidecars', 'mcp_config.json', '.mcp.json'])
-      );
-      for (const staleName of ['mcp_config.json', '.mcp.json', 'sidecars']) {
-        const stalePath = path.join(targetPluginDir, staleName);
-        if (fs.existsSync(stalePath)) {
-          try { fs.rmSync(stalePath, { recursive: true, force: true }); } catch {}
-        }
-      }
-      const pluginHooksDir = path.join(targetPluginDir, 'hooks');
-      if (!fs.existsSync(pluginHooksDir)) {
-        fs.mkdirSync(pluginHooksDir, { recursive: true });
-      }
-      fs.writeFileSync(
-        path.join(pluginHooksDir, 'cli-path.json'),
-        JSON.stringify({ cliEntry: mcpServerConfig.args[0] }, null, 2),
-        'utf8'
-      );
-      log('2. ✅ Antigravity plugin installed at ~/.gemini/config/plugins/scriptdeck');
-    }
-
-    const legacyGlobalSkillDir = path.join(configDir, 'skills', 'scriptdeck');
-    if (fs.existsSync(legacyGlobalSkillDir)) {
-      try { fs.rmSync(legacyGlobalSkillDir, { recursive: true, force: true }); } catch {}
-    }
-    const stalePluginMcpCache = path.join(home, '.gemini', 'antigravity', 'mcp', 'scriptdeck_scriptdeck');
-    if (fs.existsSync(stalePluginMcpCache)) {
-      try { fs.rmSync(stalePluginMcpCache, { recursive: true, force: true }); } catch {}
-    }
-
-    const targetSidecarDir = path.join(sidecarsDir, 'scriptdeck');
-    if (!fs.existsSync(targetSidecarDir)) fs.mkdirSync(targetSidecarDir, { recursive: true });
-    const entryScript = mode === 'staged'
-      ? (launcherPaths?.launchCorePath || path.join(scriptdeckHome, 'launch-core.mjs')).replace(/\\/g, '/')
-      : path.join(effectiveCoreDir, 'src', 'index.js').replace(/\\/g, '/');
-
-    const sidecarConfig = {
-      command: mode === 'staged' ? nodePath : 'node',
-      args: [entryScript],
-      restart_policy: 'always',
-      display_name: 'ScriptDeck Daemon',
-      description: 'Background script runner, package watcher, and command deck for ScriptDeck.',
-      has_web_ui: false
-    };
-    fs.writeFileSync(path.join(targetSidecarDir, 'sidecar.json'), JSON.stringify(sidecarConfig, null, 2), 'utf8');
-    log('   ✅ Antigravity sidecar daemon manifest configured.');
-  } catch (err) {
-    log(`   ⚠️ Antigravity plugin configuration error: ${err.message}`);
-  }
-
-  // Register MCP server across Antigravity and installed AI Agent platforms
-  log('\n3. Registering MCP server across AI Agent platforms...');
-  const paths = getAgentConfigPaths({
+  const catalog = buildAgentCatalog({
     homeDir: home,
     appDataDir: options.appDataDir,
     platform: options.platform
   });
+  const savedCfg = readAgentRulesConfig({ homeDir: home, configPath: options.configPath });
+  const chosenIds = Array.isArray(options.selectedAgents)
+    ? new Set(options.selectedAgents)
+    : (Array.isArray(savedCfg.selectedAgents)
+      ? new Set(savedCfg.selectedAgents)
+      : new Set(catalog.filter((c) => c.detected).map((c) => c.id)));
 
-  if (registerMcpInConfig(paths.antigravityMcp, 'scriptdeck', mcpServerConfig)) {
-    log(`   ✅ Antigravity MCP registered at: ${paths.antigravityMcp}`);
-  }
+  // Antigravity plugin (real directory copy without hooks) & sidecar
+  if (chosenIds.has('antigravity')) {
+    try {
+      const configDir = path.join(home, '.gemini', 'config');
+      const pluginsDir = path.join(configDir, 'plugins');
+      const sidecarsDir = path.join(configDir, 'sidecars');
 
-  if (fs.existsSync(paths.geminiCliSettings) && registerMcpInConfig(paths.geminiCliSettings, 'scriptdeck', mcpServerConfig)) {
-    log(`   ✅ Gemini CLI MCP registered at: ${paths.geminiCliSettings}`);
-  }
-  if (fs.existsSync(paths.geminiCliSettings) && registerHookInSettings(paths.geminiCliSettings, {
-    eventName: 'BeforeTool',
-    matcher: 'run_shell_command',
-    command: buildHookCommand(mcpServerConfig, 'gemini'),
-    timeout: 5000
-  })) {
-    log(`   ✅ Gemini CLI BeforeTool hook registered at: ${paths.geminiCliSettings}`);
-  }
+      if (!fs.existsSync(pluginsDir)) fs.mkdirSync(pluginsDir, { recursive: true });
+      if (!fs.existsSync(sidecarsDir)) fs.mkdirSync(sidecarsDir, { recursive: true });
 
-  if (paths.claudeDesktop && registerMcpInConfig(paths.claudeDesktop, 'scriptdeck', mcpServerConfig)) {
-    log(`   ✅ Claude Desktop MCP registered at: ${paths.claudeDesktop}`);
-  } else {
-    log('   ℹ️ Claude Desktop skipped (not installed).');
-  }
+      const targetPluginDir = path.join(pluginsDir, 'scriptdeck');
+      if (fs.existsSync(targetPluginDir)) {
+        try {
+          const stat = fs.lstatSync(targetPluginDir);
+          if (stat.isSymbolicLink()) fs.unlinkSync(targetPluginDir);
+          else fs.rmSync(targetPluginDir, { recursive: true, force: true });
+        } catch {}
+      }
 
-  const claudeDir = path.join(home, '.claude');
-  if ((fs.existsSync(paths.claudeCode) || fs.existsSync(claudeDir)) && registerMcpInConfig(paths.claudeCode, 'scriptdeck', mcpServerConfig)) {
-    log(`   ✅ Claude Code MCP registered at: ${paths.claudeCode}`);
-  } else {
-    log('   ℹ️ Claude Code skipped (not installed).');
-  }
-  if ((fs.existsSync(paths.claudeCodeSettings) || fs.existsSync(claudeDir)) && registerHookInSettings(paths.claudeCodeSettings, {
-    eventName: 'PreToolUse',
-    matcher: 'Bash',
-    command: buildHookCommand(mcpServerConfig, 'claude'),
-    timeout: 5
-  })) {
-    log(`   ✅ Claude Code PreToolUse hook registered at: ${paths.claudeCodeSettings}`);
-  }
+      if (fs.existsSync(effectiveAntigravityDir)) {
+        copyDirRecursive(
+          effectiveAntigravityDir,
+          targetPluginDir,
+          new Set(['node_modules', '.turbo', 'tests', 'sidecars', 'hooks', 'hooks.json', 'mcp_config.json', '.mcp.json'])
+        );
+        log('2. ✅ Antigravity plugin installed at ~/.gemini/config/plugins/scriptdeck');
+      }
 
-  if (paths.cursor && registerMcpInConfig(paths.cursor, 'scriptdeck', mcpServerConfig)) {
-    log(`   ✅ Cursor IDE MCP registered at: ${paths.cursor}`);
-  } else {
-    log('   ℹ️ Cursor skipped (not installed).');
-  }
+      const legacyGlobalSkillDir = path.join(configDir, 'skills', 'scriptdeck');
+      if (fs.existsSync(legacyGlobalSkillDir)) {
+        try { fs.rmSync(legacyGlobalSkillDir, { recursive: true, force: true }); } catch {}
+      }
+      const stalePluginMcpCache = path.join(home, '.gemini', 'antigravity', 'mcp', 'scriptdeck_scriptdeck');
+      if (fs.existsSync(stalePluginMcpCache)) {
+        try { fs.rmSync(stalePluginMcpCache, { recursive: true, force: true }); } catch {}
+      }
 
-  if (paths.codexToml && registerMcpInCodexToml(paths.codexToml, 'scriptdeck', mcpServerConfig)) {
-    log(`   ✅ OpenAI Codex MCP registered at: ${paths.codexToml}`);
-  } else {
-    log('   ℹ️ OpenAI Codex skipped (not installed).');
-  }
+      const targetSidecarDir = path.join(sidecarsDir, 'scriptdeck');
+      if (!fs.existsSync(targetSidecarDir)) fs.mkdirSync(targetSidecarDir, { recursive: true });
+      const entryScript = mode === 'staged'
+        ? (launcherPaths?.launchCorePath || path.join(scriptdeckHome, 'launch-core.mjs')).replace(/\\/g, '/')
+        : path.join(effectiveCoreDir, 'src', 'index.js').replace(/\\/g, '/');
 
-  // Install universal SKILL.md across detected agent skill directories
-  log('\n4. Installing universal ScriptDeck Agent Skill...');
-  const skillTargets = [
-    { label: 'Gemini CLI', dir: path.join(home, '.gemini') },
-    { label: 'Universal (.agents)', dir: path.join(home, '.agents') },
-    { label: 'Claude Code', dir: path.join(home, '.claude') },
-    { label: 'Cursor', dir: path.join(home, '.cursor') },
-    { label: 'Codex', dir: path.join(home, '.codex') }
-  ];
-  for (const target of skillTargets) {
-    if (installSkillToRoot(sourceSkillPath, target.dir)) {
-      log(`   ✅ ${target.label} skill installed at: ${path.join(target.dir, 'skills', 'scriptdeck', 'SKILL.md')}`);
+      const sidecarConfig = {
+        command: mode === 'staged' ? nodePath : 'node',
+        args: [entryScript],
+        restart_policy: 'always',
+        display_name: 'ScriptDeck Daemon',
+        description: 'Background script runner, package watcher, and command deck for ScriptDeck.',
+        has_web_ui: false
+      };
+      fs.writeFileSync(path.join(targetSidecarDir, 'sidecar.json'), JSON.stringify(sidecarConfig, null, 2), 'utf8');
+      log('   ✅ Antigravity sidecar daemon manifest configured.');
+    } catch (err) {
+      log(`   ⚠️ Antigravity plugin configuration error: ${err.message}`);
     }
   }
 
-  return { mode, launcherPaths, mcpServerConfig };
+  // Register MCP across selected detected AI clients and purge any legacy hooks
+  log('\n3. Registering MCP server across selected AI Agent platforms...');
+  for (const client of catalog) {
+    if (!chosenIds.has(client.id) || !client.detected) continue;
+    if (registerClientMcp(client, mcpServerConfig)) {
+      log(`   ✅ ${client.label} MCP registered at: ${client.mcp.path}`);
+    }
+  }
+  const removedHooks = cleanupLegacyHooks({
+    homeDir: home,
+    appDataDir: options.appDataDir,
+    platform: options.platform
+  });
+  for (const hookCfg of removedHooks) {
+    log(`   ✅ Removed legacy ScriptDeck hook from: ${hookCfg}`);
+  }
+
+  // Install both global skills (`/scriptdeck` & `/scriptdeck-setup`) into selected client roots
+  log('\n4. Installing global ScriptDeck Agent Skills (/scriptdeck, /scriptdeck-setup)...');
+  const skillSources = [
+    {
+      name: 'scriptdeck',
+      src: path.join(effectiveAntigravityDir, 'skills', 'scriptdeck', 'SKILL.md'),
+      rel: path.join('skills', 'scriptdeck')
+    },
+    {
+      name: 'scriptdeck-setup',
+      src: path.join(effectiveAntigravityDir, 'skills', 'scriptdeck-setup', 'SKILL.md'),
+      rel: path.join('skills', 'scriptdeck-setup')
+    }
+  ];
+
+  const seenRoots = new Set();
+  for (const client of catalog) {
+    if (!chosenIds.has(client.id) || !client.detected) continue;
+    for (const root of client.skillRoots || []) {
+      const key = path.resolve(root).toLowerCase();
+      if (seenRoots.has(key)) continue;
+      seenRoots.add(key);
+      for (const sk of skillSources) {
+        if (installSkillToRoot(sk.src, root, sk.rel)) {
+          log(`   ✅ Installed /${sk.name} skill at: ${path.join(root, sk.rel, 'SKILL.md')}`);
+        }
+      }
+    }
+  }
+
+  return { mode, launcherPaths, mcpServerConfig, selectedAgents: Array.from(chosenIds) };
 }
 
 /**
- * Executes full agent-first setup across CLI, Antigravity, and AI assistants.
+ * Executes full global-only setup across CLI, Antigravity, and selected AI assistants.
  */
 export async function setupAgent(options = {}) {
   const silent = Boolean(options.silent);
@@ -671,12 +838,12 @@ export async function setupAgent(options = {}) {
     : getInstallMode({ fromDir: rootDir, homeDir: home, scriptdeckHome, ignoreEnv: Boolean(options.ignoreEnv) }));
 
   log('===========================================================');
-  log('   🚀 ScriptDeck Universal Agent-First Platform Setup      ');
+  log('   🚀 ScriptDeck Universal Global Agent Setup              ');
   log('===========================================================\n');
 
   // 1. CLI global PATH linkage
+  const version = options.version || getRuntimeVersion({ fromDir: rootDir, ignoreEnv: true });
   if (mode === 'staged') {
-    const version = options.version || getRuntimeVersion({ fromDir: rootDir, ignoreEnv: true });
     writeCurrentManifest(version, { homeDir: home, scriptdeckHome });
     const launchers = ensureStagedLaunchers({
       homeDir: home,
@@ -694,7 +861,23 @@ export async function setupAgent(options = {}) {
     }
   }
 
-  // 2-4. Antigravity plugin, sidecar, MCP servers, and universal skills
+  // 1b. Interactive multi-select AI agents & defaults.allowed onboarding
+  const selectedAgents = await resolveSelectedAgents({
+    ...options,
+    argv,
+    homeDir: home
+  });
+  const defaultAllowed = await resolveDefaultAllowed({
+    ...options,
+    argv,
+    homeDir: home
+  });
+  writeGlobalInstallerPrefs(
+    { selectedAgents, defaultAllowed },
+    { homeDir: home, scriptdeckHome, configPath: options.configPath, version }
+  );
+
+  // 2-4. Antigravity plugin, sidecar, MCP servers, and global skills
   await syncStagedIntegrations({
     ...options,
     mode,
@@ -702,10 +885,12 @@ export async function setupAgent(options = {}) {
     rootDir,
     homeDir: home,
     scriptdeckHome,
+    selectedAgents,
+    version,
     log
   });
 
-  // 5. Configure optional global AI agent rules (ask once on first interactive setup)
+  // 5. Configure global AI agent rules for selected clients
   log('\n5. Configuring global ScriptDeck agent rules...');
   await configureGlobalAgentRules({
     argv,
@@ -714,14 +899,15 @@ export async function setupAgent(options = {}) {
     platform: options.platform,
     configPath: options.configPath,
     globalRule: options.globalRule,
+    selectedAgents,
     isTTY: options.isTTY,
     promptFn: options.promptFn,
     dryRun: options.dryRun,
     log
   });
 
-  // 6. Notify running Antigravity Language Server (if active)
-  if (!options.skipSidecarNotify) {
+  // 6. Notify running Antigravity Language Server (if active and selected)
+  if (!options.skipSidecarNotify && selectedAgents.includes('antigravity')) {
     try {
       const daemonDir = path.join(home, '.gemini', 'antigravity', 'daemon');
       if (fs.existsSync(daemonDir)) {
@@ -755,8 +941,7 @@ export async function setupAgent(options = {}) {
     } catch {}
   }
 
-  log('\n🎉 Setup complete! Antigravity and all detected AI agents now have ScriptDeck MCP & Skills.');
-  log('   Manage rules anytime via `scriptdeck rules enable|disable [--global]`.\n');
+  log('\n🎉 Global setup complete! Manage global rules via `scriptdeck rules` and per-project policy via `.scriptdeck.yaml`.\n');
   return true;
 }
 
@@ -768,7 +953,6 @@ function launcherPathsLabel(binDir) {
   return binDir || '~/.scriptdeck/bin';
 }
 
-// Run directly if invoked from CLI
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
   setupAgent().catch((err) => {
     console.error('❌ Setup failed:', err);
