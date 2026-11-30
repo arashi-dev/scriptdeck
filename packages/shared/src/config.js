@@ -564,7 +564,13 @@ export function syncGlobalConfigOnUpdate(options = {}) {
   const schemaCopyPath = syncLocalSchemaCopy(options);
   const current = readGlobalConfig(options);
   if (!current.exists && options.createIfMissing !== true) {
-    return { schemaCopyPath, configPath: current.configPath, updated: false };
+    return {
+      schemaCopyPath,
+      configPath: current.configPath,
+      updated: false,
+      migrated: false,
+      schemaUpdated: Boolean(schemaCopyPath)
+    };
   }
   const yamlPath = current.configPath;
   let doc;
@@ -581,7 +587,14 @@ export function syncGlobalConfigOnUpdate(options = {}) {
     doc.set('schema_version', CONFIG_SCHEMA_VERSION);
   }
   writeYamlDocument(yamlPath, doc, options);
-  return { schemaCopyPath, configPath: yamlPath, updated: true, schemaUrl: getSchemaUrl(options) };
+  return {
+    schemaCopyPath,
+    configPath: yamlPath,
+    updated: true,
+    migrated: Boolean(current.migrated),
+    schemaUpdated: Boolean(schemaCopyPath),
+    schemaUrl: getSchemaUrl(options)
+  };
 }
 
 /**

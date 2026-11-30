@@ -227,3 +227,42 @@ test('sanitizeMcpRunOptions and sanitizeMcpLogOptions respect defaults and locke
   const headerUpdated = applySchemaHeader('# yaml-language-server: $schema=https://old\nenabled: true\n', { version: '3.0.0' });
   assert.ok(headerUpdated.startsWith('# yaml-language-server: $schema=https://github.com/arashi-dev/scriptdeck/releases/download/v3.0.0/config.schema.json'));
 });
+
+test('syncGlobalConfigOnUpdate reports migrated and schemaUpdated and honors dryRun', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-sync-upd-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    const sdHome = path.join(homeDir, '.scriptdeck');
+    fs.mkdirSync(sdHome, { recursive: true });
+    fs.writeFileSync(path.join(sdHome, 'config.json'), JSON.stringify({
+      defaultAllowed: false,
+      globalRulesEnabled: true
+    }), 'utf8');
+
+    const dry = syncGlobalConfigOnUpdate({
+      homeDir,
+      scriptdeckHome: sdHome,
+      version: '2.0.0',
+      dryRun: true
+    });
+    assert.strictEqual(dry.updated, true);
+    assert.strictEqual(dry.migrated, true);
+    assert.strictEqual(dry.schemaUpdated, true);
+    assert.strictEqual(fs.existsSync(path.join(sdHome, 'config.yaml')), false);
+    assert.strictEqual(fs.existsSync(path.join(sdHome, 'config.schema.json')), false);
+
+    const applied = syncGlobalConfigOnUpdate({
+      homeDir,
+      scriptdeckHome: sdHome,
+      version: '2.0.0',
+      dryRun: false
+    });
+    assert.strictEqual(applied.updated, true);
+    assert.strictEqual(applied.migrated, true);
+    assert.strictEqual(applied.schemaUpdated, true);
+    assert.ok(fs.existsSync(path.join(sdHome, 'config.yaml')));
+    assert.ok(fs.existsSync(path.join(sdHome, 'config.schema.json')));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

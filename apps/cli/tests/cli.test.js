@@ -469,3 +469,122 @@ test('cli: bare scriptdeck launches TUI in TTY, prints help in non-TTY, and allo
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('cli: two-phase update prompts for active scripts/rules, supports cancel, non-TTY guard, -f, and health verification', async () => {
+  let capturedLog = '';
+  const originalLog = console.log;
+  console.log = (msg) => { capturedLog += msg + '\n'; };
+
+  try {
+    let cancelCalled = false;
+    let commitCalled = false;
+    let confirmPromptText = '';
+
+    const mockUpdater = {
+      prepareUpdate: async () => ({
+        ok: true,
+        alreadyUpToDate: false,
+        currentVersion: '1.0.0',
+        targetVersion: '1.1.0',
+        stagingDir: '/tmp/staging',
+        syncPlan: {
+          configMigrated: false,
+          rulesChanges: [{ id: 'antigravity', label: 'Antigravity', action: 'updated' }],
+          newlyDetectedClients: [{ id: 'cursor', label: 'Cursor' }]
+        }
+      }),
+      cancelPreparedUpdate: () => { cancelCalled = true; return { ok: true, cancelled: true }; },
+      commitPreparedUpdate: async () => {
+        commitCalled = true;
+        return {
+          ok: true,
+          currentVersion: '1.0.0',
+          targetVersion: '1.1.0',
+          restarting: true,
+          warnings: ['windsurf limit'],
+          syncReport: {
+            steps: ['launchers', 'rules:1'],
+            newlyDetectedClients: [{ id: 'cursor', label: 'Cursor' }]
+          }
+        };
+      }
+    };
+
+    const activeClient = {
+      port: 55222,
+      checkHealth: async () => ({ status: 'ok', pid: 4321, version: '1.0.0', activeScriptCount: 1 }),
+      getPs: async () => ({ scripts: [{ name: 'dev', status: 'running' }] })
+    };
+
+    // 1. Interactive decline cancels cleanly
+    await runCli(['update'], activeClient, {
+      isTTY: true,
+      suppressUpdateNotice: true,
+      updater: mockUpdater,
+      confirmFn: async (q) => { confirmPromptText = q; return false; }
+    });
+    assert.ok(confirmPromptText.includes('v1.1.0'));
+    assert.strictEqual(cancelCalled, true);
+    assert.strictEqual(commitCalled, false);
+    assert.ok(capturedLog.includes('dev'));
+    assert.ok(capturedLog.includes('Update cancelled'));
+
+    // 2. Non-TTY without -f aborts cleanly before committing
+    cancelCalled = false;
+    await assert.rejects(
+      () => runCli(['update'], activeClient, {
+        isTTY: false,
+        suppressUpdateNotice: true,
+        updater: mockUpdater
+      }),
+      /requires confirmation/
+    );
+    assert.strictEqual(cancelCalled, true);
+    assert.strictEqual(commitCalled, false);
+
+    // 3. `-f --json` bypasses confirmation, commits, and verifies restarted daemon version
+    capturedLog = '';
+    let healthPolls = 0;
+    const upgradingClient = {
+      port: 55222,
+      resolvePort: () => 55222,
+      checkHealth: async () => {
+        healthPolls++;
+        return healthPolls < 3
+          ? { status: 'ok', pid: 4321, version: '1.0.0', activeScriptCount: 1 }
+          : { status: 'ok', pid: 9999, version: '1.1.0', activeScriptCount: 0 };
+      },
+      getPs: async () => ({ scripts: [{ name: 'dev', status: 'running' }] })
+    };
+    await runCli(['update', '-f', '--json'], upgradingClient, {
+      isTTY: false,
+      suppressUpdateNotice: true,
+      healthPollIntervalMs: 5,
+      healthWaitTimeoutMs: 500,
+      updater: mockUpdater
+    });
+    assert.strictEqual(commitCalled, true);
+    const jsonResult = JSON.parse(capturedLog);
+    assert.strictEqual(jsonResult.ok, true);
+    assert.strictEqual(jsonResult.restartVerified, true);
+    assert.deepStrictEqual(jsonResult.warnings, ['windsurf limit']);
+
+    // 4. Timeout warning printed when daemon does not report targetVersion in time
+    capturedLog = '';
+    await runCli(['update', '-f'], {
+      port: 55222,
+      checkHealth: async () => ({ status: 'ok', pid: 4321, version: '1.0.0', activeScriptCount: 0 }),
+      getPs: async () => ({ scripts: [] })
+    }, {
+      isTTY: false,
+      suppressUpdateNotice: true,
+      healthPollIntervalMs: 5,
+      healthWaitTimeoutMs: 20,
+      updater: mockUpdater
+    });
+    assert.ok(capturedLog.includes('Daemon restart could not be verified'));
+    assert.ok(capturedLog.includes('Reload or restart any open AI client sessions'));
+  } finally {
+    console.log = originalLog;
+  }
+});

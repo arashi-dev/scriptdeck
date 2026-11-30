@@ -267,52 +267,99 @@ async function downloadToFile(url, destPath, fetchImpl = globalThis.fetch) {
 }
 
 async function refreshPluginAndIntegrations(stagedVersionDir, targetVersion, options = {}) {
-  try {
-    const stagedSchema = path.join(stagedVersionDir, 'packages', 'shared', 'schemas', 'config.schema.json');
-    syncGlobalConfigOnUpdate({
-      ...options,
-      version: targetVersion,
-      fromDir: stagedVersionDir,
-      ...(fs.existsSync(stagedSchema) ? { schemaPath: stagedSchema } : {})
-    });
-  } catch {}
-
   const setupScriptPath = path.join(stagedVersionDir, 'scripts', 'setup-agent.js');
   if (fs.existsSync(setupScriptPath)) {
-    try {
-      const mod = await import(pathToFileURL(setupScriptPath).href);
-      if (typeof mod.syncStagedIntegrations === 'function') {
-        await mod.syncStagedIntegrations({
-          stagedRoot: stagedVersionDir,
-          scriptdeckHome: getScriptDeckHome(options),
-          homeDir: options.homeDir || os.homedir(),
-          appDataDir: options.appDataDir,
-          nodePath: options.nodePath || process.execPath,
-          silent: true
-        });
-        return true;
-      }
-    } catch {}
+    const mod = await import(`${pathToFileURL(setupScriptPath).href}?t=${Date.now()}`);
+    if (typeof mod.syncStagedIntegrations === 'function') {
+      const report = await mod.syncStagedIntegrations({
+        stagedRoot: stagedVersionDir,
+        scriptdeckHome: getScriptDeckHome(options),
+        homeDir: options.homeDir || os.homedir(),
+        appDataDir: options.appDataDir,
+        configPath: options.configPath,
+        platform: options.platform,
+        nodePath: options.nodePath || process.execPath,
+        version: targetVersion,
+        dryRun: Boolean(options.dryRun),
+        updateCurrentManifest: options.updateCurrentManifest,
+        silent: options.silent ?? true
+      });
+      return report || {
+        ok: true,
+        dryRun: Boolean(options.dryRun),
+        steps: [],
+        rulesResults: [],
+        rulesChanges: [],
+        configMigrated: false,
+        schemaUpdated: false,
+        newlyDetectedClients: [],
+        warnings: [],
+        errors: [],
+        hasImpactfulChanges: false
+      };
+    }
   }
 
-  // Fallback minimal plugin copy if setup helper is absent in minimal test fixtures
+  let configMigrated = false;
+  let schemaUpdated = false;
+  const stagedSchema = path.join(stagedVersionDir, 'packages', 'shared', 'schemas', 'config.schema.json');
+  const cfgRes = syncGlobalConfigOnUpdate({
+    ...options,
+    version: targetVersion,
+    fromDir: stagedVersionDir,
+    dryRun: Boolean(options.dryRun),
+    ...(fs.existsSync(stagedSchema) ? { schemaPath: stagedSchema } : {})
+  });
+  configMigrated = Boolean(cfgRes?.migrated);
+  schemaUpdated = Boolean(cfgRes?.schemaUpdated);
+
+  // Fallback minimal plugin copy when setup helper is absent in minimal test fixtures
   const homeDir = options.homeDir || os.homedir();
   const srcPluginDir = path.join(stagedVersionDir, 'apps', 'antigravity');
-  if (fs.existsSync(srcPluginDir)) {
+  const steps = [];
+  if (schemaUpdated || cfgRes?.updated) steps.push('config_schema');
+  if (!options.dryRun && fs.existsSync(srcPluginDir)) {
     const destPluginDir = path.join(homeDir, '.gemini', 'config', 'plugins', 'scriptdeck');
     if (fs.existsSync(destPluginDir)) {
       fs.rmSync(destPluginDir, { recursive: true, force: true });
     }
     fs.cpSync(srcPluginDir, destPluginDir, { recursive: true });
+    steps.push('antigravity_plugin');
   }
-  return false;
+
+  return {
+    ok: true,
+    dryRun: Boolean(options.dryRun),
+    steps,
+    rulesResults: [],
+    rulesChanges: [],
+    configMigrated,
+    schemaUpdated,
+    newlyDetectedClients: [],
+    warnings: [],
+    errors: [],
+    hasImpactfulChanges: configMigrated
+  };
+}
+
+function updateCachedLatestVersion(targetVersion, options = {}) {
+  const cachePath = getUpdateCachePath(options);
+  const existingCache = readJsonSafe(cachePath);
+  if (!existingCache) return;
+  try {
+    writeFileAtomic(cachePath, JSON.stringify({
+      ...existingCache,
+      checkedAt: Date.now(),
+      latestVersion: targetVersion
+    }, null, 2));
+  } catch {}
 }
 
 /**
- * Downloads, verifies, and stages a new ScriptDeck version into `~/.scriptdeck/versions/<ver>/`
- * without altering the running version directory.
+ * Phase 1 of two-phase self-update: downloads, verifies, and stages into an isolated
+ * `.staging-*` directory and computes a dry-run integration sync plan without altering live state.
  */
-export async function stageUpdateVersion(options = {}) {
+export async function prepareUpdate(options = {}) {
   const installMode = getInstallMode(options);
   if (installMode !== 'staged' && !options.allowDevOverride) {
     return {
@@ -375,38 +422,199 @@ export async function stageUpdateVersion(options = {}) {
       }, null, 2));
     }
 
+    const syncPlan = await refreshPluginAndIntegrations(stagingDir, targetVersion, {
+      ...options,
+      dryRun: true
+    });
+
+    return {
+      ok: true,
+      alreadyUpToDate: false,
+      prepared: true,
+      currentVersion,
+      targetVersion,
+      stagingDir,
+      targetDir,
+      installMode,
+      sameVersionRepair: compareSemver(targetVersion, currentVersion) === 0,
+      notesUrl: check.manifest.notesUrl || null,
+      syncPlan
+    };
+  } catch (err) {
+    try { if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+    throw err;
+  } finally {
+    try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch {}
+  }
+}
+
+/**
+ * Cleans up an unused prepared staging directory when an update is declined or aborted.
+ */
+export function cancelPreparedUpdate(prepared) {
+  if (prepared?.stagingDir && fs.existsSync(prepared.stagingDir)) {
+    try {
+      fs.rmSync(prepared.stagingDir, { recursive: true, force: true });
+    } catch {}
+  }
+  return { ok: true, cancelled: true };
+}
+
+/**
+ * Phase 2 of two-phase self-update: finalizes the staged version directory, runs live integration sync,
+ * and swaps/restarts the daemon cleanly (deferring same-version directory swap when daemon holds locks).
+ */
+export async function commitPreparedUpdate(prepared, options = {}) {
+  if (!prepared || !prepared.ok || prepared.alreadyUpToDate) {
+    return prepared;
+  }
+
+  const home = getScriptDeckHome(options);
+  const { currentVersion, targetVersion, stagingDir, targetDir, installMode, notesUrl } = prepared;
+  const shouldUseDetachedSwapper = Boolean(options.viaDaemon || options.daemonRunning);
+  const deferSwapToSwapper = Boolean(shouldUseDetachedSwapper && prepared.sameVersionRepair);
+
+  let syncRoot = targetDir;
+  try {
+    if (deferSwapToSwapper) {
+      syncRoot = stagingDir;
+    } else {
+      if (fs.existsSync(targetDir)) {
+        fs.rmSync(targetDir, { recursive: true, force: true });
+      }
+      fs.renameSync(stagingDir, targetDir);
+      syncRoot = targetDir;
+    }
+
+    ensureStagedLaunchers({ ...options, scriptdeckHome: home });
+    const syncReport = await refreshPluginAndIntegrations(syncRoot, targetVersion, {
+      ...options,
+      dryRun: false,
+      updateCurrentManifest: !deferSwapToSwapper
+    });
+
+    updateCachedLatestVersion(targetVersion, options);
+
+    const warnings = [...(syncReport?.warnings || [])];
+    const errors = [...(syncReport?.errors || [])];
+    const ok = errors.length === 0;
+
+    if (shouldUseDetachedSwapper) {
+      const swapInfo = spawnDetachedSwapper({
+        targetVersion,
+        daemonPort: options.daemonPort || null,
+        daemonPid: options.daemonPid || null,
+        restartDaemon: options.restartDaemon !== false,
+        stagingDir: deferSwapToSwapper ? stagingDir : null,
+        targetDir: deferSwapToSwapper ? targetDir : null,
+        scriptdeckHome: home,
+        homeDir: options.homeDir || os.homedir(),
+        nodePath: options.nodePath || process.execPath,
+        spawnFn: options.spawnFn || spawn,
+        delayMs: options.swapDelayMs ?? 200
+      });
+
+      return {
+        ok,
+        alreadyUpToDate: false,
+        currentVersion,
+        targetVersion,
+        targetDir,
+        installMode,
+        notesUrl,
+        restarting: options.restartDaemon !== false,
+        swapperPath: swapInfo.swapperPath,
+        syncReport,
+        warnings,
+        errors,
+        ...(ok ? {} : { message: errors.join('; ') })
+      };
+    }
+
+    writeCurrentManifest(targetVersion, { scriptdeckHome: home, homeDir: options.homeDir });
+    const pruned = pruneStagedVersions(targetVersion, {
+      scriptdeckHome: home,
+      homeDir: options.homeDir,
+      keepRollbackCount: options.keepRollbackCount ?? 1
+    });
+
+    return {
+      ok,
+      alreadyUpToDate: false,
+      currentVersion,
+      targetVersion,
+      targetDir,
+      installMode,
+      notesUrl,
+      restarting: false,
+      keptVersions: pruned.kept,
+      removedVersions: pruned.removed,
+      syncReport,
+      warnings,
+      errors,
+      ...(ok ? {} : { message: errors.join('; ') })
+    };
+  } catch (err) {
+    cancelPreparedUpdate({ stagingDir });
+    throw err;
+  }
+}
+
+/**
+ * Downloads, verifies, and stages a new ScriptDeck version into `~/.scriptdeck/versions/<ver>/`
+ * without altering the running version directory.
+ */
+export async function stageUpdateVersion(options = {}) {
+  const prepared = await prepareUpdate(options);
+  if (!prepared.ok || prepared.alreadyUpToDate) {
+    return prepared;
+  }
+
+  const { stagingDir, targetDir, currentVersion, targetVersion, installMode, notesUrl } = prepared;
+  const home = getScriptDeckHome(options);
+
+  try {
     if (fs.existsSync(targetDir)) {
       fs.rmSync(targetDir, { recursive: true, force: true });
     }
     fs.renameSync(stagingDir, targetDir);
 
     ensureStagedLaunchers({ ...options, scriptdeckHome: home });
-    await refreshPluginAndIntegrations(targetDir, targetVersion, options);
+    const syncReport = await refreshPluginAndIntegrations(targetDir, targetVersion, {
+      ...options,
+      dryRun: false
+    });
 
     return {
-      ok: true,
+      ok: (syncReport?.errors?.length || 0) === 0,
       alreadyUpToDate: false,
       currentVersion,
       targetVersion,
       targetDir,
       installMode,
-      notesUrl: check.manifest.notesUrl || null
+      notesUrl,
+      syncReport,
+      warnings: syncReport?.warnings || [],
+      errors: syncReport?.errors || [],
+      ...((syncReport?.errors?.length || 0) > 0 ? { message: syncReport.errors.join('; ') } : {})
     };
   } finally {
-    try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch {}
-    try { if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+    cancelPreparedUpdate({ stagingDir });
   }
 }
 
 /**
  * Spawns a detached Node worker that stops the old daemon cleanly (releasing Windows
- * `node-pty` file locks), prunes old versions, and restarts the sidecar/daemon on `newVersion`.
+ * `node-pty` file locks), swaps any deferred same-version staging dir, prunes old versions,
+ * and restarts the sidecar/daemon on `newVersion`.
  */
 export function spawnDetachedSwapper({
   targetVersion,
   daemonPort = null,
   daemonPid = null,
   restartDaemon = true,
+  stagingDir = null,
+  targetDir = null,
   scriptdeckHome = null,
   homeDir = os.homedir(),
   nodePath = process.execPath,
@@ -427,6 +635,8 @@ export function spawnDetachedSwapper({
     daemonPort,
     daemonPid,
     restartDaemon,
+    stagingDir,
+    targetDir,
     scriptdeckHome: home,
     homeDir,
     nodePath,
@@ -534,6 +744,15 @@ async function main() {
     }
   }
 
+  if (cfg.stagingDir && cfg.targetDir && fs.existsSync(cfg.stagingDir)) {
+    try {
+      if (fs.existsSync(cfg.targetDir)) {
+        fs.rmSync(cfg.targetDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+      fs.renameSync(cfg.stagingDir, cfg.targetDir);
+    } catch {}
+  }
+
   pruneOldVersions();
 
   if (cfg.restartDaemon) {
@@ -593,62 +812,14 @@ main().catch(() => {});
 }
 
 /**
- * Full self-update orchestrator used by `POST /api/update` and `scriptdeck update`.
+ * Full self-update orchestrator used by `POST /api/update` and non-interactive callers.
  */
 export async function applyUpdate(options = {}) {
-  const staged = await stageUpdateVersion(options);
-  if (!staged.ok || staged.alreadyUpToDate) {
-    return staged;
+  const prepared = await prepareUpdate(options);
+  if (!prepared.ok || prepared.alreadyUpToDate) {
+    return prepared;
   }
-
-  const home = getScriptDeckHome(options);
-  const targetVersion = staged.targetVersion;
-  const cachePath = getUpdateCachePath(options);
-  const existingCache = readJsonSafe(cachePath);
-  if (existingCache) {
-    try {
-      writeFileAtomic(cachePath, JSON.stringify({
-        ...existingCache,
-        checkedAt: Date.now(),
-        latestVersion: targetVersion
-      }, null, 2));
-    } catch {}
-  }
-
-  const shouldUseDetachedSwapper = Boolean(options.viaDaemon || options.daemonRunning);
-  if (shouldUseDetachedSwapper) {
-    const swapInfo = spawnDetachedSwapper({
-      targetVersion,
-      daemonPort: options.daemonPort || null,
-      daemonPid: options.daemonPid || null,
-      restartDaemon: options.restartDaemon !== false,
-      scriptdeckHome: home,
-      homeDir: options.homeDir || os.homedir(),
-      nodePath: options.nodePath || process.execPath,
-      spawnFn: options.spawnFn || spawn,
-      delayMs: options.swapDelayMs ?? 200
-    });
-
-    return {
-      ...staged,
-      restarting: options.restartDaemon !== false,
-      swapperPath: swapInfo.swapperPath
-    };
-  }
-
-  writeCurrentManifest(targetVersion, { scriptdeckHome: home, homeDir: options.homeDir });
-  const pruned = pruneStagedVersions(targetVersion, {
-    scriptdeckHome: home,
-    homeDir: options.homeDir,
-    keepRollbackCount: options.keepRollbackCount ?? 1
-  });
-
-  return {
-    ...staged,
-    restarting: false,
-    keptVersions: pruned.kept,
-    removedVersions: pruned.removed
-  };
+  return await commitPreparedUpdate(prepared, options);
 }
 
 /**

@@ -133,11 +133,11 @@ scripts:
 - **CLI:**
   ```bash
   scriptdeck update --check   # Check GitHub Releases for a newer version
-  scriptdeck update           # Stage new runtime, refresh schema, and restart daemon
-  scriptdeck update --force   # Update immediately even if scripts are active
+  scriptdeck update           # Preview changes, confirm if needed, sync integrations, and restart daemon
+  scriptdeck update -f        # Auto-confirm prompts and force re-sync even if already on latest
   ```
 - **Antigravity UI:** Click the update banner inside the Popover or Command Deck.
-- Every update refreshes `~/.scriptdeck/config.schema.json`, migrates `config.yaml`, and updates the `$schema` URL to match the new version.
+- Every update refreshes `~/.scriptdeck/config.schema.json`, migrates `config.yaml`, updates the `$schema` URL to match the new version, re-syncs Antigravity plugin/sidecar, MCP configs, skills, and opted-in global AI agent rules (`global_rules_enabled: true`), and verifies the restarted daemon version. Reload open AI client sessions using ScriptDeck MCP after upgrading to pick up updated tools.
 
 ---
 
@@ -165,7 +165,7 @@ scriptdeck setup-agent [flags]               # Re-run multi-client setup & skill
 scriptdeck rules [status|enable|disable]     # Manage global AI agent rule blocks
 scriptdeck daemon [start|stop|status]        # Control shared Core Daemon
 scriptdeck mcp                               # Start stdio MCP server for AI agents
-scriptdeck update [--check] [--force]        # Self-update ScriptDeck
+scriptdeck update [--check] [-f|--force]     # Self-update ScriptDeck
 ```
 
 ---

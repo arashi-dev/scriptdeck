@@ -380,3 +380,97 @@ test('installer: setupAgent in staged mode writes launchers, 9-client MCP, both 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('installer: syncStagedIntegrations previews dryRun, refreshes opted-in global rules, respects opt-out and selectedAgents', async () => {
+  const { syncStagedIntegrations } = await import('../../../scripts/setup-agent.js');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-sync-integrations-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const scriptdeckHome = path.join(homeDir, '.scriptdeck');
+  const stagedRoot = path.join(scriptdeckHome, 'versions', '2.2.0');
+
+  try {
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'core', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'cli', 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'packages', 'shared', 'schemas'), { recursive: true });
+    fs.writeFileSync(path.join(stagedRoot, 'runtime-manifest.json'), JSON.stringify({ version: '2.2.0' }), 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'plugin.json'), JSON.stringify({ name: 'scriptdeck', version: '2.2.0' }), 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'), '# Skill', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup', 'SKILL.md'), '# Setup Skill', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'ui-bundle.js'), '// bundle', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'core', 'src', 'index.js'), '// core', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'cli', 'bin', 'scriptdeck.js'), '// cli', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'packages', 'shared', 'schemas', 'config.schema.json'), '{"title":"ScriptDeck"}', 'utf8');
+
+    fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+    fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true });
+    fs.mkdirSync(scriptdeckHome, { recursive: true });
+    fs.writeFileSync(path.join(scriptdeckHome, 'config.json'), JSON.stringify({
+      globalRulesEnabled: true,
+      selectedAgents: ['antigravity']
+    }), 'utf8');
+    fs.writeFileSync(
+      path.join(homeDir, '.gemini', 'GEMINI.md'),
+      'Custom user rule\n\n<!-- scriptdeck:start -->\n# Old Rule\n<!-- scriptdeck:end -->\n',
+      'utf8'
+    );
+
+    const dryReport = await syncStagedIntegrations({
+      mode: 'staged',
+      stagedRoot,
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      dryRun: true
+    });
+    assert.strictEqual(dryReport.ok, true);
+    assert.strictEqual(dryReport.dryRun, true);
+    assert.strictEqual(dryReport.configMigrated, true);
+    assert.strictEqual(dryReport.hasImpactfulChanges, true);
+    assert.strictEqual(dryReport.rulesChanges.length, 1);
+    assert.strictEqual(dryReport.newlyDetectedClients.some((c) => c.id === 'claude'), true);
+    assert.strictEqual(fs.existsSync(path.join(scriptdeckHome, 'config.yaml')), false);
+    assert.ok(fs.readFileSync(path.join(homeDir, '.gemini', 'GEMINI.md'), 'utf8').includes('# Old Rule'));
+
+    const applyReport = await syncStagedIntegrations({
+      mode: 'staged',
+      stagedRoot,
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      dryRun: false,
+      silent: true
+    });
+    assert.strictEqual(applyReport.ok, true);
+    assert.strictEqual(applyReport.rulesChanges.length, 1);
+    const updatedGeminiMd = fs.readFileSync(path.join(homeDir, '.gemini', 'GEMINI.md'), 'utf8');
+    assert.ok(updatedGeminiMd.includes('Custom user rule'));
+    assert.ok(updatedGeminiMd.includes('MCP only (no CLI)'));
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.claude', 'CLAUDE.md')), false);
+
+    // Opt-out respects global_rules_enabled: false
+    fs.writeFileSync(path.join(homeDir, '.gemini', 'GEMINI.md'), 'No rule here\n', 'utf8');
+    const yamlCfg = fs.readFileSync(path.join(scriptdeckHome, 'config.yaml'), 'utf8')
+      .replace('global_rules_enabled: true', 'global_rules_enabled: false');
+    fs.writeFileSync(path.join(scriptdeckHome, 'config.yaml'), yamlCfg, 'utf8');
+
+    const optOutReport = await syncStagedIntegrations({
+      mode: 'staged',
+      stagedRoot,
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      dryRun: false,
+      silent: true
+    });
+    assert.strictEqual(optOutReport.rulesChanges.length, 0);
+    assert.strictEqual(fs.readFileSync(path.join(homeDir, '.gemini', 'GEMINI.md'), 'utf8'), 'No rule here\n');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

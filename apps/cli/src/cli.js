@@ -257,7 +257,7 @@ Commands:
   disallow <script>        Disallow a script in .scriptdeck.yaml
   config <action>          Inspect or modify .scriptdeck.yaml / global config
   setup                    Configure Antigravity plugin, MCP servers, skills, and rules
-  update [--check]         Check for updates or upgrade staged ScriptDeck runtime
+  update [--check] [-f]    Check for updates or upgrade staged ScriptDeck runtime
   uninstall [--purge]      Remove ScriptDeck plugin, sidecar, and staged runtime
 
 Flags:
@@ -275,6 +275,39 @@ async function handleSetup(args, runtimeOptions = {}) {
   await mod.setupAgent({ argv: args, ...runtimeOptions });
 }
 
+async function defaultConfirmPrompt(question) {
+  const readline = await import('readline/promises');
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await rl.question(question);
+    const trimmed = String(answer || '').trim().toLowerCase();
+    return trimmed === 'y' || trimmed === 'yes';
+  } finally {
+    rl.close();
+  }
+}
+
+async function waitForRestartedDaemonVersion(client, targetVersion, runtimeOptions = {}) {
+  if (!client || typeof client.checkHealth !== 'function') return false;
+  const timeoutMs = runtimeOptions.healthWaitTimeoutMs ?? 15000;
+  const intervalMs = runtimeOptions.healthPollIntervalMs ?? 250;
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() <= deadline) {
+    try {
+      if (typeof client.resolvePort === 'function') {
+        client.resolvePort();
+      }
+      const h = await client.checkHealth();
+      if (h && h.status === 'ok' && h.version === targetVersion) {
+        return true;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return false;
+}
+
 async function handleUpdate(client, args, runtimeOptions = {}) {
   if (args.includes('--help') || args.includes('-h')) {
     console.log(`
@@ -284,7 +317,7 @@ Check for updates or upgrade a staged ScriptDeck installation (~/.scriptdeck).
 
 Options:
   --check                  Only check whether a newer release is available
-  --force                  Re-download and install even if already on latest
+  -f, --force              Skip confirmation prompts and force re-sync even if on latest
   --json                   Output machine-readable JSON
   -h, --help               Show this help message
 `);
@@ -293,7 +326,7 @@ Options:
 
   const isJson = args.includes('--json');
   const checkOnly = args.includes('--check');
-  const force = args.includes('--force');
+  const force = args.includes('--force') || args.includes('-f');
   const updater = runtimeOptions.updater || await loadCoreUpdater();
   const baseOpts = { fromDir: __dirname, ...runtimeOptions };
 
@@ -316,19 +349,105 @@ Options:
 
   let health = null;
   try {
-    if (typeof client.checkHealth === 'function') {
+    if (typeof client?.checkHealth === 'function') {
       health = await client.checkHealth();
     }
   } catch {}
 
-  const result = await updater.applyUpdate({
-    ...baseOpts,
-    viaDaemon: Boolean(health),
-    daemonPort: health ? client.port : null,
-    daemonPid: health?.pid || null,
-    restartDaemon: Boolean(health),
-    force
-  });
+  let activeScripts = [];
+  if (health && typeof client?.getPs === 'function') {
+    try {
+      const psRes = await client.getPs();
+      activeScripts = (psRes?.scripts || []).filter(
+        (s) => s && (s.status === 'running' || s.status === 'needs_interaction')
+      );
+    } catch {}
+  }
+
+  let result;
+  if (typeof updater.prepareUpdate === 'function' && typeof updater.commitPreparedUpdate === 'function') {
+    const prepared = await updater.prepareUpdate({ ...baseOpts, force });
+    if (!prepared.ok || prepared.alreadyUpToDate) {
+      result = prepared;
+    } else {
+      const activeCount = activeScripts.length || Number(health?.activeScriptCount || 0);
+      const rulesChanges = prepared.syncPlan?.rulesChanges || [];
+      const configMigrated = Boolean(prepared.syncPlan?.configMigrated);
+      const needsConfirm = activeCount > 0 || rulesChanges.length > 0 || configMigrated;
+
+      if (!force && needsConfirm) {
+        const isTTY = runtimeOptions.isTTY !== undefined
+          ? Boolean(runtimeOptions.isTTY)
+          : Boolean(process.stdin.isTTY && process.stdout.isTTY);
+
+        if (!isTTY) {
+          if (typeof updater.cancelPreparedUpdate === 'function') {
+            updater.cancelPreparedUpdate(prepared);
+          }
+          const msg = 'Update requires confirmation (active scripts or user config/rule changes pending). Re-run interactively or pass `-f` / `--force`.';
+          if (isJson) {
+            console.log(JSON.stringify({ ok: false, code: 'CONFIRMATION_REQUIRED', message: msg }, null, 2));
+          }
+          throw new Error(msg);
+        }
+
+        console.log(`\nPending update: v${prepared.currentVersion} -> v${prepared.targetVersion}`);
+        if (activeCount > 0) {
+          const names = activeScripts.map((s) => s.name).filter(Boolean);
+          const listText = names.length > 0 ? ` (${names.join(', ')})` : '';
+          console.log(`  - Daemon restart will stop ${activeCount} active script(s)${listText}.`);
+        }
+        if (configMigrated) {
+          console.log('  - Global config will migrate from ~/.scriptdeck/config.json to config.yaml.');
+        }
+        if (rulesChanges.length > 0) {
+          console.log(`  - Global AI agent rules will be updated (${rulesChanges.map((r) => r.label).join(', ')}).`);
+        }
+
+        const confirmFn = runtimeOptions.confirmFn || defaultConfirmPrompt;
+        const confirmed = await confirmFn(`Proceed with update to v${prepared.targetVersion}? [y/N] `);
+        if (!confirmed) {
+          if (typeof updater.cancelPreparedUpdate === 'function') {
+            updater.cancelPreparedUpdate(prepared);
+          }
+          const cancelledPayload = {
+            ok: true,
+            cancelled: true,
+            currentVersion: prepared.currentVersion,
+            targetVersion: prepared.targetVersion
+          };
+          if (isJson) {
+            console.log(JSON.stringify(cancelledPayload, null, 2));
+          } else {
+            console.log('\x1b[33m[scriptdeck]\x1b[0m Update cancelled.');
+          }
+          return;
+        }
+      }
+
+      result = await updater.commitPreparedUpdate(prepared, {
+        ...baseOpts,
+        viaDaemon: Boolean(health),
+        daemonPort: health ? client.port : null,
+        daemonPid: health?.pid || null,
+        restartDaemon: Boolean(health),
+        force
+      });
+    }
+  } else {
+    result = await updater.applyUpdate({
+      ...baseOpts,
+      viaDaemon: Boolean(health),
+      daemonPort: health ? client.port : null,
+      daemonPid: health?.pid || null,
+      restartDaemon: Boolean(health),
+      force
+    });
+  }
+
+  if (result.ok && result.restarting) {
+    result.restartVerified = await waitForRestartedDaemonVersion(client, result.targetVersion, runtimeOptions);
+  }
 
   if (isJson) {
     console.log(JSON.stringify(result, null, 2));
@@ -348,9 +467,24 @@ Options:
   }
 
   console.log(`\x1b[32m[scriptdeck]\x1b[0m Updated ScriptDeck from v${result.currentVersion} to v${result.targetVersion}.`);
-  if (result.restarting) {
-    console.log('\x1b[36m[scriptdeck]\x1b[0m Restarting background daemon...');
+  if (Array.isArray(result.syncReport?.steps) && result.syncReport.steps.length > 0) {
+    console.log(`   Synced: ${result.syncReport.steps.join(', ')}`);
   }
+  for (const warn of result.warnings || []) {
+    console.log(`\x1b[33m[scriptdeck warning]\x1b[0m ${warn}`);
+  }
+  const newlyDetected = result.syncReport?.newlyDetectedClients || [];
+  if (newlyDetected.length > 0) {
+    console.log(`   Note: Newly detected AI client(s) not in setup (${newlyDetected.map((c) => c.label).join(', ')}). Run \`scriptdeck setup\` to include them.`);
+  }
+  if (result.restarting) {
+    if (result.restartVerified) {
+      console.log(`\x1b[36m[scriptdeck]\x1b[0m Background daemon restarted and verified on v${result.targetVersion}.`);
+    } else {
+      console.log('\x1b[33m[scriptdeck warning]\x1b[0m Daemon restart could not be verified within timeout; run `scriptdeck daemon status` to inspect.');
+    }
+  }
+  console.log('   Note: Reload or restart any open AI client sessions using ScriptDeck MCP to pick up updated tools.');
 }
 
 async function handleUninstall(client, args, runtimeOptions = {}) {

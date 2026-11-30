@@ -102,7 +102,13 @@ test('ScriptRunnerServer: exposes /api/update/status, SYNC updateInfo, and POST 
       },
       applyUpdate: async (opts) => {
         applyCalled = opts;
-        return { ok: true, targetVersion: '1.2.0', restarting: true };
+        return {
+          ok: true,
+          targetVersion: '1.2.0',
+          restarting: true,
+          warnings: ['windsurf-cap'],
+          syncReport: { ok: true, steps: ['launchers', 'rules:1'] }
+        };
       }
     },
     port: 0
@@ -143,6 +149,8 @@ test('ScriptRunnerServer: exposes /api/update/status, SYNC updateInfo, and POST 
     assert.strictEqual(updateRes.status, 200);
     assert.strictEqual(updateRes.body.ok, true);
     assert.strictEqual(updateRes.body.targetVersion, '1.2.0');
+    assert.deepStrictEqual(updateRes.body.warnings, ['windsurf-cap']);
+    assert.deepStrictEqual(updateRes.body.syncReport, { ok: true, steps: ['launchers', 'rules:1'] });
     assert.strictEqual(applyCalled.viaDaemon, true);
     assert.strictEqual(applyCalled.daemonPort, port);
 

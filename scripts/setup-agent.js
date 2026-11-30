@@ -653,10 +653,11 @@ function registerClientMcp(client, mcpServerConfig) {
 
 /**
  * Syncs Antigravity plugin/sidecar, unified 9-client MCP registrations, both global skills
- * (`/scriptdeck` and `/scriptdeck-setup`), schema copy, and cleans up legacy PreToolUse hooks.
+ * (`/scriptdeck` and `/scriptdeck-setup`), schema copy, opted-in global rules, and cleans up legacy hooks.
  */
 export async function syncStagedIntegrations(options = {}) {
-  const silent = Boolean(options.silent);
+  const dryRun = Boolean(options.dryRun);
+  const silent = Boolean(options.silent) || dryRun;
   const log = options.log || ((...args) => { if (!silent) console.log(...args); });
   const home = options.homeDir || os.homedir();
   const rootDir = options.stagedRoot || options.rootDir || monorepoRoot;
@@ -670,26 +671,45 @@ export async function syncStagedIntegrations(options = {}) {
   const effectiveCliDir = path.join(rootDir, 'apps', 'cli');
   const nodePath = options.nodePath || process.execPath;
 
+  const steps = [];
+  const warnings = [];
+  const errors = [];
   let launcherPaths = null;
   const version = options.version || getRuntimeVersion({ fromDir: rootDir, ignoreEnv: true });
-  if (mode === 'staged') {
-    if (options.updateCurrentManifest !== false) {
-      writeCurrentManifest(version, { homeDir: home, scriptdeckHome });
+
+  if (mode === 'staged' && !dryRun) {
+    try {
+      if (options.updateCurrentManifest !== false) {
+        writeCurrentManifest(version, { homeDir: home, scriptdeckHome });
+      }
+      launcherPaths = ensureStagedLaunchers({ homeDir: home, scriptdeckHome, nodePath });
+      steps.push('launchers');
+    } catch (err) {
+      errors.push(`Failed to update staged launchers: ${err.message}`);
     }
-    launcherPaths = ensureStagedLaunchers({ homeDir: home, scriptdeckHome, nodePath });
   }
 
+  let configMigrated = false;
+  let schemaUpdated = false;
   try {
     const stagedSchema = path.join(rootDir, 'packages', 'shared', 'schemas', 'config.schema.json');
-    syncGlobalConfigOnUpdate({
+    const cfgRes = syncGlobalConfigOnUpdate({
       homeDir: home,
       scriptdeckHome,
       configPath: options.configPath,
       version,
       fromDir: rootDir,
+      dryRun,
       ...(fs.existsSync(stagedSchema) ? { schemaPath: stagedSchema } : {})
     });
-  } catch {}
+    configMigrated = Boolean(cfgRes?.migrated);
+    schemaUpdated = Boolean(cfgRes?.schemaUpdated);
+    if (cfgRes?.updated || cfgRes?.schemaUpdated) {
+      steps.push('config_schema');
+    }
+  } catch (err) {
+    errors.push(`Failed to sync global config/schema: ${err.message}`);
+  }
 
   const mcpServerConfig = getMcpServerConfig({
     mode,
@@ -706,86 +726,118 @@ export async function syncStagedIntegrations(options = {}) {
     appDataDir: options.appDataDir,
     platform: options.platform
   });
-  const savedCfg = readAgentRulesConfig({ homeDir: home, configPath: options.configPath });
+  const savedCfg = readAgentRulesConfig({
+    homeDir: home,
+    scriptdeckHome,
+    configPath: options.configPath,
+    dryRun: true
+  });
   const chosenIds = Array.isArray(options.selectedAgents)
     ? new Set(options.selectedAgents)
     : (Array.isArray(savedCfg.selectedAgents)
       ? new Set(savedCfg.selectedAgents)
       : new Set(catalog.filter((c) => c.detected).map((c) => c.id)));
 
+  const newlyDetectedClients = catalog
+    .filter((c) => c.detected && !chosenIds.has(c.id))
+    .map((c) => ({ id: c.id, label: c.label }));
+
   // Antigravity plugin (real directory copy without hooks) & sidecar
   if (chosenIds.has('antigravity')) {
-    try {
-      const configDir = path.join(home, '.gemini', 'config');
-      const pluginsDir = path.join(configDir, 'plugins');
-      const sidecarsDir = path.join(configDir, 'sidecars');
+    if (dryRun) {
+      if (fs.existsSync(effectiveAntigravityDir)) {
+        steps.push('antigravity_plugin');
+      }
+      steps.push('antigravity_sidecar');
+    } else {
+      try {
+        const configDir = path.join(home, '.gemini', 'config');
+        const pluginsDir = path.join(configDir, 'plugins');
+        const sidecarsDir = path.join(configDir, 'sidecars');
 
-      if (!fs.existsSync(pluginsDir)) fs.mkdirSync(pluginsDir, { recursive: true });
-      if (!fs.existsSync(sidecarsDir)) fs.mkdirSync(sidecarsDir, { recursive: true });
+        if (!fs.existsSync(pluginsDir)) fs.mkdirSync(pluginsDir, { recursive: true });
+        if (!fs.existsSync(sidecarsDir)) fs.mkdirSync(sidecarsDir, { recursive: true });
 
-      const targetPluginDir = path.join(pluginsDir, 'scriptdeck');
-      if (fs.existsSync(targetPluginDir)) {
-        try {
+        const targetPluginDir = path.join(pluginsDir, 'scriptdeck');
+        if (fs.existsSync(targetPluginDir)) {
           const stat = fs.lstatSync(targetPluginDir);
           if (stat.isSymbolicLink()) fs.unlinkSync(targetPluginDir);
           else fs.rmSync(targetPluginDir, { recursive: true, force: true });
-        } catch {}
-      }
+        }
 
-      if (fs.existsSync(effectiveAntigravityDir)) {
-        copyDirRecursive(
-          effectiveAntigravityDir,
-          targetPluginDir,
-          new Set(['node_modules', '.turbo', 'tests', 'sidecars', 'hooks', 'hooks.json', 'mcp_config.json', '.mcp.json'])
-        );
-        log('2. ✅ Antigravity plugin installed at ~/.gemini/config/plugins/scriptdeck');
-      }
+        if (fs.existsSync(effectiveAntigravityDir)) {
+          copyDirRecursive(
+            effectiveAntigravityDir,
+            targetPluginDir,
+            new Set(['node_modules', '.turbo', 'tests', 'sidecars', 'hooks', 'hooks.json', 'mcp_config.json', '.mcp.json'])
+          );
+          steps.push('antigravity_plugin');
+          log('2. ✅ Antigravity plugin installed at ~/.gemini/config/plugins/scriptdeck');
+        }
 
-      const legacyGlobalSkillDir = path.join(configDir, 'skills', 'scriptdeck');
-      if (fs.existsSync(legacyGlobalSkillDir)) {
-        try { fs.rmSync(legacyGlobalSkillDir, { recursive: true, force: true }); } catch {}
-      }
-      const stalePluginMcpCache = path.join(home, '.gemini', 'antigravity', 'mcp', 'scriptdeck_scriptdeck');
-      if (fs.existsSync(stalePluginMcpCache)) {
-        try { fs.rmSync(stalePluginMcpCache, { recursive: true, force: true }); } catch {}
-      }
+        const legacyGlobalSkillDir = path.join(configDir, 'skills', 'scriptdeck');
+        if (fs.existsSync(legacyGlobalSkillDir)) {
+          try { fs.rmSync(legacyGlobalSkillDir, { recursive: true, force: true }); } catch {}
+        }
+        const stalePluginMcpCache = path.join(home, '.gemini', 'antigravity', 'mcp', 'scriptdeck_scriptdeck');
+        if (fs.existsSync(stalePluginMcpCache)) {
+          try { fs.rmSync(stalePluginMcpCache, { recursive: true, force: true }); } catch {}
+        }
 
-      const targetSidecarDir = path.join(sidecarsDir, 'scriptdeck');
-      if (!fs.existsSync(targetSidecarDir)) fs.mkdirSync(targetSidecarDir, { recursive: true });
-      const entryScript = mode === 'staged'
-        ? (launcherPaths?.launchCorePath || path.join(scriptdeckHome, 'launch-core.mjs')).replace(/\\/g, '/')
-        : path.join(effectiveCoreDir, 'src', 'index.js').replace(/\\/g, '/');
+        const targetSidecarDir = path.join(sidecarsDir, 'scriptdeck');
+        if (!fs.existsSync(targetSidecarDir)) fs.mkdirSync(targetSidecarDir, { recursive: true });
+        const entryScript = mode === 'staged'
+          ? (launcherPaths?.launchCorePath || path.join(scriptdeckHome, 'launch-core.mjs')).replace(/\\/g, '/')
+          : path.join(effectiveCoreDir, 'src', 'index.js').replace(/\\/g, '/');
 
-      const sidecarConfig = {
-        command: mode === 'staged' ? nodePath : 'node',
-        args: [entryScript],
-        restart_policy: 'always',
-        display_name: 'ScriptDeck Daemon',
-        description: 'Background script runner, package watcher, and command deck for ScriptDeck.',
-        has_web_ui: false
-      };
-      fs.writeFileSync(path.join(targetSidecarDir, 'sidecar.json'), JSON.stringify(sidecarConfig, null, 2), 'utf8');
-      log('   ✅ Antigravity sidecar daemon manifest configured.');
-    } catch (err) {
-      log(`   ⚠️ Antigravity plugin configuration error: ${err.message}`);
+        const sidecarConfig = {
+          command: mode === 'staged' ? nodePath : 'node',
+          args: [entryScript],
+          restart_policy: 'always',
+          display_name: 'ScriptDeck Daemon',
+          description: 'Background script runner, package watcher, and command deck for ScriptDeck.',
+          has_web_ui: false
+        };
+        fs.writeFileSync(path.join(targetSidecarDir, 'sidecar.json'), JSON.stringify(sidecarConfig, null, 2), 'utf8');
+        steps.push('antigravity_sidecar');
+        log('   ✅ Antigravity sidecar daemon manifest configured.');
+      } catch (err) {
+        errors.push(`Antigravity plugin/sidecar sync failed: ${err.message}`);
+        log(`   ⚠️ Antigravity plugin configuration error: ${err.message}`);
+      }
     }
   }
 
   // Register MCP across selected detected AI clients and purge any legacy hooks
   log('\n3. Registering MCP server across selected AI Agent platforms...');
+  const mcpClientsUpdated = [];
   for (const client of catalog) {
     if (!chosenIds.has(client.id) || !client.detected) continue;
+    if (dryRun) {
+      if (client.mcp?.path) mcpClientsUpdated.push(client.id);
+      continue;
+    }
     if (registerClientMcp(client, mcpServerConfig)) {
+      mcpClientsUpdated.push(client.id);
       log(`   ✅ ${client.label} MCP registered at: ${client.mcp.path}`);
     }
   }
-  const removedHooks = cleanupLegacyHooks({
-    homeDir: home,
-    appDataDir: options.appDataDir,
-    platform: options.platform
-  });
-  for (const hookCfg of removedHooks) {
-    log(`   ✅ Removed legacy ScriptDeck hook from: ${hookCfg}`);
+  if (mcpClientsUpdated.length > 0) {
+    steps.push(`mcp:${mcpClientsUpdated.join(',')}`);
+  }
+
+  if (!dryRun) {
+    const removedHooks = cleanupLegacyHooks({
+      homeDir: home,
+      appDataDir: options.appDataDir,
+      platform: options.platform
+    });
+    if (removedHooks.length > 0) {
+      steps.push(`hooks_cleaned:${removedHooks.length}`);
+    }
+    for (const hookCfg of removedHooks) {
+      log(`   ✅ Removed legacy ScriptDeck hook from: ${hookCfg}`);
+    }
   }
 
   // Install both global skills (`/scriptdeck` & `/scriptdeck-setup`) into selected client roots
@@ -804,6 +856,7 @@ export async function syncStagedIntegrations(options = {}) {
   ];
 
   const seenRoots = new Set();
+  let skillsInstalled = 0;
   for (const client of catalog) {
     if (!chosenIds.has(client.id) || !client.detected) continue;
     for (const root of client.skillRoots || []) {
@@ -811,14 +864,66 @@ export async function syncStagedIntegrations(options = {}) {
       if (seenRoots.has(key)) continue;
       seenRoots.add(key);
       for (const sk of skillSources) {
-        if (installSkillToRoot(sk.src, root, sk.rel)) {
+        if (dryRun) {
+          if (fs.existsSync(sk.src) && fs.existsSync(root)) skillsInstalled++;
+        } else if (installSkillToRoot(sk.src, root, sk.rel)) {
+          skillsInstalled++;
           log(`   ✅ Installed /${sk.name} skill at: ${path.join(root, sk.rel, 'SKILL.md')}`);
         }
       }
     }
   }
+  if (skillsInstalled > 0) {
+    steps.push(`skills:${skillsInstalled}`);
+  }
 
-  return { mode, launcherPaths, mcpServerConfig, selectedAgents: Array.from(chosenIds) };
+  // Re-apply global AI agent rules if opted in (`global_rules_enabled: true`)
+  let rulesResults = [];
+  if (savedCfg.globalRulesEnabled === true && chosenIds.size > 0) {
+    try {
+      const ruleReport = applyRules({
+        action: 'enable',
+        target: Array.from(chosenIds),
+        dryRun,
+        persistConfig: false,
+        homeDir: home,
+        appDataDir: options.appDataDir,
+        configPath: options.configPath,
+        scriptdeckHome,
+        platform: options.platform
+      });
+      rulesResults = ruleReport.results || [];
+      for (const item of rulesResults) {
+        if (item.warning) warnings.push(item.warning);
+      }
+      if (rulesResults.length > 0) {
+        steps.push(`rules:${rulesResults.length}`);
+      }
+    } catch (err) {
+      errors.push(`Global rules sync failed: ${err.message}`);
+    }
+  }
+
+  const rulesChanges = rulesResults.filter((r) => r.action === 'created' || r.action === 'updated');
+
+  return {
+    ok: errors.length === 0,
+    dryRun,
+    mode,
+    version,
+    launcherPaths,
+    mcpServerConfig,
+    selectedAgents: Array.from(chosenIds),
+    steps,
+    rulesResults,
+    rulesChanges,
+    configMigrated,
+    schemaUpdated,
+    newlyDetectedClients,
+    warnings,
+    errors,
+    hasImpactfulChanges: Boolean(configMigrated || rulesChanges.length > 0)
+  };
 }
 
 /**
