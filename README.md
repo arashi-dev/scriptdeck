@@ -216,17 +216,16 @@ scripts/         # setup-agent, install.ps1/.sh, package-release, generate-manif
 
 ```bash
 pnpm install
-pnpm run build
-pnpm run lint
-pnpm test
-node --test scripts/tests/*.test.js
+pnpm run lint      # TypeScript 7.0.2 (tsc --noEmit) + oxlint --type-aware
+pnpm test          # Runs bun test directly on .ts source (zero compile step)
+pnpm run build     # Emits all production artifacts into single root dist/
 ```
 
 ### Releasing (Maintainers)
 
 ```bash
-node scripts/release.js patch --dry-run
-node scripts/release.js minor
+pnpm release patch --dry-run
+pnpm release minor
 ```
 
 Publishing a `vX.Y.Z` tag triggers `.github/workflows/release.yml` to package self-contained runtime archives, generate `latest.json` + `SHA256SUMS.txt`, upload `config.schema.json` alongside installers to GitHub Releases, and publish the `scriptdeck` npm wrapper.

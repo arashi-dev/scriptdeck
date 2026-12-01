@@ -1,0 +1,13 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/shared/tsconfig.browser.json" },
+    { "path": "./packages/shared/tsconfig.test.json" },
+    { "path": "./packages/scriptdeck-npm/tsconfig.test.json" },
+    { "path": "./apps/core/tsconfig.test.json" },
+    { "path": "./apps/cli/tsconfig.test.json" },
+    { "path": "./apps/antigravity/tsconfig.json" },
+    { "path": "./apps/antigravity/tsconfig.test.json" },
+    { "path": "./scripts/tsconfig.test.json" }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": ".",
+    "outDir": "../../dist/packages/scriptdeck-npm",
+    "tsBuildInfoFile": "../../dist/.tsbuildinfo/scriptdeck-npm.tsbuildinfo",
+    "types": ["node"]
+  },
+  "include": ["bin/**/*.ts", "src/**/*.ts"]
+}

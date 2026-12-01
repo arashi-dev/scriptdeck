@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "incremental": false,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node", "bun"]
+  },
+  "include": ["src/injector/**/*.ts", "src/injector/**/*.d.ts", "sidecars/**/*.mts", "tests/**/*.ts"]
+}

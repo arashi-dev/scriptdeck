@@ -65,7 +65,7 @@ You can also cut a release directly from GitHub UI without running commands loca
 ## 4. What Gets Built & Published
 
 Pushing `vX.Y.Z` triggers `.github/workflows/release.yml`, producing:
-- **6 self-contained runtime archives** (prebuilt `apps/antigravity/dist/ui-bundle.js`, resolved `@scriptdeck/shared`, `ws`, and target `node-pty` binaries):
+- **6 self-contained runtime archives** (compiled TypeScript `7.0.2` artifacts from root `dist/`, bundled `dist/apps/antigravity/ui-bundle.js`, resolved `@scriptdeck/shared`, `ws`, and target `node-pty` binaries):
   - `scriptdeck-vX.Y.Z-win32-x64.zip`
   - `scriptdeck-vX.Y.Z-win32-arm64.zip`
   - `scriptdeck-vX.Y.Z-darwin-arm64.tar.gz`
@@ -75,7 +75,7 @@ Pushing `vX.Y.Z` triggers `.github/workflows/release.yml`, producing:
 - `install.ps1` and `install.sh` attached directly to the release
 - `SHA256SUMS.txt` checksum ledger
 - `latest.json` update manifest served via GitHub Releases CDN (no API rate limit)
-- `scriptdeck@X.Y.Z` thin bootstrapper published to npm
+- `scriptdeck@X.Y.Z` thin bootstrapper staged at `dist/packages/scriptdeck-npm` and published to npm
 
 ---
 

@@ -3,13 +3,15 @@
   "version": "1.1.1",
   "private": true,
   "type": "module",
+  "main": "../../dist/apps/cli/src/cli.js",
   "bin": {
-    "scriptdeck": "./bin/scriptdeck.js"
+    "scriptdeck": "../../dist/apps/cli/bin/scriptdeck.js"
   },
   "scripts": {
-    "build": "node -e \"console.log('Build CLI passed')\"",
-    "lint": "node -e \"console.log('Lint CLI passed')\"",
-    "test": "node --test tests/*.test.js"
+    "dev": "bun bin/scriptdeck.ts",
+    "build": "tsc -b tsconfig.json",
+    "lint": "tsc -p tsconfig.test.json --noEmit",
+    "test": "bun test tests"
   },
   "dependencies": {
     "@scriptdeck/shared": "workspace:*",

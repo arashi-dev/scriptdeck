@@ -37,14 +37,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build workspace
-        run: pnpm run build
-
-      - name: Lint workspace
+      - name: Lint & typecheck workspace
         run: pnpm run lint
 
-      - name: Run workspace test suite
+      - name: Run workspace test suite (direct TypeScript via Bun)
         run: pnpm test
 
-      - name: Run script tests
-        run: node --test scripts/tests/*.test.js
+      - name: Build production artifacts (single root dist/)
+        run: pnpm run build

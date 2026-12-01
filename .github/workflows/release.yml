@@ -65,10 +65,9 @@ jobs:
 
       - name: Run full verification suite
         run: |
-          pnpm run build
           pnpm run lint
           pnpm test
-          node --test scripts/tests/*.test.js
+          pnpm run build
 
       - name: Prepare version, changelog & tag (dispatch or tag push)
         id: meta
@@ -91,7 +90,7 @@ jobs:
             if [ -n "$TARGET" ]; then
               git config user.name "github-actions[bot]"
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-              node scripts/release.js "$TARGET" --skip-tests --no-push
+              bun run scripts/release.ts "$TARGET" --skip-tests --no-push
               git push origin HEAD:main
               TAG=$(git describe --tags --exact-match HEAD)
               git push origin "$TAG"
@@ -116,7 +115,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "publish_npm=$PUBLISH_NPM" >> "$GITHUB_OUTPUT"
 
-          node scripts/release.js --extract-notes "$VERSION" > release-notes.md
+          bun run scripts/release.ts --extract-notes "$VERSION" > release-notes.md
 
       - name: Upload release notes artifact
         uses: actions/upload-artifact@v4
@@ -181,7 +180,7 @@ jobs:
           if [ "${{ matrix.skip_smoke }}" = "true" ]; then
             EXTRA_ARGS="--skip-smoke"
           fi
-          node scripts/package-release.js --target "${{ matrix.target }}" --version "${{ needs.prepare.outputs.version }}" --out-dir dist/releases $EXTRA_ARGS
+          bun run scripts/package-release.ts --target "${{ matrix.target }}" --version "${{ needs.prepare.outputs.version }}" --out-dir dist/releases $EXTRA_ARGS
 
       - name: Upload platform archive
         uses: actions/upload-artifact@v4
@@ -218,7 +217,7 @@ jobs:
           cp scripts/install.sh dist/releases/install.sh
           cp scripts/install.ps1 dist/releases/install.ps1
           cp packages/shared/schemas/config.schema.json dist/releases/config.schema.json
-          node scripts/generate-manifest.js --dir dist/releases --version "${{ needs.prepare.outputs.version }}" --tag "${{ needs.prepare.outputs.tag }}" --repo "${{ github.repository }}"
+          bun run scripts/generate-manifest.ts --dir dist/releases --version "${{ needs.prepare.outputs.version }}" --tag "${{ needs.prepare.outputs.tag }}" --repo "${{ github.repository }}"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -240,11 +239,25 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
+          cache: 'pnpm'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies & stage npm package
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
 
       - name: Ensure npm >= 11.5.1 for Trusted Publishing
         run: npm install -g npm@latest
@@ -261,10 +274,10 @@ jobs:
           if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "NPM_TOKEN secret is not set. Using npm Trusted Publishing (OIDC)..."
             unset NPM_CONFIG_USERCONFIG
-            npm publish ./packages/scriptdeck-npm --access public --provenance || {
+            npm publish ./dist/packages/scriptdeck-npm --access public --provenance || {
               echo "Skipping npm publish: configure npm OIDC Trusted Publisher for arashi-dev/scriptdeck (workflow: release.yml) or NPM_TOKEN secret."
               exit 1
             }
           else
-            npm publish ./packages/scriptdeck-npm --access public --provenance
+            npm publish ./dist/packages/scriptdeck-npm --access public --provenance
           fi

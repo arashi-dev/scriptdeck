@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": ".",
+    "outDir": "../../dist/apps/cli",
+    "tsBuildInfoFile": "../../dist/.tsbuildinfo/cli.tsbuildinfo",
+    "types": ["node"]
+  },
+  "references": [
+    { "path": "../../packages/shared" }
+  ],
+  "include": ["bin/**/*.ts", "src/**/*.ts"]
+}

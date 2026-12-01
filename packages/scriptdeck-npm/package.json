@@ -3,9 +3,9 @@
   "version": "1.1.1",
   "description": "Plug-and-play installer and CLI launcher for ScriptDeck — universal script & task runner across terminal CLI, Antigravity IDE, and AI agents.",
   "type": "module",
-  "main": "./src/index.js",
+  "main": "./src/index.ts",
   "bin": {
-    "scriptdeck": "bin/scriptdeck.js"
+    "scriptdeck": "bin/scriptdeck.ts"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -29,8 +29,8 @@
   },
   "homepage": "https://github.com/arashi-dev/scriptdeck#readme",
   "scripts": {
-    "test": "node --test tests/*.test.js",
-    "lint": "node -e \"console.log('Lint scriptdeck-npm passed')\"",
-    "build": "node -e \"console.log('Build scriptdeck-npm passed')\""
+    "test": "bun test tests",
+    "lint": "tsc -p tsconfig.test.json --noEmit",
+    "build": "tsc -b tsconfig.json && bun -e \"const fs=require('fs'),path=require('path'),out=path.resolve('../../dist/packages/scriptdeck-npm'),p=JSON.parse(fs.readFileSync('package.json','utf8')); p.main='./src/index.js'; p.bin={scriptdeck:'bin/scriptdeck.js'}; delete p.scripts; if(!fs.existsSync(out)) fs.mkdirSync(out,{recursive:true}); fs.writeFileSync(path.join(out,'package.json'),JSON.stringify(p,null,2)+'\\n'); if(fs.existsSync('../../README.md')) fs.copyFileSync('../../README.md',path.join(out,'README.md'));\""
   }
 }

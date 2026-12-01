@@ -1,6 +1,6 @@
 {
-  "command": "node",
-  "args": ["main.mjs"],
+  "command": "bun",
+  "args": ["main.mts"],
   "restart_policy": "always",
   "display_name": "Antigravity Script Menu Daemon",
   "description": "Background script runner, package watcher, and sidebar menu for Antigravity 2.0.",
