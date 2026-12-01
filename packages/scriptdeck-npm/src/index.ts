@@ -158,7 +158,7 @@ export async function installFromManifest(options: BootstrapOptions = {}): Promi
   const nodePath = options.nodePath || process.execPath;
   const log = options.log || ((...args: unknown[]) => console.log(...args));
 
-  log(`[scriptdeck] Fetching latest release metadata from ${manifestUrl}...`);
+  log(`[scriptdeck] Checking latest release metadata...`);
   const res = await fetchImpl(manifestUrl, {
     headers: { Accept: 'application/json' },
     ...(typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
@@ -187,6 +187,7 @@ export async function installFromManifest(options: BootstrapOptions = {}): Promi
     log(`[scriptdeck] Downloading v${version} (${asset.platformKey})...`);
     await downloadToFile(asset.url, archivePath, fetchImpl);
     verifySha256(archivePath, asset.sha256);
+    log(`[scriptdeck] Verified v${version} archive (SHA-256).`);
 
     await extractArchive(archivePath, stagingDir, platform, options.execFileFn || execFileAsync);
 
@@ -217,7 +218,8 @@ export async function installFromManifest(options: BootstrapOptions = {}): Promi
           ...process.env,
           ...options.env,
           SCRIPTDECK_HOME: scriptdeckHome,
-          SCRIPTDECK_INSTALL_MODE: 'staged'
+          SCRIPTDECK_INSTALL_MODE: 'staged',
+          SCRIPTDECK_INSTALLER_SOURCE: 'npm'
         }
       });
       if (child.status !== 0) {

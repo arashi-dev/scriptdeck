@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { EventEmitter } from 'node:events';
 import {
   registerMcpInConfig,
   registerMcpInCodexToml,
@@ -141,16 +142,24 @@ test('installer: copyDirRecursive copies files while respecting exclusions', () 
   }
 });
 
-test('installer: parseSetupArgs handles rule, agent, and default-allowed flags', () => {
+test('installer: parseSetupArgs handles rule, agent, default-allowed, and --yes flags', () => {
   const empty = parseSetupArgs([]);
+  assert.strictEqual(empty.yes, false);
   assert.strictEqual(empty.globalRule, null);
   assert.strictEqual(empty.defaultAllowed, null);
   assert.strictEqual(empty.agents, null);
 
   const custom = parseSetupArgs(['--agents', 'antigravity,claude', '--no-default-allowed', '-y']);
+  assert.strictEqual(custom.yes, true);
   assert.strictEqual(custom.agents, 'antigravity,claude');
   assert.strictEqual(custom.defaultAllowed, false);
   assert.strictEqual(custom.globalRule, true);
+
+  const yesWithOverrides = parseSetupArgs(['--yes', '--agents', 'claude', '--no-default-allowed', '--no-global-rule']);
+  assert.strictEqual(yesWithOverrides.yes, true);
+  assert.strictEqual(yesWithOverrides.agents, 'claude');
+  assert.strictEqual(yesWithOverrides.defaultAllowed, false);
+  assert.strictEqual(yesWithOverrides.globalRule, false);
 
   assert.throws(() => parseSetupArgs(['--global-rule', '--no-global-rule']), /Cannot combine/);
   assert.throws(() => parseSetupArgs(['--default-allowed', '--no-default-allowed']), /Cannot combine/);
@@ -512,6 +521,189 @@ test('installer: syncStagedIntegrations previews dryRun, refreshes opted-in glob
     });
     assert.strictEqual(optOutReport.rulesChanges.length, 0);
     assert.strictEqual(fs.readFileSync(path.join(homeDir, '.gemini', 'GEMINI.md'), 'utf8'), 'No rule here\n');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+class MockWizardInput extends EventEmitter {
+  isTTY = true;
+  isRaw = false;
+  setRawMode(flag: boolean): this {
+    this.isRaw = flag;
+    return this;
+  }
+  resume(): this {
+    return this;
+  }
+  pause(): this {
+    return this;
+  }
+}
+
+class MockWizardOutput extends EventEmitter {
+  isTTY = true;
+  columns = 100;
+  chunks: string[] = [];
+  write(chunk: string): boolean {
+    this.chunks.push(chunk);
+    return true;
+  }
+  text(): string {
+    return this.chunks.join('');
+  }
+}
+
+function createFakeStagedRoot(stagedRoot: string, version = '2.3.0'): void {
+  fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck'), { recursive: true });
+  fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup'), { recursive: true });
+  fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist'), { recursive: true });
+  fs.mkdirSync(path.join(stagedRoot, 'apps', 'core', 'dist'), { recursive: true });
+  fs.mkdirSync(path.join(stagedRoot, 'apps', 'cli', 'dist', 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(stagedRoot, 'packages', 'shared', 'schemas'), { recursive: true });
+  fs.writeFileSync(path.join(stagedRoot, 'runtime-manifest.json'), JSON.stringify({ version }), 'utf8');
+  fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'plugin.json'), JSON.stringify({ name: 'scriptdeck', version }), 'utf8');
+  fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'), '# Skill', 'utf8');
+  fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup', 'SKILL.md'), '# Setup Skill', 'utf8');
+  fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'ui-bundle.js'), '// bundle', 'utf8');
+  fs.writeFileSync(path.join(stagedRoot, 'apps', 'core', 'dist', 'index.js'), '// core', 'utf8');
+  fs.writeFileSync(path.join(stagedRoot, 'apps', 'cli', 'dist', 'bin', 'scriptdeck.js'), '// cli', 'utf8');
+  fs.writeFileSync(path.join(stagedRoot, 'packages', 'shared', 'schemas', 'config.schema.json'), '{"title":"ScriptDeck"}', 'utf8');
+}
+
+function scheduleKeySequence(inStream: MockWizardInput, keys: string[]): void {
+  let delay = 5;
+  for (const key of keys) {
+    setTimeout(() => {
+      inStream.emit('data', Buffer.from(key));
+    }, delay);
+    delay += 8;
+  }
+}
+
+test('installer: setupAgent interactive wizard supports back-navigation, prefilled re-runs, Step 3 skip, and --yes', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-wizard-flow-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const scriptdeckHome = path.join(homeDir, '.scriptdeck');
+  const stagedRoot = path.join(scriptdeckHome, 'versions', '2.3.0');
+
+  try {
+    createFakeStagedRoot(stagedRoot, '2.3.0');
+    fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+    fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true });
+
+    // 1. Fresh interactive run (detected order: antigravity, gemini, claude):
+    //    Step 1: deselect Gemini CLI and Claude Code -> only Antigravity
+    //    Step 2: Enter (Accept Allow by default)
+    //    Step 3: Backspace (return to Step 2)
+    //    Step 2: Down (Require explicit allowlist), Enter
+    //    Step 3: Down (Skip global rules), Enter -> installs immediately
+    const in1 = new MockWizardInput();
+    const out1 = new MockWizardOutput();
+    const logs1: string[] = [];
+    scheduleKeySequence(in1, [
+      '\x1b[B', ' ', '\x1b[B', ' ', '\r',
+      '\r',
+      '\x7f',
+      '\x1b[B', '\r',
+      '\x1b[B', '\r'
+    ]);
+
+    const ok1 = await setupAgent({
+      mode: 'staged',
+      stagedRoot,
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      stdin: in1 as unknown as NodeJS.ReadStream,
+      stdout: out1 as unknown as NodeJS.WriteStream,
+      noColor: true,
+      skipSidecarNotify: true,
+      log: (...args: unknown[]) => logs1.push(args.map(String).join(' '))
+    });
+    assert.strictEqual(ok1, true);
+    const cfg1 = readAgentRulesConfig({ homeDir, scriptdeckHome });
+    assert.deepStrictEqual(cfg1.selectedAgents, ['antigravity']);
+    assert.strictEqual(cfg1.defaultAllowed, false);
+    assert.strictEqual(cfg1.globalRulesEnabled, false);
+    assert.ok(out1.text().includes('Step 1 of 3'));
+    assert.ok(out1.text().includes('Step 3 of 3'));
+    assert.ok(logs1.some((l) => l.includes('setup complete!')));
+
+    // 2. Interactive re-run still opens wizard pre-filled with saved choices (Enter, Enter, Enter keeps them)
+    const in2 = new MockWizardInput();
+    const out2 = new MockWizardOutput();
+    scheduleKeySequence(in2, ['\r', '\r', '\r']);
+    const ok2 = await setupAgent({
+      mode: 'staged',
+      stagedRoot,
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      stdin: in2 as unknown as NodeJS.ReadStream,
+      stdout: out2 as unknown as NodeJS.WriteStream,
+      noColor: true,
+      skipSidecarNotify: true,
+      log: () => {}
+    });
+    assert.strictEqual(ok2, true);
+    assert.ok(out2.text().includes('Step 1 of 3'));
+    const cfg2 = readAgentRulesConfig({ homeDir, scriptdeckHome });
+    assert.deepStrictEqual(cfg2.selectedAgents, ['antigravity']);
+    assert.strictEqual(cfg2.defaultAllowed, false);
+    assert.strictEqual(cfg2.globalRulesEnabled, false);
+
+    // 3. --yes skips all interactive prompts even in TTY and applies defaults + explicit overrides
+    const in3 = new MockWizardInput();
+    const out3 = new MockWizardOutput();
+    const ok3 = await setupAgent({
+      mode: 'staged',
+      stagedRoot,
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      argv: ['--yes', '--agents', 'antigravity,claude', '--default-allowed'],
+      stdin: in3 as unknown as NodeJS.ReadStream,
+      stdout: out3 as unknown as NodeJS.WriteStream,
+      noColor: true,
+      skipSidecarNotify: true,
+      log: () => {}
+    });
+    assert.strictEqual(ok3, true);
+    assert.strictEqual(out3.text(), '');
+    const cfg3 = readAgentRulesConfig({ homeDir, scriptdeckHome });
+    assert.deepStrictEqual(cfg3.selectedAgents, ['antigravity', 'claude']);
+    assert.strictEqual(cfg3.defaultAllowed, true);
+    assert.strictEqual(cfg3.globalRulesEnabled, true);
+
+    // 4. Selecting only Claude Desktop (no rule support) skips Step 3 cleanly
+    const desktopHome = path.join(tmpRoot, 'desktop-home');
+    const desktopAppData = path.join(desktopHome, 'AppData', 'Roaming');
+    const desktopScriptDeck = path.join(desktopHome, '.scriptdeck');
+    fs.mkdirSync(path.join(desktopAppData, 'Claude'), { recursive: true });
+    const in4 = new MockWizardInput();
+    const out4 = new MockWizardOutput();
+    const logs4: string[] = [];
+    scheduleKeySequence(in4, ['\r', '\r']);
+    const ok4 = await setupAgent({
+      mode: 'staged',
+      stagedRoot,
+      homeDir: desktopHome,
+      scriptdeckHome: desktopScriptDeck,
+      appDataDir: desktopAppData,
+      platform: 'win32',
+      stdin: in4 as unknown as NodeJS.ReadStream,
+      stdout: out4 as unknown as NodeJS.WriteStream,
+      noColor: true,
+      skipSidecarNotify: true,
+      log: (...args: unknown[]) => logs4.push(args.map(String).join(' '))
+    });
+    assert.strictEqual(ok4, true);
+    assert.ok(!out4.text().includes('Step 3 of 3'));
+    assert.ok(logs4.some((l) => l.includes('Global AI rules: skipped')));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

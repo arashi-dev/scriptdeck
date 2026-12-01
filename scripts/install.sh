@@ -42,7 +42,7 @@ case "$ARCH_NAME" in
 esac
 
 PLATFORM_KEY="${PLAT_OS}-${PLAT_ARCH}"
-log "[scriptdeck] Installing for ${PLATFORM_KEY} into ${SCRIPTDECK_HOME}..."
+log "[scriptdeck] Installing (${PLATFORM_KEY}) -> ${SCRIPTDECK_HOME}"
 
 TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t 'scriptdeck-install')
 cleanup() {
@@ -108,7 +108,7 @@ EXPECTED_LOWER=$(printf '%s' "$EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')
 if [ "$ACTUAL_SHA" != "$EXPECTED_LOWER" ]; then
   fail "SHA-256 mismatch! Expected $EXPECTED_LOWER, got $ACTUAL_SHA"
 fi
-log "[scriptdeck] Checksum verified ($ACTUAL_SHA)."
+log "[scriptdeck] Verified v${VERSION} archive (SHA-256)."
 
 # 4. Stage versioned runtime
 VERSIONS_DIR="$SCRIPTDECK_HOME/versions"
@@ -135,6 +135,7 @@ PATH_EXPORT='export PATH="$HOME/.scriptdeck/bin:$PATH"'
 START_MARK='# >>> scriptdeck PATH >>>'
 END_MARK='# <<< scriptdeck PATH <<<'
 
+PATH_UPDATED=0
 update_profile() {
   PROFILE_FILE="$1"
   if [ -f "$PROFILE_FILE" ]; then
@@ -143,21 +144,24 @@ update_profile() {
     fi
   fi
   printf '\n%s\n%s\n%s\n' "$START_MARK" "$PATH_EXPORT" "$END_MARK" >> "$PROFILE_FILE"
+  PATH_UPDATED=1
 }
 
-UPDATED_PROFILE=0
+CHECKED_PROFILE=0
 for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile"; do
   if [ -f "$rc" ]; then
     update_profile "$rc"
-    UPDATED_PROFILE=1
+    CHECKED_PROFILE=1
   fi
 done
-if [ "$UPDATED_PROFILE" -eq 0 ]; then
+if [ "$CHECKED_PROFILE" -eq 0 ]; then
   update_profile "$HOME/.profile"
 fi
 
 export PATH="$BIN_DIR:$PATH"
 export SCRIPTDECK_HOME
+export SCRIPTDECK_INSTALLER_SOURCE="sh"
+export SCRIPTDECK_PATH_UPDATED="$PATH_UPDATED"
 
 # 6. Run staged setup-agent.js forwarding installer CLI args
 SETUP_SCRIPT="$TARGET_DIR/scripts/setup-agent.js"
@@ -165,8 +169,8 @@ if [ ! -f "$SETUP_SCRIPT" ]; then
   fail "Staged setup script not found at $SETUP_SCRIPT"
 fi
 
-"$NODE_BIN" "$SETUP_SCRIPT" "$@"
-
-log ""
-log "[scriptdeck] Installed v${VERSION} at ${TARGET_DIR}"
-log "[scriptdeck] Restart your shell or run: export PATH=\"$BIN_DIR:\$PATH\""
+if [ ! -t 0 ] && [ -t 1 ] && [ -r /dev/tty ]; then
+  "$NODE_BIN" "$SETUP_SCRIPT" "$@" < /dev/tty
+else
+  "$NODE_BIN" "$SETUP_SCRIPT" "$@"
+fi

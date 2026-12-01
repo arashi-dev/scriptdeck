@@ -147,6 +147,7 @@ const RESERVED_COMMANDS = new Set([
   'disallow',
   'config',
   'setup',
+  'setup-agent',
   'update',
   'upgrade',
   'uninstall',
@@ -163,6 +164,7 @@ const NOTICE_SUPPRESSED_COMMANDS = new Set([
   'upgrade',
   'uninstall',
   'setup',
+  'setup-agent',
   'help',
   '--help',
   '-h',
@@ -324,6 +326,7 @@ export async function runCli(
       handleConfig(filteredArgv.slice(1), resolvedProject, runtimeOptions);
       break;
     case 'setup':
+    case 'setup-agent':
       await handleSetup(filteredArgv.slice(1), runtimeOptions);
       break;
     case 'update':
@@ -358,7 +361,7 @@ Commands:
   allow <script>           Allow a script in .scriptdeck.yaml
   disallow <script>        Disallow a script in .scriptdeck.yaml
   config <action>          Inspect or modify .scriptdeck.yaml / global config
-  setup                    Configure Antigravity plugin, MCP servers, skills, and rules
+  setup, setup-agent       Interactive wizard for AI tools, policy defaults, and rules
   update [--check] [-f]    Check for updates or upgrade staged ScriptDeck runtime
   uninstall [--purge]      Remove ScriptDeck plugin, sidecar, and staged runtime
 
@@ -373,10 +376,32 @@ Flags:
 }
 
 async function handleSetup(args: string[], runtimeOptions: CliRuntimeOptions = {}): Promise<void> {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`
+Usage: scriptdeck setup [options]
+       scriptdeck setup-agent [options]
+
+Run the interactive setup wizard to configure AI tools, default script permissions,
+and global MCP-first agent rules.
+
+Options:
+  --agents <list|all>      Comma-separated detected AI tool IDs or "all"
+  --default-allowed        Allow discovered scripts by default (defaults.allowed: true)
+  --no-default-allowed     Require explicit allowed: true per script in .scriptdeck.yaml
+  --global-rule            Install global MCP-first rules across selected AI tools
+  --no-global-rule         Skip/disable global AI agent rules
+  -y, --yes                Accept defaults non-interactively without prompting
+  -h, --help               Show this help message
+`);
+    return;
+  }
   const mod =
     runtimeOptions.setupMod ||
     (await loadRootScript<{ setupAgent: (opts: Record<string, unknown>) => Promise<unknown> }>('setup-agent.js'));
-  await mod.setupAgent({ argv: args, ...runtimeOptions });
+  const ok = await mod.setupAgent({ argv: args, installerSource: 'cli', ...runtimeOptions });
+  if (ok === false) {
+    process.exitCode = 130;
+  }
 }
 
 async function defaultConfirmPrompt(question: string): Promise<boolean> {

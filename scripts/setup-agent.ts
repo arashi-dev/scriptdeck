@@ -57,6 +57,8 @@ interface AgentCatalogEntry {
   id: string;
   label: string;
   detected: boolean;
+  detectHint?: string;
+  hasPlugin?: boolean;
   aliases?: string[];
   skillRoots?: string[];
   mcp?: {
@@ -64,11 +66,38 @@ interface AgentCatalogEntry {
     kind?: string;
     requireFileExists?: boolean;
   } | null;
+  rule?: {
+    path?: string;
+    maxBytes?: number | null;
+    format?: string;
+  } | null;
 }
 
 interface AgentCatalogModuleLike {
   buildAgentCatalog: (opts?: Record<string, unknown>) => AgentCatalogEntry[];
   parseAgentSelectionTokens: (tokens: string, catalog: AgentCatalogEntry[]) => Set<string>;
+  formatClientCapabilities: (entry: AgentCatalogEntry) => string;
+}
+
+interface InlinePromptsModuleLike {
+  runMultiSelectPrompt: (
+    config: Record<string, unknown>,
+    io?: Record<string, unknown>
+  ) => Promise<{ action: 'submit'; value: string[] } | { action: 'back' } | { action: 'cancel' }>;
+  runSingleSelectPrompt: <T>(
+    config: Record<string, unknown>,
+    io?: Record<string, unknown>
+  ) => Promise<{ action: 'submit'; value: T } | { action: 'back' } | { action: 'cancel' }>;
+  resolveInteractiveInputStream: (
+    inStream?: NodeJS.ReadStream,
+    outStream?: NodeJS.WriteStream,
+    platform?: NodeJS.Platform
+  ) => { stream: NodeJS.ReadStream; cleanup: () => void } | null;
+  shouldUseColor: (
+    outStream?: { isTTY?: boolean } | null,
+    env?: Record<string, string | undefined>,
+    explicitNoColor?: boolean
+  ) => boolean;
 }
 
 async function loadSharedModule(): Promise<SharedModuleLike> {
@@ -103,6 +132,16 @@ async function loadAgentCatalogModule(): Promise<AgentCatalogModuleLike> {
   return mod;
 }
 
+async function loadInlinePromptsModule(): Promise<InlinePromptsModuleLike> {
+  const mod = await importFirstAvailable<InlinePromptsModuleLike>([
+    '../apps/cli/src/inline-prompts.ts',
+    '../apps/cli/src/inline-prompts.js',
+    '../apps/cli/dist/src/inline-prompts.js'
+  ]);
+  if (!mod) throw new Error('Could not resolve ScriptDeck inline-prompts module');
+  return mod;
+}
+
 const {
   ensureStagedLaunchers,
   getInstallMode,
@@ -120,8 +159,16 @@ const {
 
 const {
   buildAgentCatalog,
-  parseAgentSelectionTokens
+  parseAgentSelectionTokens,
+  formatClientCapabilities
 } = await loadAgentCatalogModule();
+
+const {
+  runMultiSelectPrompt,
+  runSingleSelectPrompt,
+  resolveInteractiveInputStream,
+  shouldUseColor
+} = await loadInlinePromptsModule();
 
 export const monorepoRoot = path.resolve(__dirname, '..');
 export const cliDir = path.join(monorepoRoot, 'apps', 'cli');
@@ -152,12 +199,18 @@ export interface SetupOptions {
   selectedAgents?: string[];
   forcePrompt?: boolean;
   isTTY?: boolean;
+  stdin?: NodeJS.ReadStream;
+  stdout?: NodeJS.WriteStream;
+  noColor?: boolean;
+  installerSource?: 'ps1' | 'sh' | 'npm' | 'cli';
+  pathUpdated?: boolean;
   selectAgentsFn?: (detected: AgentCatalogEntry[]) => Promise<string[]>;
   defaultAllowed?: boolean;
   promptFn?: (q: string) => Promise<boolean>;
   globalRule?: boolean | null;
   dryRun?: boolean;
   silent?: boolean;
+  skipRulesSync?: boolean;
   log?: (...args: unknown[]) => void;
   version?: string;
   updateCurrentManifest?: boolean;
@@ -508,12 +561,14 @@ export function installSkillToRoot(
 }
 
 export function parseSetupArgs(argv: string[] = []): {
+  yes: boolean;
   globalRule: boolean | null;
   defaultAllowed: boolean | null;
   agents: string | null;
 } {
   let sawYes = false;
-  let sawNo = false;
+  let sawGlobalRule = false;
+  let sawNoGlobalRule = false;
   let sawDefaultAllowed = false;
   let sawNoDefaultAllowed = false;
   let agents: string | null = null;
@@ -521,10 +576,12 @@ export function parseSetupArgs(argv: string[] = []): {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg || arg === '--') continue;
-    if (arg === '--global-rule' || arg === '-y' || arg === '--yes') {
+    if (arg === '-y' || arg === '--yes') {
       sawYes = true;
+    } else if (arg === '--global-rule') {
+      sawGlobalRule = true;
     } else if (arg === '--no-global-rule' || arg === '-n' || arg === '--no') {
-      sawNo = true;
+      sawNoGlobalRule = true;
     } else if (arg === '--default-allowed') {
       sawDefaultAllowed = true;
     } else if (arg === '--no-default-allowed') {
@@ -536,15 +593,16 @@ export function parseSetupArgs(argv: string[] = []): {
     }
   }
 
-  if (sawYes && sawNo) {
-    throw new Error('Cannot combine --global-rule/-y/--yes with --no-global-rule/-n/--no.');
+  if (sawGlobalRule && sawNoGlobalRule) {
+    throw new Error('Cannot combine --global-rule with --no-global-rule/-n/--no.');
   }
   if (sawDefaultAllowed && sawNoDefaultAllowed) {
     throw new Error('Cannot combine --default-allowed with --no-default-allowed.');
   }
 
   return {
-    globalRule: sawYes ? true : (sawNo ? false : null),
+    yes: sawYes,
+    globalRule: sawGlobalRule ? true : (sawNoGlobalRule ? false : (sawYes ? true : null)),
     defaultAllowed: sawDefaultAllowed ? true : (sawNoDefaultAllowed ? false : null),
     agents
   };
@@ -827,6 +885,7 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
       }
       launcherPaths = ensureStagedLaunchers({ homeDir: home, scriptdeckHome, nodePath });
       steps.push('launchers');
+      log(`  +  Staged runtime v${version} launchers (${launcherPathsLabel(launcherPathsOrBin(launcherPaths))})`);
     } catch (err) {
       errors.push(`Failed to update staged launchers: ${(err as Error).message}`);
     }
@@ -920,7 +979,7 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
             fs.copyFileSync(rootUiBundle, path.join(targetDistDir, 'ui-bundle.js'));
           }
           steps.push('antigravity_plugin');
-          log('2. ✅ Antigravity plugin installed at ~/.gemini/config/plugins/scriptdeck');
+          log('  +  Antigravity IDE plugin installed (~/.gemini/config/plugins/scriptdeck)');
         }
 
         const legacyGlobalSkillDir = path.join(configDir, 'skills', 'scriptdeck');
@@ -953,15 +1012,14 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
         };
         fs.writeFileSync(path.join(targetSidecarDir, 'sidecar.json'), JSON.stringify(sidecarConfig, null, 2), 'utf8');
         steps.push('antigravity_sidecar');
-        log('   ✅ Antigravity sidecar daemon manifest configured.');
+        log('  +  Antigravity daemon sidecar configured');
       } catch (err) {
         errors.push(`Antigravity plugin/sidecar sync failed: ${(err as Error).message}`);
-        log(`   ⚠️ Antigravity plugin configuration error: ${(err as Error).message}`);
+        log(`  !  Antigravity plugin configuration error: ${(err as Error).message}`);
       }
     }
   }
 
-  log('\n3. Registering MCP server across selected AI Agent platforms...');
   const mcpClientsUpdated: string[] = [];
   for (const client of catalog) {
     if (!chosenIds.has(client.id) || !client.detected) continue;
@@ -971,11 +1029,13 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
     }
     if (registerClientMcp(client, mcpServerConfig)) {
       mcpClientsUpdated.push(client.id);
-      log(`   ✅ ${client.label} MCP registered at: ${client.mcp?.path ?? ''}`);
+      log(`  +  MCP registered for ${client.label} (${client.mcp?.path ?? ''})`);
     }
   }
   if (mcpClientsUpdated.length > 0) {
     steps.push(`mcp:${mcpClientsUpdated.join(',')}`);
+  } else if (!dryRun) {
+    log('  -  MCP registration: no selected client configs updated');
   }
 
   if (!dryRun) {
@@ -984,11 +1044,10 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
       steps.push(`hooks_cleaned:${removedHooks.length}`);
     }
     for (const hookCfg of removedHooks) {
-      log(`   ✅ Removed legacy ScriptDeck hook from: ${hookCfg}`);
+      log(`  +  Removed legacy ScriptDeck hook from ${hookCfg}`);
     }
   }
 
-  log('\n4. Installing global ScriptDeck Agent Skills (/scriptdeck, /scriptdeck-setup)...');
   const skillSources = [
     {
       name: 'scriptdeck',
@@ -1015,7 +1074,7 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
           if (fs.existsSync(sk.src) && fs.existsSync(root)) skillsInstalled++;
         } else if (installSkillToRoot(sk.src, root, sk.rel)) {
           skillsInstalled++;
-          log(`   ✅ Installed /${sk.name} skill at: ${path.join(root, sk.rel, 'SKILL.md')}`);
+          log(`  +  Skill /${sk.name} installed (${path.join(root, sk.rel, 'SKILL.md')})`);
         }
       }
     }
@@ -1025,7 +1084,7 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
   }
 
   let rulesResults: Array<{ warning?: string; action?: string }> = [];
-  if (savedCfg.globalRulesEnabled === true && chosenIds.size > 0) {
+  if (options.skipRulesSync !== true && savedCfg.globalRulesEnabled === true && chosenIds.size > 0) {
     try {
       const ruleReport = applyRules({
         action: 'enable',
@@ -1072,11 +1131,28 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
   };
 }
 
+function probeInteractiveTty(options: SetupOptions): boolean {
+  if (options.isTTY !== undefined) {
+    return Boolean(options.isTTY);
+  }
+  const resolved = resolveInteractiveInputStream(
+    options.stdin || process.stdin,
+    options.stdout || process.stdout,
+    options.platform || process.platform
+  );
+  if (!resolved) return false;
+  resolved.cleanup();
+  return true;
+}
+
 export async function setupAgent(options: SetupOptions = {}): Promise<boolean> {
   const silent = Boolean(options.silent);
-  const log = (...args: unknown[]) => { if (!silent) console.log(...args); };
+  const outStream = options.stdout || process.stdout;
+  const noColor = !shouldUseColor(outStream, process.env, Boolean(options.noColor));
+  const paint = (code: string, text: string) => (noColor ? text : `${code}${text}\x1b[0m`);
+  const log = options.log || ((...args: unknown[]) => { if (!silent) console.log(...args); });
   const argv = options.argv || process.argv.slice(2);
-  parseSetupArgs(argv);
+  const parsed = parseSetupArgs(argv);
 
   const home = options.homeDir || os.homedir();
   const rootDir = options.stagedRoot || options.rootDir || monorepoRoot;
@@ -1085,45 +1161,243 @@ export async function setupAgent(options: SetupOptions = {}): Promise<boolean> {
     ? 'staged'
     : getInstallMode({ fromDir: rootDir, homeDir: home, scriptdeckHome, ignoreEnv: Boolean(options.ignoreEnv) }));
 
-  log('===========================================================');
-  log('   🚀 ScriptDeck Universal Global Agent Setup              ');
-  log('===========================================================\n');
-
   const version = options.version || getRuntimeVersion({ fromDir: rootDir, ignoreEnv: true });
-  if (mode === 'staged') {
-    writeCurrentManifest(version, { homeDir: home, scriptdeckHome });
-    const launchers = ensureStagedLaunchers({
-      homeDir: home,
-      scriptdeckHome,
-      nodePath: options.nodePath || process.execPath
-    });
-    log(`1. ✅ Staged runtime v${version} launchers ready at ${launcherPathsLabel(launcherPathsOrBin(launchers))}`);
-  } else if (!options.skipNpmLink) {
+  const catalog = buildAgentCatalog({
+    homeDir: home,
+    appDataDir: options.appDataDir,
+    platform: options.platform
+  });
+  const detectedClients = catalog.filter((c) => c.detected);
+  const undetectedClients = catalog.filter((c) => !c.detected);
+  const saved = readAgentRulesConfig({
+    homeDir: home,
+    scriptdeckHome,
+    configPath: options.configPath
+  });
+  const hasSavedConfig = fs.existsSync(saved.configPath);
+
+  const explicitAgentsArg = options.agents ?? parsed.agents;
+  let explicitSelectedAgents: string[] | null = null;
+  if (Array.isArray(options.selectedAgents)) {
+    explicitSelectedAgents = options.selectedAgents;
+  } else if (explicitAgentsArg) {
+    const selectedSet = parseAgentSelectionTokens(explicitAgentsArg, catalog);
+    explicitSelectedAgents = detectedClients.filter((c) => selectedSet.has(c.id)).map((c) => c.id);
+  }
+
+  const explicitDefaultAllowed: boolean | null =
+    typeof options.defaultAllowed === 'boolean' ? options.defaultAllowed : parsed.defaultAllowed;
+  const explicitGlobalRule: boolean | null =
+    typeof options.globalRule === 'boolean' ? options.globalRule : parsed.globalRule;
+
+  const isTTY = probeInteractiveTty(options);
+  const useWizard = isTTY && !parsed.yes;
+
+  let selectedAgents = explicitSelectedAgents !== null
+    ? explicitSelectedAgents
+    : (Array.isArray(saved.selectedAgents)
+      ? detectedClients.filter((c) => saved.selectedAgents?.includes(c.id)).map((c) => c.id)
+      : detectedClients.map((c) => c.id));
+
+  let defaultAllowed = explicitDefaultAllowed !== null
+    ? explicitDefaultAllowed
+    : (parsed.yes ? true : (hasSavedConfig ? saved.defaultAllowed : true));
+
+  let globalRule = explicitGlobalRule !== null
+    ? explicitGlobalRule
+    : (parsed.yes ? true : (saved.globalRulesEnabled !== null ? saved.globalRulesEnabled : true));
+
+  log('');
+  log(paint('\x1b[1m\x1b[36m', `  ScriptDeck Setup  v${version}`));
+  log(paint('\x1b[90m', '  |'));
+
+  const needsStep1 = explicitSelectedAgents === null;
+  const needsStep2 = explicitDefaultAllowed === null;
+  const needsStep3Flag = explicitGlobalRule === null;
+  let skipRulesApply = false;
+
+  const selectedSupportsRules = (ids: string[]): boolean => {
+    const chosen = new Set(ids);
+    return catalog.some((c) => c.detected && chosen.has(c.id) && Boolean(c.rule));
+  };
+
+  if (useWizard && (needsStep1 || needsStep2 || needsStep3Flag)) {
+    const promptIo = {
+      stdin: options.stdin,
+      stdout: outStream,
+      noColor,
+      platform: options.platform
+    };
+    const steps: number[] = [];
+    if (needsStep1) steps.push(0);
+    if (needsStep2) steps.push(1);
+    if (needsStep3Flag) steps.push(2);
+    let idx = 0;
+
+    while (idx < steps.length) {
+      const step = steps[idx];
+      if (step === 0) {
+        if (options.selectAgentsFn) {
+          selectedAgents = await options.selectAgentsFn(detectedClients);
+          idx++;
+          continue;
+        }
+        const totalLabel = needsStep2 || (needsStep3Flag && detectedClients.some((c) => Boolean(c.rule))) ? 3 : (needsStep2 ? 2 : 1);
+        const outcome = await runMultiSelectPrompt(
+          {
+            stepLabel: `Step 1 of ${totalLabel}`,
+            title: 'Which AI coding tools should ScriptDeck configure?',
+            description: 'Selected tools receive the ScriptDeck MCP server, global skills, and IDE plugin or rules where supported.',
+            items: detectedClients.map((c) => ({
+              id: c.id,
+              label: c.label,
+              hint: formatClientCapabilities(c),
+              checked: selectedAgents.includes(c.id)
+            })),
+            initialSelectedIds: selectedAgents,
+            readOnlyTitle: 'Not detected',
+            readOnlyItems: undetectedClients.map((c) => ({
+              id: c.id,
+              label: c.label,
+              hint: c.detectHint
+            })),
+            allowBack: idx > 0,
+            emptyNotice: 'No supported AI coding tools were detected on this machine. CLI & runtime will still be installed; open an AI tool once and re-run `scriptdeck setup` later.',
+            confirmVerb: needsStep2 || needsStep3Flag ? 'continue' : 'install'
+          },
+          promptIo
+        );
+        if (outcome.action === 'cancel') {
+          log(paint('\x1b[90m', '  No changes were written.\n'));
+          return false;
+        }
+        if (outcome.action === 'back') {
+          idx = Math.max(0, idx - 1);
+          continue;
+        }
+        selectedAgents = outcome.value;
+        idx++;
+      } else if (step === 1) {
+        if (options.promptFn) {
+          defaultAllowed = await options.promptFn(
+            '   Allow discovered scripts by default unless overridden in .scriptdeck.yaml (defaults.allowed)? [Y/n] '
+          );
+          idx++;
+          continue;
+        }
+        const hasStep3 = needsStep3Flag && selectedSupportsRules(selectedAgents);
+        const totalSteps = (needsStep1 ? 1 : 0) + 1 + (hasStep3 ? 1 : 0);
+        const stepPos = (needsStep1 ? 1 : 0) + 1;
+        const outcome = await runSingleSelectPrompt<boolean>(
+          {
+            stepLabel: totalSteps > 1 ? `Step ${stepPos} of ${totalSteps}` : undefined,
+            title: 'Default permission when AI agents run project scripts',
+            description: 'Sets defaults.allowed in ~/.scriptdeck/config.yaml.',
+            note: 'Note: Your own manual runs in the Antigravity UI and `scriptdeck` TUI always work.',
+            initialValue: defaultAllowed,
+            allowBack: idx > 0,
+            confirmVerb: hasStep3 ? 'continue' : 'install',
+            options: [
+              {
+                value: true,
+                label: 'Allow scripts by default',
+                badge: 'Recommended',
+                description: 'AI agents can run discovered scripts unless blocked in .scriptdeck.yaml.'
+              },
+              {
+                value: false,
+                label: 'Require explicit allowlist',
+                badge: 'Stricter',
+                description: 'AI agents can only run scripts explicitly marked allowed: true.'
+              }
+            ]
+          },
+          promptIo
+        );
+        if (outcome.action === 'cancel') {
+          log(paint('\x1b[90m', '  No changes were written.\n'));
+          return false;
+        }
+        if (outcome.action === 'back') {
+          idx = Math.max(0, idx - 1);
+          continue;
+        }
+        defaultAllowed = outcome.value;
+        idx++;
+      } else if (step === 2) {
+        if (!selectedSupportsRules(selectedAgents)) {
+          skipRulesApply = true;
+          log(paint('\x1b[90m', '  i  Global AI rules: skipped (no selected tool uses global instruction files)'));
+          log(paint('\x1b[90m', '  |'));
+          idx++;
+          continue;
+        }
+        if (options.promptFn) {
+          globalRule = await options.promptFn(
+            '   Install global ScriptDeck agent rule so selected AI tools prefer ScriptDeck MCP across projects? [Y/n] '
+          );
+          idx++;
+          continue;
+        }
+        const totalSteps = (needsStep1 ? 1 : 0) + (needsStep2 ? 1 : 0) + 1;
+        const outcome = await runSingleSelectPrompt<boolean>(
+          {
+            stepLabel: totalSteps > 1 ? `Step ${totalSteps} of ${totalSteps}` : undefined,
+            title: 'Add global MCP-first rules to selected AI tools?',
+            description: 'Adds a managed <!-- scriptdeck:start --> block to user-global instruction files (e.g. ~/.gemini/GEMINI.md). Never modifies project repositories.',
+            initialValue: globalRule,
+            allowBack: idx > 0,
+            confirmVerb: 'install',
+            options: [
+              {
+                value: true,
+                label: 'Enable global rules',
+                badge: 'Recommended',
+                description: 'Guides AI agents to use ScriptDeck MCP instead of raw background shell commands.'
+              },
+              {
+                value: false,
+                label: 'Skip global rules',
+                description: 'Configure MCP & /scriptdeck skills only (enable anytime via `scriptdeck rules enable`).'
+              }
+            ]
+          },
+          promptIo
+        );
+        if (outcome.action === 'cancel') {
+          log(paint('\x1b[90m', '  No changes were written.\n'));
+          return false;
+        }
+        if (outcome.action === 'back') {
+          idx = Math.max(0, idx - 1);
+          continue;
+        }
+        globalRule = outcome.value;
+        idx++;
+      }
+    }
+  } else if (!selectedSupportsRules(selectedAgents) && explicitGlobalRule === null) {
+    skipRulesApply = true;
+  }
+
+  log(paint('\x1b[1m\x1b[36m', `  *  Applying ScriptDeck v${version} setup...`));
+
+  if (mode !== 'staged' && !options.skipNpmLink) {
     try {
-      log('1. Linking `scriptdeck` CLI into global PATH...');
       execSync('npm link', { cwd: path.join(rootDir, 'apps', 'cli'), stdio: 'pipe' });
-      log('   ✅ `scriptdeck` CLI is globally linked and executable.');
+      log('  +  Linked `scriptdeck` CLI globally into PATH');
     } catch (err) {
-      log(`   ⚠️ Could not link CLI globally: ${(err as Error).message}`);
+      log(`  !  Could not link CLI globally: ${(err as Error).message}`);
     }
   }
 
-  const selectedAgents = await resolveSelectedAgents({
-    ...options,
-    argv,
-    homeDir: home
-  });
-  const defaultAllowed = await resolveDefaultAllowed({
-    ...options,
-    argv,
-    homeDir: home
-  });
   writeGlobalInstallerPrefs(
     { selectedAgents, defaultAllowed },
     { homeDir: home, scriptdeckHome, configPath: options.configPath, version }
   );
+  log(`  +  Saved global preferences (${saved.configPath}, defaults.allowed=${defaultAllowed})`);
 
-  await syncStagedIntegrations({
+  const syncRes = await syncStagedIntegrations({
     ...options,
     mode,
     stagedRoot: mode === 'staged' ? rootDir : null,
@@ -1132,23 +1406,27 @@ export async function setupAgent(options: SetupOptions = {}): Promise<boolean> {
     ...(options.scriptdeckHome ? { scriptdeckHome: options.scriptdeckHome } : {}),
     selectedAgents,
     version,
+    skipRulesSync: true,
     log
   });
 
-  log('\n5. Configuring global ScriptDeck agent rules...');
-  await configureGlobalAgentRules({
-    argv,
-    homeDir: home,
-    ...(options.appDataDir ? { appDataDir: options.appDataDir } : {}),
-    ...(options.platform ? { platform: options.platform } : {}),
-    ...(options.configPath ? { configPath: options.configPath } : {}),
-    ...(options.globalRule !== undefined ? { globalRule: options.globalRule } : {}),
-    selectedAgents,
-    ...(options.isTTY !== undefined ? { isTTY: options.isTTY } : {}),
-    ...(options.promptFn ? { promptFn: options.promptFn } : {}),
-    ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
-    log
-  });
+  if (!skipRulesApply) {
+    const res = applyRules({
+      homeDir: home,
+      appDataDir: options.appDataDir,
+      configPath: options.configPath,
+      platform: options.platform,
+      target: selectedAgents,
+      dryRun: Boolean(options.dryRun),
+      action: globalRule ? 'enable' : 'disable',
+      persistConfig: true
+    });
+    if (globalRule) {
+      log(`  +  Global AI agent rules enabled (${res.results.length} client rule file(s))`);
+    } else {
+      log('  -  Global AI agent rules disabled (enable later via `scriptdeck rules enable`)');
+    }
+  }
 
   if (!options.skipSidecarNotify && selectedAgents.includes('antigravity')) {
     try {
@@ -1187,7 +1465,31 @@ export async function setupAgent(options: SetupOptions = {}): Promise<boolean> {
     } catch {}
   }
 
-  log('\n🎉 Global setup complete! Manage global rules via `scriptdeck rules` and per-project policy via `.scriptdeck.yaml`.\n');
+  const installerSource = options.installerSource || (process.env.SCRIPTDECK_INSTALLER_SOURCE as SetupOptions['installerSource']);
+  const pathUpdated = options.pathUpdated ?? process.env.SCRIPTDECK_PATH_UPDATED === '1';
+  const configuredLabels = catalog
+    .filter((c) => c.detected && selectedAgents.includes(c.id))
+    .map((c) => c.label);
+
+  log('');
+  log(paint('\x1b[1m\x1b[32m', `  +  ScriptDeck v${version} setup complete!`));
+  log(`     Tools:      ${configuredLabels.length > 0 ? configuredLabels.join(', ') : 'none (CLI & runtime only)'}`);
+  log(`     Policy:     defaults.allowed=${defaultAllowed}, global_rules=${skipRulesApply ? 'skipped' : String(globalRule)}`);
+  log(`     Runtime:    ${mode === 'staged' ? scriptdeckHome : rootDir}`);
+  log('     Next:       Run `scriptdeck` in any project to open the TUI, or `scriptdeck setup` to reconfigure.');
+  if (installerSource === 'ps1' && pathUpdated) {
+    log('     Note:       Open a new terminal tab so the updated Windows User PATH takes effect.');
+  } else if (installerSource === 'sh' && pathUpdated) {
+    const binDir = syncRes.launcherPaths?.binDir || path.join(scriptdeckHome, 'bin');
+    log(`     Note:       Restart your shell or run: export PATH="${binDir}:$PATH"`);
+  } else if (installerSource === 'npm') {
+    const binDir = syncRes.launcherPaths?.binDir || path.join(scriptdeckHome, 'bin');
+    log(`     Note:       CLI shims were written to ${binDir} (add to PATH if not already set).`);
+  }
+  if (configuredLabels.length > 0) {
+    log('     Note:       Restart any open AI editors to load updated MCP servers and skills.');
+  }
+  log('');
   return true;
 }
 
@@ -1200,8 +1502,12 @@ function launcherPathsLabel(binDir: string): string {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
-  setupAgent().catch((err) => {
-    console.error('❌ Setup failed:', err);
-    process.exit(1);
-  });
+  setupAgent()
+    .then((ok) => {
+      if (!ok) process.exit(130);
+    })
+    .catch((err) => {
+      console.error('Setup failed:', err);
+      process.exit(1);
+    });
 }

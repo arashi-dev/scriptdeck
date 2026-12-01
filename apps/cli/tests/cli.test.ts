@@ -663,3 +663,45 @@ test('cli: two-phase update prompts for active scripts/rules, supports cancel, n
     console.log = originalLog;
   }
 });
+
+test('cli: setup and setup-agent route to setupAgent and support --help', async () => {
+  let capturedLog = '';
+  const originalLog = console.log;
+  console.log = (msg: unknown) => {
+    capturedLog += String(msg) + '\n';
+  };
+
+  const calls: Array<{ argv?: unknown; installerSource?: unknown }> = [];
+  const dummyClient = {} as CliClientLike;
+
+  try {
+    await runCli(['setup', '--yes', '--agents', 'antigravity'], dummyClient, {
+      suppressUpdateNotice: true,
+      setupMod: {
+        setupAgent: async (opts) => {
+          calls.push({ argv: opts.argv, installerSource: opts.installerSource });
+          return true;
+        }
+      }
+    });
+    await runCli(['setup-agent', '--no-global-rule'], dummyClient, {
+      suppressUpdateNotice: true,
+      setupMod: {
+        setupAgent: async (opts) => {
+          calls.push({ argv: opts.argv, installerSource: opts.installerSource });
+          return true;
+        }
+      }
+    });
+    await runCli(['setup-agent', '--help'], dummyClient, { suppressUpdateNotice: true });
+
+    assert.deepStrictEqual(calls, [
+      { argv: ['--yes', '--agents', 'antigravity'], installerSource: 'cli' },
+      { argv: ['--no-global-rule'], installerSource: 'cli' }
+    ]);
+    assert.ok(capturedLog.includes('Usage: scriptdeck setup'));
+    assert.ok(capturedLog.includes('setup-agent'));
+  } finally {
+    console.log = originalLog;
+  }
+});

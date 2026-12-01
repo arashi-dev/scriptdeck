@@ -28,10 +28,31 @@ export interface AgentCatalogEntry {
   label: string;
   aliases: string[];
   detected: boolean;
+  detectHint: string;
   hasPlugin?: boolean | undefined;
   mcp: AgentMcpConfig | null;
   skillRoots: string[];
   rule: AgentRuleConfig | null;
+}
+
+/**
+ * Formats a concise capability summary for a cataloged AI client.
+ */
+export function formatClientCapabilities(entry: AgentCatalogEntry): string {
+  const parts: string[] = [];
+  if (entry.hasPlugin) {
+    parts.push('IDE plugin', 'daemon sidecar');
+  }
+  if (entry.mcp) {
+    parts.push('MCP');
+  }
+  if (entry.skillRoots.length > 0) {
+    parts.push('skills');
+  }
+  if (entry.rule) {
+    parts.push(entry.rule.format === 'mdc' ? '.mdc rule' : 'global rules');
+  }
+  return parts.join(', ') || 'none';
 }
 
 /**
@@ -69,12 +90,20 @@ export function buildAgentCatalog(options: AgentCatalogOptions = {}): AgentCatal
   const openCodeDir = path.join(home, '.config', 'opencode');
   const windsurfDir = path.join(home, '.codeium', 'windsurf');
 
+  const claudeDesktopHint = isWin
+    ? 'checked %APPDATA%/Claude'
+    : isMac
+      ? 'checked ~/Library/Application Support/Claude'
+      : 'checked ~/.config/Claude';
+  const zedHint = isWin && appDataDir ? 'checked %APPDATA%/Zed' : 'checked ~/.config/zed';
+
   return [
     {
       id: 'antigravity',
       label: 'Antigravity',
       aliases: ['antigravity', 'agy'],
       detected: fs.existsSync(geminiConfigDir) || fs.existsSync(geminiDir),
+      detectHint: 'checked ~/.gemini',
       hasPlugin: true,
       mcp: {
         kind: 'json-mcpServers',
@@ -93,6 +122,7 @@ export function buildAgentCatalog(options: AgentCatalogOptions = {}): AgentCatal
       label: 'Gemini CLI',
       aliases: ['gemini', 'gemini-cli'],
       detected: fs.existsSync(geminiCliSettings) || fs.existsSync(geminiDir),
+      detectHint: 'checked ~/.gemini/settings.json',
       mcp: {
         kind: 'json-mcpServers',
         path: geminiCliSettings,
@@ -110,6 +140,7 @@ export function buildAgentCatalog(options: AgentCatalogOptions = {}): AgentCatal
       label: 'Claude Code',
       aliases: ['claude', 'claude-code'],
       detected: fs.existsSync(claudeDir) || fs.existsSync(claudeCodeJson),
+      detectHint: 'checked ~/.claude or ~/.claude.json',
       mcp: {
         kind: 'json-mcpServers',
         path: claudeCodeJson,
@@ -127,6 +158,7 @@ export function buildAgentCatalog(options: AgentCatalogOptions = {}): AgentCatal
       label: 'Claude Desktop',
       aliases: ['claude-desktop'],
       detected: Boolean(claudeDesktopPath && fs.existsSync(path.dirname(claudeDesktopPath))),
+      detectHint: claudeDesktopHint,
       mcp: claudeDesktopPath
         ? {
             kind: 'json-mcpServers',
@@ -142,6 +174,7 @@ export function buildAgentCatalog(options: AgentCatalogOptions = {}): AgentCatal
       label: 'Cursor',
       aliases: ['cursor'],
       detected: fs.existsSync(cursorDir),
+      detectHint: 'checked ~/.cursor',
       mcp: {
         kind: 'json-mcpServers',
         path: path.join(cursorDir, 'mcp.json'),
@@ -159,6 +192,7 @@ export function buildAgentCatalog(options: AgentCatalogOptions = {}): AgentCatal
       label: 'OpenAI Codex',
       aliases: ['codex', 'openai-codex'],
       detected: fs.existsSync(codexDir),
+      detectHint: 'checked ~/.codex',
       mcp: {
         kind: 'toml',
         path: path.join(codexDir, 'config.toml')
@@ -175,6 +209,7 @@ export function buildAgentCatalog(options: AgentCatalogOptions = {}): AgentCatal
       label: 'OpenCode',
       aliases: ['opencode'],
       detected: fs.existsSync(openCodeDir),
+      detectHint: 'checked ~/.config/opencode',
       mcp: {
         kind: 'opencode-json',
         path: path.join(openCodeDir, 'opencode.json')
@@ -191,6 +226,7 @@ export function buildAgentCatalog(options: AgentCatalogOptions = {}): AgentCatal
       label: 'Windsurf',
       aliases: ['windsurf'],
       detected: fs.existsSync(windsurfDir),
+      detectHint: 'checked ~/.codeium/windsurf',
       mcp: {
         kind: 'json-mcpServers',
         path: path.join(windsurfDir, 'mcp_config.json'),
@@ -208,6 +244,7 @@ export function buildAgentCatalog(options: AgentCatalogOptions = {}): AgentCatal
       label: 'Zed',
       aliases: ['zed'],
       detected: fs.existsSync(zedDir),
+      detectHint: zedHint,
       mcp: {
         kind: 'zed-json',
         path: path.join(zedDir, 'settings.json')

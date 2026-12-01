@@ -47,16 +47,16 @@ curl -fsSL https://github.com/arashi-dev/scriptdeck/releases/latest/download/ins
 npx scriptdeck
 ```
 
-During interactive installation (`scriptdeck setup-agent`), you can:
-1. Pick which detected AI clients to configure using a multi-select checklist (all detected clients selected by default) across **Antigravity**, **Gemini CLI**, **Claude Code**, **Claude Desktop**, **Cursor**, **Codex**, **OpenCode**, **Windsurf**, and **Zed**.
-2. Choose global **`defaults.allowed`** (`Y/n`, default `true`) stored in `~/.scriptdeck/config.yaml`.
-3. Enable or skip global MCP-first AI rules (`~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, `~/.cursor/rules/scriptdeck.mdc`, etc.), plus install both `/scriptdeck` and `/scriptdeck-setup` skills globally.
+During interactive installation (`scriptdeck setup`, alias `scriptdeck setup-agent`), an inline 3-step terminal wizard walks you through:
+1. **AI Coding Tools**: Pick which detected clients to configure using arrow keys and `Space` (or press `s` to inspect undetected tools and the paths checked) across **Antigravity**, **Gemini CLI**, **Claude Code**, **Claude Desktop**, **Cursor**, **OpenAI Codex**, **OpenCode**, **Windsurf**, and **Zed**.
+2. **AI Script Permissions**: Choose whether AI agents can run discovered scripts by default (`defaults.allowed: true`) or require explicit allowlisting in `.scriptdeck.yaml` (your own manual IDE/TUI runs always work).
+3. **Global AI Rules**: Enable or skip managed `<!-- scriptdeck:start -->` MCP-first rules (`~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, `~/.cursor/rules/scriptdeck.mdc`, etc.), plus install `/scriptdeck` and `/scriptdeck-setup` skills globally.
 
-Non-interactive setup flags:
+Re-running `scriptdeck setup` interactively pre-fills your saved `~/.scriptdeck/config.yaml` selections so you can review or update them anytime. Non-interactive setup flags:
 ```bash
-scriptdeck setup-agent --agents antigravity,claude,cursor --default-allowed --global-rule
-scriptdeck setup-agent --yes                  # Accept defaults for detected clients
-scriptdeck setup-agent --no-default-allowed   # Deny scripts unless explicitly allowed in .scriptdeck.yaml
+scriptdeck setup --agents antigravity,claude,cursor --default-allowed --global-rule
+scriptdeck setup --yes                        # Accept defaults non-interactively
+scriptdeck setup --yes --no-default-allowed   # Accept defaults except strict allowlist
 ```
 
 ---
@@ -161,7 +161,7 @@ scriptdeck config set <key> <value>          # Update config key
 scriptdeck config unset <key>                # Remove override key
 scriptdeck config sync-schema                # Refresh local schema & YAML $schema headers
 
-scriptdeck setup-agent [flags]               # Re-run multi-client setup & skill sync
+scriptdeck setup [flags]                     # Run interactive setup wizard (alias: setup-agent)
 scriptdeck rules [status|enable|disable]     # Manage global AI agent rule blocks
 scriptdeck daemon [start|stop|status]        # Control shared Core Daemon
 scriptdeck mcp                               # Start stdio MCP server for AI agents

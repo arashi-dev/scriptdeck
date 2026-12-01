@@ -41,7 +41,7 @@ $PlatArch = switch ($ArchName) {
 }
 $PlatformKey = "win32-$PlatArch"
 
-Write-Host "[scriptdeck] Installing for $PlatformKey into $ScriptDeckHome..." -ForegroundColor Cyan
+Write-Host "[scriptdeck] Installing ($PlatformKey) -> $ScriptDeckHome" -ForegroundColor Cyan
 
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("scriptdeck-install-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
@@ -84,7 +84,7 @@ try {
   if ($ActualSha -ne $ExpectedSha) {
     Fail-Install "SHA-256 verification failed! Expected $ExpectedSha, got $ActualSha"
   }
-  Write-Host "[scriptdeck] Checksum verified ($ActualSha)." -ForegroundColor Green
+  Write-Host "[scriptdeck] Verified v$Version archive (SHA-256)." -ForegroundColor Green
 
   # 4. Extract into staging directory and move cleanly into versions/<version>
   $VersionsDir = Join-Path $ScriptDeckHome 'versions'
@@ -120,6 +120,7 @@ try {
   $BinDir = Join-Path $ScriptDeckHome 'bin'
   New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
 
+  $PathUpdated = '0'
   if (-not $env:SCRIPTDECK_SKIP_PATH_UPDATE) {
     $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $Segments = if ($UserPath) { $UserPath.Split(';', [System.StringSplitOptions]::RemoveEmptyEntries) } else { @() }
@@ -127,10 +128,13 @@ try {
     if (-not $AlreadyPresent) {
       $NewUserPath = (@($BinDir) + $Segments) -join ';'
       [Environment]::SetEnvironmentVariable('Path', $NewUserPath, 'User')
+      $PathUpdated = '1'
     }
   }
   $env:Path = "$BinDir;$env:Path"
   $env:SCRIPTDECK_HOME = $ScriptDeckHome
+  $env:SCRIPTDECK_INSTALLER_SOURCE = 'ps1'
+  $env:SCRIPTDECK_PATH_UPDATED = $PathUpdated
 
   # 6. Execute staged setup-agent.js
   $SetupScript = Join-Path (Join-Path $TargetDir 'scripts') 'setup-agent.js'
@@ -142,9 +146,6 @@ try {
   if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
   }
-
-  Write-Host "`n[scriptdeck] Installed v$Version at $TargetDir" -ForegroundColor Green
-  Write-Host "[scriptdeck] Note: open new terminal tabs if PATH was updated for the first time." -ForegroundColor DarkGray
 } finally {
   if (Test-Path $TempDir) {
     Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue

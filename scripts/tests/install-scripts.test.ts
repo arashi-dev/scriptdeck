@@ -42,6 +42,10 @@ test('install.ps1 / install.sh: syntax checks and end-to-end install against loc
   assert.ok(fs.existsSync(installPs1));
   assert.ok(fs.existsSync(installSh));
 
+  const shContent = fs.readFileSync(installSh, 'utf8');
+  assert.ok(shContent.includes('/dev/tty'));
+  assert.ok(shContent.includes('SCRIPTDECK_INSTALLER_SOURCE="sh"'));
+
   if (process.platform !== 'win32') {
     await execFileAsync('sh', ['-n', installSh]);
     return;
@@ -114,6 +118,10 @@ test('install.ps1 / install.sh: syntax checks and end-to-end install against loc
       path.join(repoRoot, 'apps', 'cli', 'src', 'agent-catalog.ts'),
       path.join(payloadDir, 'apps', 'cli', 'dist', 'src', 'agent-catalog.js')
     );
+    await transpileTsToJsFile(
+      path.join(repoRoot, 'apps', 'cli', 'src', 'inline-prompts.ts'),
+      path.join(payloadDir, 'apps', 'cli', 'dist', 'src', 'inline-prompts.js')
+    );
 
     fs.writeFileSync(path.join(payloadDir, 'apps', 'antigravity', 'plugin.json'), JSON.stringify({ name: 'scriptdeck', version: '1.9.0' }), 'utf8');
     fs.writeFileSync(path.join(payloadDir, 'apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'), '# Skill', 'utf8');
@@ -161,12 +169,13 @@ test('install.ps1 / install.sh: syntax checks and end-to-end install against loc
     const addr = server.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
 
-    await execFileAsync('powershell', [
+    const { stdout } = await execFileAsync('powershell', [
       '-NoProfile',
       '-ExecutionPolicy',
       'Bypass',
       '-File',
       installPs1,
+      '--yes',
       '--agents',
       'antigravity',
       '--default-allowed',
@@ -182,6 +191,10 @@ test('install.ps1 / install.sh: syntax checks and end-to-end install against loc
         SCRIPTDECK_SKIP_PATH_UPDATE: '1'
       }
     });
+
+    assert.ok(stdout.includes('Verified v1.9.0 archive (SHA-256)'));
+    assert.ok(stdout.includes('ScriptDeck v1.9.0 setup complete!'));
+    assert.ok(!stdout.includes('Installed v1.9.0 at'));
 
     assert.ok(fs.existsSync(path.join(scriptdeckHome, 'versions', '1.9.0', 'runtime-manifest.json')));
     assert.strictEqual((JSON.parse(fs.readFileSync(path.join(scriptdeckHome, 'current.json'), 'utf8')) as { version: string }).version, '1.9.0');

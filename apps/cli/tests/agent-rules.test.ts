@@ -17,6 +17,7 @@ import {
   getGlobalRuleTargets,
   applyRules
 } from '../src/agent-rules.ts';
+import { buildAgentCatalog, formatClientCapabilities } from '../src/agent-catalog.ts';
 
 function withTempDir<T>(fn: (dir: string) => T): T {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-rules-test-'));
@@ -230,5 +231,21 @@ test('agent-rules: inspectRuleFile distinguishes installed, not_installed, and c
     assert.strictEqual(inspectRuleFile(p, true).status, 'not_installed');
     upsertRuleBlock(p);
     assert.strictEqual(inspectRuleFile(p, true).status, 'installed');
+  });
+});
+
+test('agent-catalog: provides detectHint paths and concise capability tags for all 9 clients', () => {
+  withTempDir((homeDir) => {
+    const catalog = buildAgentCatalog({ homeDir, platform: 'linux', appDataDir: '' });
+    assert.strictEqual(catalog.length, 9);
+    for (const entry of catalog) {
+      assert.ok(entry.detectHint.startsWith('checked '), `missing detectHint on ${entry.id}`);
+    }
+    const agy = catalog.find((c) => c.id === 'antigravity');
+    const desktop = catalog.find((c) => c.id === 'claude-desktop');
+    const cursor = catalog.find((c) => c.id === 'cursor');
+    assert.ok(agy && formatClientCapabilities(agy).includes('IDE plugin'));
+    assert.strictEqual(desktop ? formatClientCapabilities(desktop) : '', 'MCP');
+    assert.ok(cursor && formatClientCapabilities(cursor).includes('.mdc rule'));
   });
 });
