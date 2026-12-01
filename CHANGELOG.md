@@ -2,6 +2,12 @@
 
 All notable changes to ScriptDeck are documented in this file.
 
+## [1.2.0] - 2026-12-01
+
+### Features
+
+- feat!: rewrite codebase in TypeScript 7.0.2 with Bun dev/test and single root dist (9dada0b)
+
 ## [1.1.1] - 2026-12-01
 
 ### Other Changes
