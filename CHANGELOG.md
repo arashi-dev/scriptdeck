@@ -2,6 +2,12 @@
 
 All notable changes to ScriptDeck are documented in this file.
 
+## [1.1.1] - 2026-12-01
+
+### Other Changes
+
+- ci(release): publish directly via OIDC without staging (42dc1e3)
+
 ## [1.1.0] - 2026-11-30
 
 ### Features
