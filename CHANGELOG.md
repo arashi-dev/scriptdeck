@@ -2,6 +2,20 @@
 
 All notable changes to ScriptDeck are documented in this file.
 
+## [1.3.0] - 2026-12-07
+
+### Features
+
+- feat(installer): add inline TUI setup wizard and streamline installer UX (af9d4b3)
+
+### Bug Fixes
+
+- fix(antigravity): restore native hover sidebar trigger button (e962769)
+
+### Other Changes
+
+- refactor(policy): reframe allowed policy around singleton runner fit (2b2d2cd)
+
 ## [1.2.0] - 2026-12-01
 
 ### Features
