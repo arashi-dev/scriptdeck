@@ -94,6 +94,37 @@ function copyRuntimePackage(pkgName: string, stageNodeModules: string, visited: 
   }
 }
 
+/**
+ * Strips host-compiled `build/` artifacts when cross-packaging `node-pty` and removes non-target prebuilds.
+ */
+export function pruneNodePtyForTarget(
+  nodePtyDir: string,
+  target: string,
+  hostTarget: string = getPlatformKey()
+): void {
+  if (!fs.existsSync(nodePtyDir)) return;
+  const isCrossTarget = target !== hostTarget;
+  const prebuildsDir = path.join(nodePtyDir, 'prebuilds');
+  const targetPrebuildDir = path.join(prebuildsDir, target);
+
+  if (isCrossTarget) {
+    if (!fs.existsSync(targetPrebuildDir)) {
+      throw new Error(
+        `Cannot cross-package node-pty for '${target}' from '${hostTarget}': missing ${targetPrebuildDir}`
+      );
+    }
+    fs.rmSync(path.join(nodePtyDir, 'build'), { recursive: true, force: true });
+  }
+
+  if (fs.existsSync(prebuildsDir)) {
+    for (const entry of fs.readdirSync(prebuildsDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name !== target) {
+        fs.rmSync(path.join(prebuildsDir, entry.name), { recursive: true, force: true });
+      }
+    }
+  }
+}
+
 export function parseArgs(argv: string[] = []): {
   target: string;
   outDir: string;
@@ -225,6 +256,7 @@ export async function packageRelease({
     for (const dep of ['ws', 'yaml', 'node-pty']) {
       copyRuntimePackage(dep, stageNodeModules);
     }
+    pruneNodePtyForTarget(path.join(stageNodeModules, 'node-pty'), target);
 
     copyDirRecursive(compiledCoreDir, path.join(stageDir, 'apps', 'core', 'dist'));
     fs.copyFileSync(

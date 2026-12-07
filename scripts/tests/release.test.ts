@@ -13,7 +13,7 @@ import {
   runRelease
 } from '../release.ts';
 import { generateReleaseMetadata } from '../generate-manifest.ts';
-import { stageAntigravityPluginFiles, parseArgs } from '../package-release.ts';
+import { stageAntigravityPluginFiles, parseArgs, pruneNodePtyForTarget } from '../package-release.ts';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -175,5 +175,27 @@ test('package-release: root build stages single-root dist/ including dist/packag
   }
   if (fs.existsSync(distUi)) {
     assert.ok(fs.statSync(distUi).size > 0);
+  }
+});
+
+test('package-release: pruneNodePtyForTarget strips host build on cross-target and keeps only target prebuild', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-nodepty-prune-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'build', 'Release'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'build', 'Release', 'pty.node'), 'linux-host-binary');
+    fs.mkdirSync(path.join(dir, 'prebuilds', 'darwin-x64'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'prebuilds', 'darwin-arm64'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'prebuilds', 'win32-x64'), { recursive: true });
+
+    pruneNodePtyForTarget(dir, 'darwin-x64', 'linux-x64');
+
+    assert.strictEqual(fs.existsSync(path.join(dir, 'build')), false);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'prebuilds', 'darwin-x64')), true);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'prebuilds', 'darwin-arm64')), false);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'prebuilds', 'win32-x64')), false);
+
+    assert.throws(() => pruneNodePtyForTarget(dir, 'linux-arm64', 'linux-x64'), /Cannot cross-package node-pty/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

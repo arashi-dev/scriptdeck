@@ -141,7 +141,7 @@ jobs:
             os: macos-latest
             skip_smoke: false
           - target: darwin-x64
-            os: macos-latest
+            os: ubuntu-latest
             skip_smoke: true
           - target: win32-x64
             os: windows-latest
