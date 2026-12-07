@@ -1027,7 +1027,7 @@ export interface SanitizedMcpRunOptions {
 
 /**
  * Sanitizes MCP caller arguments so only overridable operational defaults may be overridden,
- * while safety/policy fields (`enabled`, `allowed`, `env`, `cwd`, `allow_args`) remain locked.
+ * while locked runner/environment policy fields (`enabled`, `allowed`, `env`, `cwd`, `allow_args`) cannot be overridden at call time.
  */
 export function sanitizeMcpRunOptions(
   rawArgs: Record<string, unknown> = {},

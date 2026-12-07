@@ -103,7 +103,7 @@ export function formatScriptDuration(script: Pick<ScriptEntry, 'status' | 'start
 
 export function renderDisallowedBadgeHtml(script: Pick<ScriptEntry, 'allowed'> | null | undefined): string {
   return script?.allowed === false
-    ? '<span class="agy-disallowed-badge" title="Disallowed for AI agents in .scriptdeck.yaml (manual UI run allowed)">disallowed</span>'
+    ? '<span class="agy-disallowed-badge" title="Excluded from ScriptDeck 1-at-a-time runner in .scriptdeck.yaml (manual UI run still works)">disallowed</span>'
     : '';
 }
 
@@ -138,7 +138,7 @@ function buildActionButtonsHtml(s: ScriptEntry, showRunnerPill = false): { runne
            <rect x="5" y="5" width="14" height="14" rx="2"></rect>
          </svg>
        </button>`
-    : `<button class="agy-btn-action run icon-btn" data-action="run" data-name="${safeName}" title="${s.allowed === false ? 'Run manually (disallowed for AI)' : 'Run script'}" aria-label="Run ${safeName}">
+    : `<button class="agy-btn-action run icon-btn" data-action="run" data-name="${safeName}" title="${s.allowed === false ? 'Run manually (excluded from 1-at-a-time runner)' : 'Run script'}" aria-label="Run ${safeName}">
          <svg class="agy-action-icon" viewBox="0 0 24 24" width="12" height="12" fill="currentColor">
            <polygon points="6 4 20 12 6 20 6 4"></polygon>
          </svg>

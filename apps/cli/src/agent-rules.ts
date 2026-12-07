@@ -23,13 +23,13 @@ export const SCRIPTDECK_MARKER_END = '<!-- scriptdeck:end -->';
 export const SCRIPTDECK_RULE_BODY = [
   '# ScriptDeck (Package Scripts & Dev Servers)',
   '',
-  'ALWAYS prefer `scriptdeck` MCP tools (`scriptdeck_list_scripts`, `scriptdeck_run_script`, `scriptdeck_restart_script`, `scriptdeck_get_logs`, `scriptdeck_stop_script`) over `run_command` (`IsDaemon: true`) or raw shell when managing allowed package scripts or dev servers — including during coding and browser verification.',
+  'ALWAYS prefer `scriptdeck` MCP tools (`scriptdeck_list_scripts`, `scriptdeck_run_script`, `scriptdeck_restart_script`, `scriptdeck_get_logs`, `scriptdeck_stop_script`, `scriptdeck_send_input`, `scriptdeck_list_projects`) over `run_command` (`IsDaemon: true`) or raw shell when managing allowed package scripts or dev servers — including during coding and browser verification.',
   '',
   '- **MCP only (no CLI):** Interact with ScriptDeck strictly through `scriptdeck_*` MCP tools; never run `scriptdeck` CLI commands as a fallback.',
-  '- **Check policy & status first:** Call `scriptdeck_list_scripts` with `project: "<workspace-absolute-path>"`. If `enabled: false`, use standard shell tools instead. If a script has `allowed: false`, do NOT run it via ScriptDeck or call `scriptdeck_set_config` autonomously. If already `running`, inspect `scriptdeck_get_logs` instead of spawning duplicates.',
-  '- **Config defaults & overrides:** `scriptdeck_run_script` inherits per-script `.scriptdeck.yaml` defaults (`detach`, `timeout_seconds`, `pty`, `args`); override `detach: true` for dev servers/watchers and `detach: false` for builds/tests when needed.',
-  '- **Monorepos & sub-packages:** Pass a sub-package path (e.g., `<root>/apps/edge`) as `project` to target workspace sub-package scripts directly.',
-  '- **When to use raw shell instead:** Git, file inspection/edits, file-scoped tools, ad-hoc non-manifest commands, and projects or scripts marked `enabled: false` / `allowed: false`.'
+  "- **Check policy & status first:** Call `scriptdeck_list_scripts` with `project: \"<workspace-absolute-path>\"`. If `enabled: false`, use standard shell tools. If `allowed: false` (excluded from ScriptDeck's 1-at-a-time runner), do NOT run via ScriptDeck or edit `.scriptdeck.yaml` autonomously — run directly in shell when needed. `allowed: true` selects ScriptDeck as the runner, not permission to skip user confirmation on side-effecting scripts (e.g. `deploy`, `db:reset`). If already `running`, use `scriptdeck_get_logs`.",
+  '- **Config defaults & overrides:** `scriptdeck_run_script` inherits `.scriptdeck.yaml` defaults (`detach`, `timeout_seconds`, `pty`, `args`); override `detach` when needed. Never call `scriptdeck_set_config` outside user-approved setup (such as `/scriptdeck-setup`).',
+  '- **Monorepos & sub-packages:** Pass a sub-package path (e.g., `<root>/apps/dashboard`) as `project` to target sub-package scripts directly.',
+  '- **When to use raw shell instead:** Git, file inspection/edits, file-scoped tools, ad-hoc commands, and `enabled: false` or `allowed: false` scripts.'
 ].join('\n');
 
 export const SCRIPTDECK_RULE_BLOCK = `${SCRIPTDECK_MARKER_START}\n${SCRIPTDECK_RULE_BODY}\n${SCRIPTDECK_MARKER_END}`;

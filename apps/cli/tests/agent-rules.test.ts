@@ -28,7 +28,7 @@ function withTempDir<T>(fn: (dir: string) => T): T {
   }
 }
 
-test('agent-rules: rule block enforces MCP-only guidance with policy awareness and no CLI fallback', () => {
+test('agent-rules: rule block enforces MCP-only guidance with singleton-routing awareness and no CLI fallback', () => {
   assert.ok(SCRIPTDECK_RULE_BLOCK.startsWith(SCRIPTDECK_MARKER_START));
   assert.ok(SCRIPTDECK_RULE_BLOCK.endsWith(SCRIPTDECK_MARKER_END));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('scriptdeck_list_scripts'));
@@ -36,6 +36,7 @@ test('agent-rules: rule block enforces MCP-only guidance with policy awareness a
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('scriptdeck_get_logs'));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('scriptdeck_stop_script'));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('allowed: false'));
+  assert.ok(SCRIPTDECK_RULE_BLOCK.includes('1-at-a-time runner'));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('enabled: false'));
   assert.ok(SCRIPTDECK_RULE_BLOCK.includes('MCP only'));
   assert.ok(!SCRIPTDECK_RULE_BLOCK.includes('scriptdeck run'));

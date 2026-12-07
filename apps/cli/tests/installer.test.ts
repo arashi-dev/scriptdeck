@@ -594,9 +594,9 @@ test('installer: setupAgent interactive wizard supports back-navigation, prefill
 
     // 1. Fresh interactive run (detected order: antigravity, gemini, claude):
     //    Step 1: deselect Gemini CLI and Claude Code -> only Antigravity
-    //    Step 2: Enter (Accept Allow by default)
+    //    Step 2: Enter (Accept Run via ScriptDeck by default)
     //    Step 3: Backspace (return to Step 2)
-    //    Step 2: Down (Require explicit allowlist), Enter
+    //    Step 2: Down (Require explicit opt-in), Enter
     //    Step 3: Down (Skip global rules), Enter -> installs immediately
     const in1 = new MockWizardInput();
     const out1 = new MockWizardOutput();
@@ -628,6 +628,8 @@ test('installer: setupAgent interactive wizard supports back-navigation, prefill
     assert.strictEqual(cfg1.defaultAllowed, false);
     assert.strictEqual(cfg1.globalRulesEnabled, false);
     assert.ok(out1.text().includes('Step 1 of 3'));
+    assert.ok(out1.text().includes('Run via ScriptDeck by default'));
+    assert.ok(out1.text().includes('Opt-in'));
     assert.ok(out1.text().includes('Step 3 of 3'));
     assert.ok(logs1.some((l) => l.includes('setup complete!')));
 

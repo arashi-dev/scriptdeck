@@ -412,6 +412,8 @@ test('menu-popover: sorts disallowed scripts last with muted class/badge and sho
 
   assert.ok(popoverEl.innerHTML.includes('agy-script-item disallowed'));
   assert.ok(popoverEl.innerHTML.includes('agy-disallowed-badge'));
+  assert.ok(popoverEl.innerHTML.includes('Excluded from ScriptDeck 1-at-a-time runner'));
+  assert.ok(popoverEl.innerHTML.includes('Run manually (excluded from 1-at-a-time runner)'));
   const devIdx = popoverEl.innerHTML.indexOf('data-script="dev"');
   const buildIdx = popoverEl.innerHTML.indexOf('data-script="build"');
   const nukeIdx = popoverEl.innerHTML.indexOf('data-script="nuke"');

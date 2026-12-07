@@ -274,7 +274,7 @@ function renderDeckRowHtml(item: CommandDeckItem, isSelected: boolean): string {
         <div class="agy-script-actions">
           ${isAct
             ? `<button class="agy-btn-action stop icon-btn" data-deck-action="stop" data-name="${safeName}" data-project="${encodedProj}" title="Stop script">■</button>`
-            : `<button class="agy-btn-action run icon-btn" data-deck-action="run" data-name="${safeName}" data-project="${encodedProj}" title="Run script">▶</button>`
+            : `<button class="agy-btn-action run icon-btn" data-deck-action="run" data-name="${safeName}" data-project="${encodedProj}" title="${item.allowed === false ? 'Run manually (excluded from 1-at-a-time runner)' : 'Run script'}">▶</button>`
           }
           ${(isAct || isFailed)
             ? `<button class="agy-btn-action restart-btn icon-btn" data-deck-action="restart" data-name="${safeName}" data-project="${encodedProj}" title="Restart script">↻</button>`

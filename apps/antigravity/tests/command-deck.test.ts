@@ -208,5 +208,7 @@ test('command-deck: places disallowed scripts last and renders disallowed and pr
   renderCommandDeckOverlay(deckEl as unknown as HTMLElement, { state });
   assert.ok(deckEl.innerHTML.includes('agy-script-item disallowed'));
   assert.ok(deckEl.innerHTML.includes('agy-disallowed-badge'));
+  assert.ok(deckEl.innerHTML.includes('Excluded from ScriptDeck 1-at-a-time runner'));
+  assert.ok(deckEl.innerHTML.includes('Run manually (excluded from 1-at-a-time runner)'));
   assert.ok(deckEl.innerHTML.includes('agy-disabled-project-badge'));
 });

@@ -12,7 +12,7 @@
       "properties": {
         "allowed": {
           "type": "boolean",
-          "description": "Whether AI/MCP and standard CLI invocations may execute this script. Non-overridable by AI."
+          "description": "Whether MCP and standard CLI runs route this script through ScriptDeck's 1-at-a-time singleton runner (set false for non-deterministic or multi-instance utilities). Non-overridable by AI."
         },
         "detach": {
           "type": "boolean",

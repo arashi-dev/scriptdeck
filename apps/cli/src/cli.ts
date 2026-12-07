@@ -358,8 +358,8 @@ Commands:
   daemon [status|stop]     Inspect or manage the background daemon
   mcp                      Start Model Context Protocol (MCP) server over stdio
   rules [enable|disable|status] Manage global AI agent rules
-  allow <script>           Allow a script in .scriptdeck.yaml
-  disallow <script>        Disallow a script in .scriptdeck.yaml
+  allow <script>           Include a script in ScriptDeck's 1-at-a-time runner (.scriptdeck.yaml)
+  disallow <script>        Exclude a script from ScriptDeck's 1-at-a-time runner (.scriptdeck.yaml)
   config <action>          Inspect or modify .scriptdeck.yaml / global config
   setup, setup-agent       Interactive wizard for AI tools, policy defaults, and rules
   update [--check] [-f]    Check for updates or upgrade staged ScriptDeck runtime
@@ -386,8 +386,8 @@ and global MCP-first agent rules.
 
 Options:
   --agents <list|all>      Comma-separated detected AI tool IDs or "all"
-  --default-allowed        Allow discovered scripts by default (defaults.allowed: true)
-  --no-default-allowed     Require explicit allowed: true per script in .scriptdeck.yaml
+  --default-allowed        Route discovered scripts through ScriptDeck by default (defaults.allowed: true)
+  --no-default-allowed     Require explicit allowed: true per script (run others directly in shell)
   --global-rule            Install global MCP-first rules across selected AI tools
   --no-global-rule         Skip/disable global AI agent rules
   -y, --yes                Accept defaults non-interactively without prompting
@@ -826,7 +826,7 @@ async function handleAllowToggle(
     console.log(`
 Usage: scriptdeck ${cmdName} <script> [--reset] [--json]
 
-Sets or clears explicit execution permission in .scriptdeck.yaml.
+Sets or clears explicit ScriptDeck singleton-runner routing (\`allowed\`) in .scriptdeck.yaml.
 `);
     return;
   }

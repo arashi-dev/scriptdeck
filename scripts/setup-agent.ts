@@ -1291,24 +1291,24 @@ export async function setupAgent(options: SetupOptions = {}): Promise<boolean> {
         const outcome = await runSingleSelectPrompt<boolean>(
           {
             stepLabel: totalSteps > 1 ? `Step ${stepPos} of ${totalSteps}` : undefined,
-            title: 'Default permission when AI agents run project scripts',
-            description: 'Sets defaults.allowed in ~/.scriptdeck/config.yaml.',
-            note: 'Note: Your own manual runs in the Antigravity UI and `scriptdeck` TUI always work.',
+            title: 'Default ScriptDeck routing for discovered project scripts',
+            description: 'Sets defaults.allowed in ~/.scriptdeck/config.yaml (for 1-at-a-time singleton execution).',
+            note: 'Note: Manual runs in the Antigravity UI and `scriptdeck` TUI always work.',
             initialValue: defaultAllowed,
             allowBack: idx > 0,
             confirmVerb: hasStep3 ? 'continue' : 'install',
             options: [
               {
                 value: true,
-                label: 'Allow scripts by default',
+                label: 'Run via ScriptDeck by default',
                 badge: 'Recommended',
-                description: 'AI agents can run discovered scripts unless blocked in .scriptdeck.yaml.'
+                description: 'Route discovered scripts through ScriptDeck unless marked allowed: false (e.g. non-deterministic generators).'
               },
               {
                 value: false,
-                label: 'Require explicit allowlist',
-                badge: 'Stricter',
-                description: 'AI agents can only run scripts explicitly marked allowed: true.'
+                label: 'Require explicit opt-in',
+                badge: 'Opt-in',
+                description: 'Only run scripts via ScriptDeck when explicitly marked allowed: true; run others directly in shell.'
               }
             ]
           },

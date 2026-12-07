@@ -20,7 +20,8 @@ ScriptDeck is the supervised execution engine for package scripts and background
 > - Always use `scriptdeck_*` MCP tools directly (e.g., via `call_mcp_tool` with `ServerName: "scriptdeck"` or native `mcp_scriptdeck_*`). Do NOT run `scriptdeck` CLI commands as an AI agent.
 > - **Check policy & status first:** Call `scriptdeck_list_scripts` with `project: "<workspace-absolute-path>"` before starting any script.
 >   - If `enabled === false`: ScriptDeck is disabled for this project; fall back to standard tools.
->   - If `allowed === false`: Do NOT execute the script via ScriptDeck and do NOT call `scriptdeck_set_config` autonomously to unlock it.
+>   - If `allowed === false`: This script is excluded from ScriptDeck's 1-at-a-time singleton runner (e.g., non-deterministic or multi-instance utilities). Run it directly in raw shell when needed; do NOT run via ScriptDeck or call `scriptdeck_set_config` autonomously to change it.
+>   - `allowed: true` selects ScriptDeck as the runner rather than waiving normal user confirmation before running side-effecting scripts (e.g., `deploy`, `db:reset`).
 >   - If `status === "running"`: Inspect with `scriptdeck_get_logs` instead of spawning duplicates (or use `scriptdeck_restart_script` / `scriptdeck_stop_script`).
 
 ## When to Use ScriptDeck vs Raw Shell
@@ -34,7 +35,7 @@ ScriptDeck is the supervised execution engine for package scripts and background
 - **DO NOT USE SCRIPTDECK FOR:**
   - Ad-hoc file operations and VCS commands (`mkdir`, `git status`, `rg`).
   - File-scoped invocations not defined as package scripts (e.g., `biome check --write <files>`).
-  - Projects with `enabled: false` or scripts with `allowed: false` in `.scriptdeck.yaml`.
+  - Projects with `enabled: false` or scripts with `allowed: false` in `.scriptdeck.yaml` (run those directly in raw shell when needed).
 
 ---
 
@@ -43,10 +44,10 @@ ScriptDeck is the supervised execution engine for package scripts and background
 > **Tip (`project` parameter):** Pass the active workspace absolute path (e.g., `"/path/to/repo"` or `"/path/to/repo/apps/web"`) as `project`.
 
 ### 1. `scriptdeck_list_scripts`
-Discover scripts with execution status, `allowed` status (`allowedSource`), `description`, and effective defaults (`detach`, `timeout_seconds`, `pty`, `args`).
+Discover scripts with execution status, singleton-runner policy (`allowed`, `allowedSource`), `description`, and effective defaults (`detach`, `timeout_seconds`, `pty`, `args`).
 
 ### 2. `scriptdeck_run_script` & `scriptdeck_restart_script`
-Execute or restart an allowed script. Omitted `detach`, `timeout_seconds`, and `pty` inherit from `.scriptdeck.yaml` -> `~/.scriptdeck/config.yaml`. Safety fields (`allowed`, `enabled`, `env`, `cwd`, `allow_args`) are locked in config and cannot be overridden.
+Execute or restart an allowed script. Omitted `detach`, `timeout_seconds`, and `pty` inherit from `.scriptdeck.yaml` -> `~/.scriptdeck/config.yaml`. Locked configuration fields (`allowed`, `enabled`, `env`, `cwd`, `allow_args`) cannot be overridden at call time.
 
 ### 3. `scriptdeck_get_logs`
 Fetch recent output lines (`lines` and `strip_ansi` inherit from config when omitted).

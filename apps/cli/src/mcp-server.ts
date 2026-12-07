@@ -97,7 +97,7 @@ export const TOOLS = [
   {
     name: 'scriptdeck_list_scripts',
     description:
-      'List discovered scripts in the target project with execution status, allowance policy (`allowed`), description, and configured execution defaults.',
+      'List discovered scripts in the target project with execution status, singleton-runner policy (`allowed`), description, and configured execution defaults.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -108,7 +108,7 @@ export const TOOLS = [
   {
     name: 'scriptdeck_run_script',
     description:
-      'Run an allowed package script via ScriptDeck. Uses configured per-script defaults (`detach`, `timeout_seconds`, `pty`, `args`) when omitted; returns an error if the project is disabled or the script has `allowed: false`.',
+      'Run a script allowed in ScriptDeck\'s 1-at-a-time runner. Uses configured per-script defaults (`detach`, `timeout_seconds`, `pty`, `args`) when omitted; returns an error if the project is disabled or `allowed: false` (run `allowed: false` scripts directly in shell).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -140,7 +140,7 @@ export const TOOLS = [
   },
   {
     name: 'scriptdeck_restart_script',
-    description: 'Atomically stop and restart an allowed script using configured policy and defaults.',
+    description: 'Atomically stop and restart an allowed script using configured singleton-runner policy and defaults.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -256,7 +256,7 @@ export const TOOLS = [
   {
     name: 'scriptdeck_set_config',
     description:
-      'Write or update `.scriptdeck.yaml` using schema validation and versioned `$schema` syncing. RESTRICTED: ONLY call after explicit user approval (such as during `/scriptdeck-setup`); NEVER call autonomously to allow a disallowed script or bypass project policy.',
+      'Write or update `.scriptdeck.yaml` using schema validation and versioned `$schema` syncing. RESTRICTED: ONLY call after explicit user approval (such as during `/scriptdeck-setup`); NEVER call autonomously to alter runner policy or bypass project config.',
     inputSchema: {
       type: 'object',
       properties: {

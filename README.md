@@ -49,7 +49,7 @@ npx scriptdeck
 
 During interactive installation (`scriptdeck setup`, alias `scriptdeck setup-agent`), an inline 3-step terminal wizard walks you through:
 1. **AI Coding Tools**: Pick which detected clients to configure using arrow keys and `Space` (or press `s` to inspect undetected tools and the paths checked) across **Antigravity**, **Gemini CLI**, **Claude Code**, **Claude Desktop**, **Cursor**, **OpenAI Codex**, **OpenCode**, **Windsurf**, and **Zed**.
-2. **AI Script Permissions**: Choose whether AI agents can run discovered scripts by default (`defaults.allowed: true`) or require explicit allowlisting in `.scriptdeck.yaml` (your own manual IDE/TUI runs always work).
+2. **Singleton Runner Routing**: Choose whether discovered scripts route through ScriptDeck's 1-at-a-time runner by default (`defaults.allowed: true`) or require explicit opt-in in `.scriptdeck.yaml` (your own manual IDE/TUI runs always work).
 3. **Global AI Rules**: Enable or skip managed `<!-- scriptdeck:start -->` MCP-first rules (`~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, `~/.cursor/rules/scriptdeck.mdc`, etc.), plus install `/scriptdeck` and `/scriptdeck-setup` skills globally.
 
 Re-running `scriptdeck setup` interactively pre-fills your saved `~/.scriptdeck/config.yaml` selections so you can review or update them anytime. Non-interactive setup flags:
@@ -115,13 +115,17 @@ scripts:
     allowed: true
     detach: true
     description: Start local dev server
-  db:reset:
+  db:migrate:
+    allowed: true
+    description: Run database migrations (confirm before running)
+  gen:token:
     allowed: false
-    description: Destructive database reset (manual run only)
+    description: Non-deterministic token generator (run directly per call)
 ```
 
-### Policy & Safety Model
-- **Safety-locked fields** (`enabled`, `allowed`, `env`, `cwd`, `allow_args`) can only be configured by humans (via `.scriptdeck.yaml`, TUI, CLI, or approval-gated `/scriptdeck-setup`); MCP runtime arguments for these fields are ignored.
+### Policy & Runner Model
+- **1-at-a-time singleton routing (`allowed`):** `allowed` is not a security gate — ScriptDeck tracks one active instance and one shared log buffer per script. Exclude scripts that do not make sense to run only 1 at a time (`allowed: false`, such as non-deterministic generators for random values, certs, or tokens, or concurrent per-invocation utilities) so agents run them directly in the shell. Serialized side-effecting tasks (`deploy`, `db:migrate`, `db:reset`) stay `allowed: true` with confirmation notes in `description`.
+- **Locked policy fields** (`enabled`, `allowed`, `env`, `cwd`, `allow_args`) can only be configured by humans (via `.scriptdeck.yaml`, TUI, CLI, or approval-gated `/scriptdeck-setup`); MCP runtime arguments for these fields are ignored.
 - **Overridable defaults** (`detach`, `timeout_seconds`, `pty`, `lines`, `strip_ansi`, and `args` when `allow_args: true`) apply automatically when omitted and can be tuned per MCP call.
 - **Enforcement without shell hooks:** Direct shell commands (`pnpm dev`) run freely without interception. ScriptDeck enforces `enabled` (`PROJECT_DISABLED`) and `allowed` (`SCRIPT_DISALLOWED`) on MCP and CLI runs, while human clicks in Antigravity UI and the TUI always allow manual execution (`forceManual: true`).
 - **Favorites stay UI-only:** Script stars/favorites live strictly in Antigravity IDE/daemon storage (`favorites-store.js`), never inside `.scriptdeck.yaml`.
@@ -186,8 +190,8 @@ AI agents interact with ScriptDeck **strictly through MCP tools** (no CLI fallba
 | `scriptdeck_set_config` | Apply `.scriptdeck.yaml` changes (requires explicit `user_approved: true`) |
 
 Agents also receive two global skills:
-- **`/scriptdeck`** — Operate dev servers, tests, builds, and logs exclusively through MCP tools while respecting disabled/disallowed policy.
-- **`/scriptdeck-setup`** — Audit project scripts via `scriptdeck_list_scripts`, clarify ambiguous scripts with the user, present a proposed `.scriptdeck.yaml` policy table, wait for explicit approval, and apply via `scriptdeck_set_config`.
+- **`/scriptdeck`** — Operate singleton-friendly dev servers, tests, builds, and logs via MCP tools while routing `enabled: false` / `allowed: false` scripts directly to shell.
+- **`/scriptdeck-setup`** — Audit project scripts via `scriptdeck_list_scripts`, classify them by 1-at-a-time singleton fit, clarify ambiguous scripts with the user, present a proposed `.scriptdeck.yaml` policy table, wait for explicit approval, and apply via `scriptdeck_set_config`.
 
 ---
 
