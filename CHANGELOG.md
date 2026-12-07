@@ -2,6 +2,12 @@
 
 All notable changes to ScriptDeck are documented in this file.
 
+## [1.3.1] - 2026-12-07
+
+### Other Changes
+
+- ci(release): package darwin-x64 on ubuntu-latest and prune cross-target node-pty (1360dbd)
+
 ## [1.3.0] - 2026-12-07
 
 ### Features
