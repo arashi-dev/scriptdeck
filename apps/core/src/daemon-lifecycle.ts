@@ -404,6 +404,7 @@ export async function ensureSingletonDaemon({
       {
         detached: true,
         stdio: 'ignore',
+        windowsHide: true,
         env: childEnv
       }
     );

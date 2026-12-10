@@ -444,3 +444,57 @@ test('ProcessManager: applies policy env, cwd, pty, and base args with allow_arg
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('ProcessManager: PTY natural exit and stopScript complete cleanly across PTY and non-PTY modes', async () => {
+  const mgr = new ProcessManager();
+
+  // 1. Natural PTY completion (if PTY backend available)
+  if (isPtyBackendAvailable()) {
+    const ptyDone = new Promise<{ status: string | null; exitCode: number | null }>((resolve) => {
+      const onExit = (name: string, info: { status: string | null; exitCode: number | null }) => {
+        if (name === 'pty-echo') {
+          mgr.off('exit', onExit);
+          resolve(info);
+        }
+      };
+      mgr.on('exit', onExit);
+    });
+    const ptyState = mgr.runScript(
+      'pty-echo',
+      { name: 'bun', command: 'bun', runArgs: [echoFixture] },
+      null,
+      'pty-win-check',
+      { usePty: true }
+    );
+    assert.strictEqual(ptyState.isPty, true);
+    const ptyRes = await ptyDone;
+    assert.strictEqual(ptyRes.status, 'success');
+    assert.strictEqual(ptyRes.exitCode, 0);
+
+    // 2. Explicit PTY stopScript
+    mgr.runScript(
+      'pty-sleep',
+      { name: 'bun', command: 'bun', runArgs: [sleepFixture] },
+      null,
+      'pty-win-check',
+      { usePty: true }
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    const stoppedPty = await mgr.stopScript('pty-sleep', 'pty-win-check');
+    assert.strictEqual(stoppedPty, true);
+    assert.strictEqual(mgr.findScriptState('pty-sleep', 'pty-win-check')?.status, 'stopped');
+  }
+
+  // 3. Non-PTY stopScript
+  mgr.runScript(
+    'spawn-sleep',
+    { name: 'bun', command: 'bun', runArgs: [sleepFixture] },
+    null,
+    'pty-win-check',
+    { usePty: false }
+  );
+  await new Promise((r) => setTimeout(r, 150));
+  const stoppedSpawn = await mgr.stopScript('spawn-sleep', 'pty-win-check');
+  assert.strictEqual(stoppedSpawn, true);
+  assert.strictEqual(mgr.findScriptState('spawn-sleep', 'pty-win-check')?.status, 'stopped');
+});

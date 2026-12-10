@@ -1,8 +1,26 @@
-import { execFile } from 'node:child_process';
+import { execFile, type ExecFileOptions } from 'node:child_process';
+
+export const WINDOWS_SCRIPTDECK_AUMID = 'ScriptDeck';
+export const WINDOWS_POWERSHELL_FALLBACK_AUMID =
+  '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';
 
 export interface NotificationCdpBridge {
   isConnected: boolean;
   evaluate: (script: string) => Promise<unknown>;
+}
+
+export type NotificationExecFileFn = (
+  file: string,
+  args: string[],
+  options: ExecFileOptions,
+  callback: () => void
+) => unknown;
+
+export interface NotificationServiceOptions {
+  cdpBridge?: NotificationCdpBridge | null | undefined;
+  execFileFn?: NotificationExecFileFn | undefined;
+  platform?: NodeJS.Platform | undefined;
+  allowInTest?: boolean | undefined;
 }
 
 export interface NotifyPayload {
@@ -12,17 +30,41 @@ export interface NotifyPayload {
   project?: string | null | undefined;
 }
 
+function isNotificationCdpBridge(
+  value: NotificationCdpBridge | NotificationServiceOptions | null | undefined
+): value is NotificationCdpBridge {
+  return Boolean(value && typeof (value as NotificationCdpBridge).evaluate === 'function');
+}
+
 export class NotificationService {
   cdpBridge: NotificationCdpBridge | null;
   activeViewedScript: string | null;
   activeViewedProject: string | null;
   isWindowFocused: boolean;
+  execFileFn: NotificationExecFileFn;
+  platform: NodeJS.Platform;
+  allowInTest: boolean;
+  private hasCustomExecFileFn: boolean;
 
-  constructor(cdpBridge: NotificationCdpBridge | null = null) {
-    this.cdpBridge = cdpBridge;
+  constructor(
+    cdpBridgeOrOptions: NotificationCdpBridge | NotificationServiceOptions | null = null,
+    options: NotificationServiceOptions = {}
+  ) {
+    const resolvedOpts = isNotificationCdpBridge(cdpBridgeOrOptions) || cdpBridgeOrOptions === null
+      ? options
+      : cdpBridgeOrOptions;
+    const resolvedBridge = isNotificationCdpBridge(cdpBridgeOrOptions)
+      ? cdpBridgeOrOptions
+      : (resolvedOpts.cdpBridge ?? null);
+
+    this.cdpBridge = resolvedBridge;
     this.activeViewedScript = null;
     this.activeViewedProject = null;
     this.isWindowFocused = true;
+    this.hasCustomExecFileFn = typeof resolvedOpts.execFileFn === 'function';
+    this.execFileFn = resolvedOpts.execFileFn || (execFile as unknown as NotificationExecFileFn);
+    this.platform = resolvedOpts.platform || process.platform;
+    this.allowInTest = Boolean(resolvedOpts.allowInTest);
   }
 
   setCdpBridge(cdpBridge: NotificationCdpBridge | null): void {
@@ -113,7 +155,7 @@ export class NotificationService {
     }
 
     // 2. Dispatch native OS toast notification on Windows
-    if (process.platform === 'win32') {
+    if (this.platform === 'win32') {
       this.sendWindowsToast(title, body);
     }
 
@@ -121,19 +163,48 @@ export class NotificationService {
   }
 
   /**
-   * Sends Windows native toast notification via PowerShell.
+   * Sends Windows native toast notification via hidden PowerShell with AUMID self-heal and fallback.
    */
   sendWindowsToast(title: string, body: string): void {
+    const isTestEnv = process.env.NODE_ENV === 'test' || process.env.BUN_ENV === 'test';
+    if (isTestEnv && !this.allowInTest && !this.hasCustomExecFileFn) {
+      return;
+    }
+
+    const escapedTitle = title.replace(/'/g, "''");
+    const escapedBody = body.replace(/'/g, "''");
+    const escapedAumid = WINDOWS_SCRIPTDECK_AUMID.replace(/'/g, "''");
+    const escapedFallbackAumid = WINDOWS_POWERSHELL_FALLBACK_AUMID.replace(/'/g, "''");
+
     const psScript = `
+      try {
+        $regPath = 'HKCU:\\Software\\Classes\\AppUserModelId\\${escapedAumid}'
+        if (-not (Test-Path $regPath)) {
+          New-Item -Path $regPath -Force | Out-Null
+        }
+        $existing = Get-ItemProperty -Path $regPath -Name 'DisplayName' -ErrorAction SilentlyContinue
+        if (-not $existing -or $existing.DisplayName -ne '${escapedAumid}') {
+          New-ItemProperty -Path $regPath -Name 'DisplayName' -Value '${escapedAumid}' -PropertyType String -Force | Out-Null
+        }
+      } catch {}
       [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
       $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
       $textNodes = $template.GetElementsByTagName('text')
-      $textNodes.Item(0).AppendChild($template.CreateTextNode('${title.replace(/'/g, "''")}')) > $null
-      $textNodes.Item(1).AppendChild($template.CreateTextNode('${body.replace(/'/g, "''")}')) > $null
+      $textNodes.Item(0).AppendChild($template.CreateTextNode('${escapedTitle}')) > $null
+      $textNodes.Item(1).AppendChild($template.CreateTextNode('${escapedBody}')) > $null
       $toast = [Windows.UI.Notifications.ToastNotification]::new($template)
-      [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('ScriptDeck').Show($toast)
+      try {
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('${escapedAumid}').Show($toast)
+      } catch {
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('${escapedFallbackAumid}').Show($toast)
+      }
     `;
 
-    execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], () => {});
+    this.execFileFn(
+      'powershell',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+      { windowsHide: true },
+      () => {}
+    );
   }
 }

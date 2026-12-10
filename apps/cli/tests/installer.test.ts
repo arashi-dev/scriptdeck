@@ -18,11 +18,12 @@ import {
   configureGlobalAgentRules,
   unregisterHookInSettings,
   setupAgent,
-  syncStagedIntegrations
+  syncStagedIntegrations,
+  ensureWindowsToastAumid
 } from '../../../scripts/setup-agent.ts';
 import { DaemonClient } from '../src/daemon-client.ts';
 import { readAgentRulesConfig } from '../src/agent-rules.ts';
-import { uninstallScriptDeck } from '../../../scripts/uninstall-plugin.ts';
+import { uninstallScriptDeck, removeWindowsToastAumid } from '../../../scripts/uninstall-plugin.ts';
 
 test('installer: getAgentConfigPaths returns valid 9-client path structure', () => {
   const paths = getAgentConfigPaths();
@@ -706,6 +707,83 @@ test('installer: setupAgent interactive wizard supports back-navigation, prefill
     assert.strictEqual(ok4, true);
     assert.ok(!out4.text().includes('Step 3 of 3'));
     assert.ok(logs4.some((l) => l.includes('Global AI rules: skipped')));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('installer: Windows toast AUMID registration and uninstall cleanup run with windowsHide and temp-home guards', async () => {
+  const regCalls: Array<{ file: string; args: string[]; opts: Record<string, unknown> }> = [];
+  const registered = ensureWindowsToastAumid({
+    platform: 'win32',
+    execFileSyncFn: (file, args, opts) => {
+      regCalls.push({ file, args, opts });
+    }
+  });
+  assert.strictEqual(registered, true);
+  assert.strictEqual(regCalls.length, 1);
+  assert.strictEqual(regCalls[0]?.file, 'reg');
+  assert.ok(regCalls[0]?.args.includes('HKCU\\Software\\Classes\\AppUserModelId\\ScriptDeck'));
+  assert.strictEqual(regCalls[0]?.opts.windowsHide, true);
+
+  // Skips on non-win32 and dryRun
+  assert.strictEqual(ensureWindowsToastAumid({ platform: 'linux', execFileSyncFn: () => {} }), false);
+  assert.strictEqual(ensureWindowsToastAumid({ platform: 'win32', dryRun: true, execFileSyncFn: () => {} }), false);
+
+  const delCalls: Array<{ file: string; args: string[]; opts: Record<string, unknown> }> = [];
+  const removed = removeWindowsToastAumid({
+    platform: 'win32',
+    execFileSyncFn: (file, args, opts) => {
+      delCalls.push({ file, args, opts });
+    }
+  });
+  assert.strictEqual(removed, true);
+  assert.strictEqual(delCalls.length, 1);
+  assert.strictEqual(delCalls[0]?.file, 'reg');
+  assert.ok(delCalls[0]?.args.includes('delete'));
+  assert.ok(delCalls[0]?.args.includes('HKCU\\Software\\Classes\\AppUserModelId\\ScriptDeck'));
+  assert.strictEqual(delCalls[0]?.opts.windowsHide, true);
+
+  // Wired through syncStagedIntegrations and uninstallScriptDeck via injectable hooks
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-aumid-flow-'));
+  try {
+    let hookRegCalled = 0;
+    let hookUnregCalled = 0;
+    const stagedRoot = path.join(tmpRoot, 'staged');
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity'), { recursive: true });
+    fs.writeFileSync(path.join(stagedRoot, 'runtime-manifest.json'), JSON.stringify({ version: '1.3.1' }), 'utf8');
+
+    const syncRes = await syncStagedIntegrations({
+      mode: 'staged',
+      stagedRoot,
+      homeDir: tmpRoot,
+      scriptdeckHome: path.join(tmpRoot, '.scriptdeck'),
+      appDataDir: path.join(tmpRoot, 'AppData'),
+      platform: 'win32',
+      silent: true,
+      registerAumidFn: () => {
+        hookRegCalled++;
+        return true;
+      }
+    });
+    assert.strictEqual(hookRegCalled, 1);
+    assert.ok(syncRes.steps.includes('windows_toast_aumid'));
+
+    const uninstRes = await uninstallScriptDeck({
+      homeDir: tmpRoot,
+      scriptdeckHome: path.join(tmpRoot, '.scriptdeck'),
+      appDataDir: path.join(tmpRoot, 'AppData'),
+      platform: 'win32',
+      silent: true,
+      skipDaemonStop: true,
+      skipSidecarNotify: true,
+      unregisterAumidFn: () => {
+        hookUnregCalled++;
+        return true;
+      }
+    });
+    assert.strictEqual(hookUnregCalled, 1);
+    assert.ok(uninstRes.removed.includes('HKCU\\Software\\Classes\\AppUserModelId\\ScriptDeck'));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

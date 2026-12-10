@@ -195,6 +195,7 @@ export class DaemonClient {
       {
         detached: true,
         stdio: 'ignore',
+        windowsHide: true,
         env: childEnv
       }
     );

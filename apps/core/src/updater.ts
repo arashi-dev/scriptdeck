@@ -22,7 +22,8 @@ import {
   type SharedPathOptions
 } from '@scriptdeck/shared';
 
-const execFileAsync = promisify(execFile);
+const execFileAsyncRaw = promisify(execFile);
+const execFileAsync = (file: string, args: string[]) => execFileAsyncRaw(file, args, { windowsHide: true });
 
 export const UPDATE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
@@ -374,6 +375,8 @@ export async function extractArchive(
       await execFn('powershell', [
         '-NoProfile',
         '-NonInteractive',
+        '-WindowStyle',
+        'Hidden',
         '-Command',
         `Expand-Archive -LiteralPath '${escapedSrc}' -DestinationPath '${escapedDest}' -Force`
       ]);
@@ -996,6 +999,7 @@ async function main() {
       const child = spawn(cfg.nodePath, [launchCore, '--singleton'], {
         detached: true,
         stdio: 'ignore',
+        windowsHide: true,
         env: childEnv
       });
       child.unref();
@@ -1014,7 +1018,8 @@ main().catch(() => {});
     [swapperPath],
     {
       detached: true,
-      stdio: 'ignore'
+      stdio: 'ignore',
+      windowsHide: true
     }
   );
   if (typeof child?.unref === 'function') {

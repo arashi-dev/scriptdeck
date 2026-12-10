@@ -109,3 +109,55 @@ test('scriptdeck-npm: runBootstrap delegates runtime commands when already insta
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('scriptdeck-npm: win32 PowerShell zip fallback passes -WindowStyle Hidden', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-npm-ps-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const scriptdeckHome = path.join(homeDir, '.scriptdeck');
+  const archiveBuf = Buffer.from('fake-zip-bytes');
+  const sha256 = crypto.createHash('sha256').update(archiveBuf).digest('hex');
+  const execCalls: Array<{ file: string; args: string[] }> = [];
+
+  try {
+    const manifest = {
+      version: '1.5.0',
+      platforms: {
+        'win32-x64': { url: 'https://example.invalid/win.zip', sha256 }
+      }
+    };
+    const fakeFetch = (async (url: string | URL | Request) => {
+      const target = typeof url === 'string' ? url : (url instanceof URL ? url.href : url.url);
+      if (target.endsWith('latest.json')) {
+        return { ok: true, status: 200, json: async () => manifest } as unknown as Response;
+      }
+      return { ok: true, status: 200, arrayBuffer: async () => archiveBuf } as unknown as Response;
+    }) as typeof globalThis.fetch;
+
+    await installFromManifest({
+      homeDir,
+      scriptdeckHome,
+      platform: 'win32',
+      arch: 'x64',
+      fetchImpl: fakeFetch,
+      log: () => {},
+      execFileFn: async (file: string, args: string[]) => {
+        execCalls.push({ file, args });
+        if (file === 'tar') throw new Error('tar failed');
+        // Simulate Expand-Archive creating staged setup script
+        const destIdx = args[args.length - 1]?.match(/-DestinationPath '([^']+)'/)?.[1];
+        if (destIdx) {
+          fs.mkdirSync(path.join(destIdx, 'scripts'), { recursive: true });
+          fs.writeFileSync(path.join(destIdx, 'scripts', 'setup-agent.js'), '// setup', 'utf8');
+        }
+      },
+      runSetupFn: async () => {}
+    });
+
+    assert.strictEqual(execCalls.length, 2);
+    assert.strictEqual(execCalls[1]?.file, 'powershell');
+    assert.ok(execCalls[1]?.args.includes('-WindowStyle'));
+    assert.ok(execCalls[1]?.args.includes('Hidden'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

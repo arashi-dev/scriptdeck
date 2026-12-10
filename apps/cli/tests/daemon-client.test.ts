@@ -89,6 +89,7 @@ test('DaemonClient: ensureDaemonRunning spawns core with --singleton and strips 
   const s1 = await startMockServer('spawned-singleton');
   let spawnedArgs: string[] = [];
   let spawnedEnv: Record<string, unknown> = {};
+  let spawnedOpts: Record<string, unknown> = {};
 
   try {
     const client = new DaemonClient(null, {
@@ -99,6 +100,7 @@ test('DaemonClient: ensureDaemonRunning spawns core with --singleton and strips 
       maxRetries: 15,
       spawnFn: (_exec: string, args: string[], opts: Record<string, unknown>) => {
         spawnedArgs = args;
+        spawnedOpts = opts || {};
         spawnedEnv = (opts.env || {}) as Record<string, unknown>;
         setTimeout(() => {
           fs.writeFileSync(path.join(scriptdeckHome, 'daemon.json'), JSON.stringify({ port: s1.port, pid: 333 }), 'utf8');
@@ -111,6 +113,8 @@ test('DaemonClient: ensureDaemonRunning spawns core with --singleton and strips 
     assert.strictEqual(health.status, 'ok');
     assert.strictEqual(health.tag, 'spawned-singleton');
     assert.ok(spawnedArgs.includes('--singleton'));
+    assert.strictEqual(spawnedOpts.windowsHide, true);
+    assert.strictEqual(spawnedOpts.detached, true);
     assert.strictEqual(spawnedEnv.SCRIPTDECK_ROLE, 'singleton');
     assert.strictEqual(spawnedEnv.ANTIGRAVITY_SIDECAR_WEB_PORT, undefined);
     assert.strictEqual(client.port, s1.port);

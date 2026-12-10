@@ -5,7 +5,8 @@ import crypto from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 
-const execFileAsync = promisify(execFile);
+const execFileAsyncRaw = promisify(execFile);
+const execFileAsync = (file: string, args: string[]) => execFileAsyncRaw(file, args, { windowsHide: true });
 
 export const DEFAULT_MANIFEST_URL = 'https://github.com/arashi-dev/scriptdeck/releases/latest/download/latest.json';
 
@@ -131,6 +132,8 @@ async function extractArchive(
       await execFn('powershell', [
         '-NoProfile',
         '-NonInteractive',
+        '-WindowStyle',
+        'Hidden',
         '-Command',
         `Expand-Archive -LiteralPath '${escapedSrc}' -DestinationPath '${escapedDest}' -Force`
       ]);

@@ -4,6 +4,7 @@ export interface PtySpawnOptions {
   rows: number;
   cwd: string;
   useConpty?: boolean | undefined;
+  useConptyDll?: boolean | undefined;
   env: Record<string, string | undefined>;
 }
 
@@ -26,6 +27,7 @@ interface NodePtyModule {
       rows?: number;
       cwd?: string;
       useConpty?: boolean;
+      useConptyDll?: boolean;
       env?: Record<string, string | undefined>;
     }
   ): {
@@ -187,6 +189,7 @@ export function spawnPtyProcess(file: string, args: string[], options: PtySpawnO
     rows?: number;
     cwd?: string;
     useConpty?: boolean;
+    useConptyDll?: boolean;
     env?: Record<string, string | undefined>;
   } = {
     name: options.name,
@@ -198,8 +201,21 @@ export function spawnPtyProcess(file: string, args: string[], options: PtySpawnO
   if (options.useConpty !== undefined) {
     ptyOptions.useConpty = options.useConpty;
   }
+  if (options.useConptyDll !== undefined) {
+    ptyOptions.useConptyDll = options.useConptyDll;
+  } else if (process.platform === 'win32' && options.useConpty !== false) {
+    ptyOptions.useConptyDll = true;
+  }
 
   const ptyProcess = cachedNodePty.spawn(file, args, ptyOptions);
+  const disposeWindowsConoutWorker = () => {
+    try {
+      const worker = (
+        ptyProcess as unknown as { _agent?: { _conoutSocketWorker?: { dispose?: () => void } } }
+      )._agent?._conoutSocketWorker;
+      worker?.dispose?.();
+    } catch {}
+  };
 
   return {
     pid: ptyProcess.pid,
@@ -216,7 +232,12 @@ export function spawnPtyProcess(file: string, args: string[], options: PtySpawnO
       ptyProcess.onData(cb);
     },
     onExit(cb) {
-      ptyProcess.onExit(({ exitCode }) => cb({ exitCode }));
+      ptyProcess.onExit(({ exitCode }) => {
+        if (process.platform === 'win32') {
+          disposeWindowsConoutWorker();
+        }
+        cb({ exitCode });
+      });
     }
   };
 }

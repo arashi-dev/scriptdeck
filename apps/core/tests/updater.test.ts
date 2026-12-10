@@ -12,6 +12,7 @@ import {
   getCachedUpdateStatus,
   selectPlatformAsset,
   verifyFileSha256,
+  extractArchive,
   prepareUpdate,
   commitPreparedUpdate,
   cancelPreparedUpdate,
@@ -233,7 +234,7 @@ test('updater: selectPlatformAsset falls back from win32-arm64 to win32-x64 and 
     const archiveBuf = fs.readFileSync(archivePath);
     const sha256 = crypto.createHash('sha256').update(archiveBuf).digest('hex');
 
-    let spawnedCmd: { cmd: string; args: string[] } | null = null;
+    let spawnedCmd: { cmd: string; args: string[]; opts: Record<string, unknown> } | null = null;
     const platKey = `${process.platform}-${process.arch}`;
     const res = (await applyUpdate({
       homeDir,
@@ -250,17 +251,21 @@ test('updater: selectPlatformAsset falls back from win32-arm64 to win32-x64 and 
         }
       },
       fetchImpl: async () => new Response(archiveBuf, { status: 200 }),
-      spawnFn: (cmd: string, args: string[]) => {
-        spawnedCmd = { cmd, args };
+      spawnFn: (cmd: string, args: string[], opts: Record<string, unknown>) => {
+        spawnedCmd = { cmd, args, opts: opts || {} };
         return { unref() {} };
       }
     })) as CommitUpdateResult;
 
     assert.strictEqual(res.ok, true);
     assert.strictEqual(res.restarting, true);
-    const spawned = spawnedCmd as { cmd: string; args: string[] } | null;
+    const spawned = spawnedCmd as { cmd: string; args: string[]; opts: Record<string, unknown> } | null;
     assert.ok(spawned);
+    assert.strictEqual(spawned.opts.windowsHide, true);
+    assert.strictEqual(spawned.opts.detached, true);
     assert.ok(spawned.args[0] && fs.existsSync(spawned.args[0]));
+    const swapperText = fs.readFileSync(spawned.args[0], 'utf8');
+    assert.ok(swapperText.includes('windowsHide: true'));
     assert.strictEqual(readCurrentManifest({ scriptdeckHome, homeDir })?.version, '1.4.0');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -452,6 +457,26 @@ test('updater: propagates integration sync errors instead of swallowing them', a
         }),
       /boom-sync-failure/
     );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('updater: extractArchive uses -WindowStyle Hidden on win32 PowerShell fallback', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-upd-ps-'));
+  const execCalls: Array<{ file: string; args: string[] }> = [];
+  try {
+    await extractArchive(path.join(tmpRoot, 'test.zip'), path.join(tmpRoot, 'dest'), {
+      platform: 'win32',
+      execFileFn: async (file: string, args: string[]) => {
+        execCalls.push({ file, args });
+        if (file === 'tar') throw new Error('tar missing');
+      }
+    });
+    assert.strictEqual(execCalls.length, 2);
+    assert.strictEqual(execCalls[1]?.file, 'powershell');
+    assert.ok(execCalls[1]?.args.includes('-WindowStyle'));
+    assert.ok(execCalls[1]?.args.includes('Hidden'));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

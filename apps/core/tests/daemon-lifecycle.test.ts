@@ -146,10 +146,12 @@ test('daemon-lifecycle: concurrent ensureSingletonDaemon calls converge on a sin
   try {
     const paths = getDaemonStatePaths({ homeDir: tmpRoot });
     let spawnCount = 0;
+    let spawnedWindowsHide: unknown = undefined;
     let fakeHealthy = false;
 
-    const fakeSpawn = () => {
+    const fakeSpawn = (_cmd: string, _args: string[], opts: Record<string, unknown>) => {
       spawnCount++;
+      spawnedWindowsHide = opts?.windowsHide;
       setTimeout(() => {
         writeDaemonState(paths, { port: 54325, pid: 22222, version: '1.0.0', role: 'singleton' });
         fakeHealthy = true;
@@ -190,6 +192,7 @@ test('daemon-lifecycle: concurrent ensureSingletonDaemon calls converge on a sin
     ]);
 
     assert.strictEqual(spawnCount, 1);
+    assert.strictEqual(spawnedWindowsHide, true);
     assert.strictEqual(a.port, 54325);
     assert.strictEqual(b.port, 54325);
     assert.strictEqual(c.port, 54325);

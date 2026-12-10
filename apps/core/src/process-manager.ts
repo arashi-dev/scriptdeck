@@ -426,6 +426,7 @@ export class ProcessManager extends EventEmitter {
           rows: options.rows || 30,
           cwd: spawnCwd,
           useConpty: isWin,
+          useConptyDll: isWin,
           env: {
             ...mergedEnv,
             TURBO_UI: 'tui'
@@ -456,7 +457,9 @@ export class ProcessManager extends EventEmitter {
         });
 
         ptyProcess.onExit(({ exitCode }) => {
-          try { ptyProcess.kill(); } catch {}
+          if (!isWin) {
+            try { ptyProcess.kill(); } catch {}
+          }
           if (state.activeRunId !== runId) return;
           state.endedAt = Date.now();
           state.durationMs = state.endedAt - (state.startedAt || state.endedAt);
@@ -726,7 +729,7 @@ export class ProcessManager extends EventEmitter {
     return new Promise((resolve) => {
       if (process.platform === 'win32') {
         // Windows process tree kill
-        execFile('taskkill', ['/pid', String(pid), '/T', '/F'], (err) => {
+        execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, (err) => {
           if (err) {
             try {
               (childRef || state.childProcess)?.kill('SIGKILL');

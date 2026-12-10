@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -102,6 +103,38 @@ export interface UninstallOptions {
   skipDaemonStop?: boolean;
   skipSidecarNotify?: boolean;
   port?: number;
+  unregisterAumidFn?: (() => boolean) | undefined;
+}
+
+export function removeWindowsToastAumid(
+  options: {
+    platform?: NodeJS.Platform | undefined;
+    homeDir?: string | undefined;
+    unregisterAumidFn?: (() => boolean) | undefined;
+    execFileSyncFn?: ((file: string, args: string[], opts: Record<string, unknown>) => unknown) | undefined;
+  } = {}
+): boolean {
+  const platform = options.platform || process.platform;
+  if (platform !== 'win32') return false;
+  if (typeof options.unregisterAumidFn === 'function') {
+    return Boolean(options.unregisterAumidFn());
+  }
+  const hasCustomHome = Boolean(options.homeDir && path.resolve(options.homeDir) !== path.resolve(os.homedir()));
+  const isTestEnv = process.env.NODE_ENV === 'test' || process.env.BUN_ENV === 'test';
+  if ((hasCustomHome || isTestEnv) && typeof options.execFileSyncFn !== 'function') {
+    return false;
+  }
+  const execFn = options.execFileSyncFn || execFileSync;
+  try {
+    execFn(
+      'reg',
+      ['delete', 'HKCU\\Software\\Classes\\AppUserModelId\\ScriptDeck', '/f'],
+      { windowsHide: true, stdio: 'ignore' }
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 interface SetupAgentModuleLike {
@@ -305,6 +338,15 @@ export async function uninstallScriptDeck(
   }
 
   const binPath = path.join(scriptdeckHome, 'bin');
+  if (
+    removeWindowsToastAumid({
+      platform: options.platform,
+      homeDir,
+      unregisterAumidFn: options.unregisterAumidFn
+    })
+  ) {
+    removed.push('HKCU\\Software\\Classes\\AppUserModelId\\ScriptDeck');
+  }
   log('\n✅ ScriptDeck uninstall complete.');
   const preservedCfg = fs.existsSync(path.join(scriptdeckHome, 'config.yaml'))
     ? path.join(scriptdeckHome, 'config.yaml')

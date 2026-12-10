@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import readline from 'node:readline/promises';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -216,6 +216,49 @@ export interface SetupOptions {
   updateCurrentManifest?: boolean;
   skipNpmLink?: boolean;
   skipSidecarNotify?: boolean;
+  registerAumidFn?: (() => boolean) | undefined;
+}
+
+export function ensureWindowsToastAumid(
+  options: {
+    platform?: NodeJS.Platform | undefined;
+    dryRun?: boolean | undefined;
+    homeDir?: string | undefined;
+    registerAumidFn?: (() => boolean) | undefined;
+    execFileSyncFn?: ((file: string, args: string[], opts: Record<string, unknown>) => unknown) | undefined;
+  } = {}
+): boolean {
+  const platform = options.platform || process.platform;
+  if (platform !== 'win32' || options.dryRun) return false;
+  if (typeof options.registerAumidFn === 'function') {
+    return Boolean(options.registerAumidFn());
+  }
+  const hasCustomHome = Boolean(options.homeDir && path.resolve(options.homeDir) !== path.resolve(os.homedir()));
+  const isTestEnv = process.env.NODE_ENV === 'test' || process.env.BUN_ENV === 'test';
+  if ((hasCustomHome || isTestEnv) && typeof options.execFileSyncFn !== 'function') {
+    return false;
+  }
+  const execFn = options.execFileSyncFn || execFileSync;
+  try {
+    execFn(
+      'reg',
+      [
+        'add',
+        'HKCU\\Software\\Classes\\AppUserModelId\\ScriptDeck',
+        '/v',
+        'DisplayName',
+        '/t',
+        'REG_SZ',
+        '/d',
+        'ScriptDeck',
+        '/f'
+      ],
+      { windowsHide: true, stdio: 'ignore' }
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1081,6 +1124,17 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
   }
   if (skillsInstalled > 0) {
     steps.push(`skills:${skillsInstalled}`);
+  }
+
+  if (
+    ensureWindowsToastAumid({
+      platform: options.platform,
+      dryRun,
+      homeDir: home,
+      registerAumidFn: options.registerAumidFn
+    })
+  ) {
+    steps.push('windows_toast_aumid');
   }
 
   let rulesResults: Array<{ warning?: string; action?: string }> = [];
