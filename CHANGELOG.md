@@ -2,6 +2,12 @@
 
 All notable changes to ScriptDeck are documented in this file.
 
+## [1.3.2] - 2026-12-10
+
+### Bug Fixes
+
+- fix(windows): hide background spawns and fix Windows 11 toast notifications (6bddde4)
+
 ## [1.3.1] - 2026-12-07
 
 ### Other Changes
