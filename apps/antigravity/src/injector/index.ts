@@ -568,6 +568,7 @@ import type { UpdateInfo } from './update-banner.ts';
         exitCode: null,
         durationMs: null,
         prompt: null,
+        ports: [],
         ...(proj ? { project: proj } : {})
       };
       state.applyStatusEvent({

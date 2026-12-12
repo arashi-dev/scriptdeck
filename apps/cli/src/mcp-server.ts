@@ -5,6 +5,7 @@ import {
   applyProjectConfigPatch,
   sanitizeMcpRunOptions,
   sanitizeMcpLogOptions,
+  type ExposedEndpoint,
   type ProjectConfigPatch,
   type ResolvedScriptPolicy,
   type ScriptPolicyDefaults
@@ -295,6 +296,7 @@ export interface McpScriptInfo {
   exitCode?: number | null | undefined;
   durationMs?: number | null | undefined;
   prompt?: string | null | undefined;
+  ports?: ExposedEndpoint[] | undefined;
   allowed?: boolean | undefined;
   allowedSource?: string | null | undefined;
   description?: string | null | undefined;
@@ -394,6 +396,7 @@ export interface McpRunCompletionResult {
   mode?: string | undefined;
   durationMs?: number | null | undefined;
   prompt?: string | null | undefined;
+  ports?: ExposedEndpoint[] | undefined;
   outputTail?: string | undefined;
   warning?: string | undefined;
   message?: string | undefined;
@@ -455,6 +458,7 @@ async function waitForRunCompletion(
         script,
         status,
         pid,
+        ports: Array.isArray(item?.ports) ? item.ports : [],
         mode: 'detached',
         message: `Script '${script}' started in background. Use scriptdeck_get_logs to inspect or scriptdeck_stop_script to terminate.`
       };
@@ -536,6 +540,7 @@ async function waitForRunCompletion(
       script,
       status: item?.status || 'running',
       pid: item?.pid || startRes?.pid || null,
+      ports: Array.isArray(item?.ports) ? item.ports : [],
       warning: `Script execution timed out after ${timeoutSec}s. Process continues running in the background.`,
       message: 'Use scriptdeck_get_logs to check output or scriptdeck_stop_script to terminate.'
     };
@@ -570,6 +575,7 @@ export async function handleListScripts(
       status: s.status || 'idle',
       pid: s.pid || null,
       exitCode: s.exitCode ?? null,
+      ports: Array.isArray(s.ports) ? s.ports : [],
       allowed: typeof s.allowed === 'boolean' ? s.allowed : fallbackPolicy.allowed,
       allowedSource: s.allowedSource || fallbackPolicy.allowedSource,
       description: s.description ?? fallbackPolicy.description,

@@ -3,12 +3,15 @@
  * Injects into Antigravity 2.0 sidebar project headers.
  */
 
+import { formatEndpointsCommaList, type ExposedEndpoint } from '@scriptdeck/shared';
+
 export interface IndicatorTaskLike {
   name?: string;
   status?: string | undefined;
   exitCode?: number | null | undefined;
   startedAt?: number | null | undefined;
   durationMs?: number | null | undefined;
+  ports?: ExposedEndpoint[] | undefined;
 }
 
 export interface ProjectStatusSummary {
@@ -167,10 +170,17 @@ export function formatStatusBreakdown(
         ? `exit ${t.exitCode ?? 1}`
         : (t.status === 'needs_interaction' ? 'input' : dur);
       const safeName = escapeHtml(t.name);
+      const portsList = isAct && Array.isArray(t.ports) && t.ports.length > 0
+        ? formatEndpointsCommaList(t.ports)
+        : '';
+      const compactPorts = portsList
+        ? (portsList.length > 22 ? `${portsList.slice(0, 19)}...` : portsList)
+        : '';
       return `
         <div class="agy-mini-task-row">
           <span class="${dotClass}"></span>
           <span class="agy-mini-task-name" title="${safeName}">${safeName}</span>
+          ${compactPorts ? `<span class="agy-mini-task-ports" title="${escapeHtml(portsList)}">${escapeHtml(compactPorts)}</span>` : ''}
           ${badgeText ? `<span class="agy-script-meta ${t.status === 'failed' ? 'error' : ''}">${escapeHtml(badgeText)}</span>` : ''}
           <div class="agy-mini-task-actions">
             ${isAct

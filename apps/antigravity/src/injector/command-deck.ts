@@ -1,7 +1,10 @@
 import { isActiveScriptStatus } from '@scriptdeck/shared';
 import {
+  buildPortRowKey,
+  copyTextWithTitleFeedback,
   formatScriptDuration,
   renderDisallowedBadgeHtml,
+  renderExposedPortsHtml,
   renderProjectDisabledBadgeHtml
 } from './menu-popover.ts';
 import { sortScriptsWithFavorites } from './favorites.ts';
@@ -247,6 +250,8 @@ export function buildCommandDeckItems({
   };
 }
 
+const expandedDeckPortRows = new Set<string>();
+
 function renderDeckRowHtml(item: CommandDeckItem, isSelected: boolean): string {
   const isAct = isActiveScriptStatus(item.status);
   const isFailed = item.status === 'failed';
@@ -255,6 +260,14 @@ function renderDeckRowHtml(item: CommandDeckItem, isSelected: boolean): string {
   const encodedProj = encodeURIComponent(item.projectLabel || '');
   const dur = formatScriptDuration(item);
   const metaText = isFailed ? `exit ${item.exitCode ?? 1}` : (item.status === 'needs_interaction' ? 'input' : dur);
+  const portKey = buildPortRowKey(item.canonicalKey || item.projectLabel, item.name);
+  const portsHtml = isAct
+    ? renderExposedPortsHtml(item.ports, {
+        portKey,
+        expanded: expandedDeckPortRows.has(portKey),
+        actionAttr: 'data-deck-action'
+      })
+    : '';
 
   return `
     <div class="agy-script-item${isSelected ? ' selected' : ''}${item.allowed === false ? ' disallowed' : ''}" data-deck-item="${safeName}" data-project="${encodedProj}">
@@ -270,6 +283,7 @@ function renderDeckRowHtml(item: CommandDeckItem, isSelected: boolean): string {
             ${metaText ? `<span class="agy-script-meta ${isFailed ? 'error' : ''}">${escapeHtml(metaText)}</span>` : ''}
           </div>
           ${item.command ? `<span class="agy-script-cmd">${escapeHtml(item.command)}</span>` : ''}
+          ${portsHtml}
         </div>
         <div class="agy-script-actions">
           ${isAct
@@ -383,6 +397,28 @@ export function renderCommandDeckOverlay(overlayEl: HTMLElement | null, options:
       e.stopPropagation();
 
       const action = btn.getAttribute('data-deck-action');
+      if (action === 'open-port') {
+        const url = btn.getAttribute('data-url') || '';
+        if (url && typeof window !== 'undefined') {
+          window.open?.(url, '_blank', 'noopener');
+        }
+        return;
+      }
+      if (action === 'copy-port') {
+        const disp = btn.getAttribute('data-display') || '';
+        copyTextWithTitleFeedback(btn, disp);
+        return;
+      }
+      if (action === 'toggle-ports-expand') {
+        const portKey = btn.getAttribute('data-port-key') || '';
+        if (portKey) {
+          if (expandedDeckPortRows.has(portKey)) expandedDeckPortRows.delete(portKey);
+          else expandedDeckPortRows.add(portKey);
+          renderCommandDeckOverlay(overlayEl, ctx);
+        }
+        return;
+      }
+
       const name = btn.getAttribute('data-name') || '';
       const rawProj = btn.getAttribute('data-project');
       const project = rawProj ? decodeURIComponent(rawProj) : null;

@@ -705,3 +705,70 @@ test('cli: setup and setup-agent route to setupAgent and support --help', async 
     console.log = originalLog;
   }
 });
+
+test('formatter and cli ps: render PORTS column with default truncation, --no-trunc, ps -a, and --json', async () => {
+  const endpoints = [
+    { ip: '0.0.0.0', port: 3000, transport: 'tcp' as const, protocol: 'http' as const, display: 'http://0.0.0.0:3000' },
+    { ip: '127.0.0.1', port: 4000, transport: 'tcp' as const, protocol: 'ws' as const, display: 'ws://127.0.0.1:4000' },
+    { ip: '127.0.0.1', port: 9229, transport: 'tcp' as const, protocol: null, display: '127.0.0.1:9229' }
+  ];
+
+  const scripts = [
+    {
+      name: 'dev',
+      status: 'running',
+      pid: 18420,
+      startedAt: Date.now() - 5000,
+      endedAt: null,
+      durationMs: 5000,
+      dir: '/repo/app',
+      ports: endpoints
+    },
+    {
+      name: 'build',
+      status: 'finished',
+      exitCode: 0,
+      pid: null,
+      startedAt: Date.now() - 20000,
+      endedAt: Date.now() - 10000,
+      durationMs: 10000,
+      dir: '/repo/app',
+      ports: []
+    }
+  ];
+
+  const truncated = formatPsTable(scripts, false, true, { maxPortsWidth: 32 });
+  assert.ok(truncated.includes('PORTS'));
+  assert.ok(truncated.includes('http://0.0.0.0:3000, ws://127...'));
+  assert.ok(!truncated.includes('127.0.0.1:9229'));
+
+  const untruncated = formatPsTable(scripts, false, true, { noTrunc: true, maxPortsWidth: 32 });
+  assert.ok(untruncated.includes('http://0.0.0.0:3000, ws://127.0.0.1:4000, 127.0.0.1:9229'));
+  assert.ok(!untruncated.includes('...'));
+
+  let capturedLog = '';
+  const originalLog = console.log;
+  console.log = (msg: unknown) => {
+    capturedLog += String(msg) + '\n';
+  };
+
+  const mockClient: CliClientLike = {
+    getScripts: async () => ({ dir: '/repo/app', scripts }),
+    getPs: async () => ({ scripts }),
+    getProjects: async () => ({ projects: [{ dir: '/repo/app', label: 'app' }] }),
+    runScript: async () => ({ status: 'running', pid: 18420 }),
+    stopScript: async () => ({ ok: true })
+  };
+
+  try {
+    await runCli(['ps', '--no-trunc', '--no-color'], mockClient, { suppressUpdateNotice: true });
+    assert.ok(capturedLog.includes('http://0.0.0.0:3000, ws://127.0.0.1:4000, 127.0.0.1:9229'));
+
+    capturedLog = '';
+    await runCli(['ps', '-a', '--json'], mockClient, { suppressUpdateNotice: true });
+    const parsedJson = JSON.parse(capturedLog) as Array<{ name: string; ports?: Array<{ display: string }> }>;
+    assert.strictEqual(parsedJson.find((s) => s.name === 'dev')?.ports?.length, 3);
+  } finally {
+    console.log = originalLog;
+  }
+});

@@ -807,3 +807,118 @@ test('ScriptRunnerServer: enforces .scriptdeck.yaml policy, exposes /api/config,
     } catch {}
   }
 });
+
+test('ScriptRunnerServer: propagates exposed ports through /api/ps, /api/scripts, WebSocket STATUS and SYNC', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-srv-ports-'));
+  const srvScript = path.join(tmpDir, 'serve.ts');
+  fs.writeFileSync(
+    srvScript,
+    `import net from 'node:net';
+const s = net.createServer();
+s.listen(0, '127.0.0.1', () => {
+  const a = s.address();
+  if (a && typeof a === 'object') console.log('ws://127.0.0.1:' + a.port);
+});
+setInterval(() => {}, 1000);
+`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, 'package.json'),
+    JSON.stringify({
+      name: 'port-srv-test',
+      scripts: {
+        dev: `bun run ${JSON.stringify(srvScript)}`
+      }
+    }),
+    'utf8'
+  );
+
+  const pkgWatcher = new PackageWatcher(tmpDir);
+  pkgWatcher.readPackageJson();
+  const procMgr = new ProcessManager(tmpDir);
+  const notif = new NotificationService();
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    port: 56810
+  });
+
+  const port = await server.start();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const wsMessages: Array<{ type?: string; statusInfo?: { ports?: Array<{ display: string }> } }> = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/stream`);
+    await new Promise<void>((resolve) => {
+      ws.on('open', () => resolve());
+    });
+    ws.on('message', (raw) => {
+      try {
+        wsMessages.push(JSON.parse(rawToStr(raw)) as (typeof wsMessages)[number]);
+      } catch {}
+    });
+
+    const runRes = await fetch(`${baseUrl}/api/scripts/dev/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usePty: false })
+    });
+    assert.strictEqual(runRes.status, 200);
+
+    const deadline = Date.now() + 8000;
+    let boundDisplay = '';
+    while (Date.now() < deadline) {
+      await procMgr.refreshPorts();
+      const psRes = await fetch(`${baseUrl}/api/ps`);
+      const psJson = (await psRes.json()) as { scripts: Array<{ name: string; ports?: Array<{ display: string }> }> };
+      const devPs = psJson.scripts.find((s) => s.name === 'dev');
+      if (devPs && Array.isArray(devPs.ports) && devPs.ports.length > 0) {
+        boundDisplay = devPs.ports[0]?.display || '';
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    assert.ok(boundDisplay.startsWith('ws://127.0.0.1:'), `Expected ws:// endpoint, got: ${boundDisplay}`);
+
+    // /api/scripts also returns ports
+    const scriptsRes = await fetch(`${baseUrl}/api/scripts`);
+    const scriptsJson = (await scriptsRes.json()) as { scripts: Array<{ name: string; ports?: Array<{ display: string }> }> };
+    const devScript = scriptsJson.scripts.find((s) => s.name === 'dev');
+    assert.strictEqual(devScript?.ports?.[0]?.display, boundDisplay);
+
+    // WebSocket STATUS event received the port update
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(
+      wsMessages.some(
+        (m) => m.type === 'status' && m.statusInfo?.ports?.some((p) => p.display === boundDisplay)
+      ),
+      'Expected WebSocket status broadcast to contain exposed port'
+    );
+
+    // Fresh WebSocket SYNC snapshot includes current ports
+    const ws2 = new WebSocket(`ws://127.0.0.1:${port}/api/stream`);
+    const syncMsg = await new Promise<{ type?: string; statuses?: Array<{ name: string; ports?: Array<{ display: string }> }> }>((resolve) => {
+      ws2.on('message', (raw) => {
+        const parsed = JSON.parse(rawToStr(raw)) as { type?: string; statuses?: Array<{ name: string; ports?: Array<{ display: string }> }> };
+        if (parsed.type === 'sync') resolve(parsed);
+      });
+    });
+    assert.strictEqual(
+      syncMsg.statuses?.find((s) => s.name === 'dev')?.ports?.[0]?.display,
+      boundDisplay
+    );
+
+    ws.close();
+    ws2.close();
+  } finally {
+    await procMgr.stopAll();
+    pkgWatcher.stopWatching();
+    await server.stop();
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {}
+  }
+});

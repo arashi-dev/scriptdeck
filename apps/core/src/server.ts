@@ -542,6 +542,7 @@ export class ScriptRunnerServer {
                 pid: statuses[item.name]?.pid || null,
                 isFavorite: favorites.has(item.name),
                 prompt: statuses[item.name]?.prompt || null,
+                ports: statuses[item.name]?.ports || [],
                 metadata: item.metadata || null
               })
             );
@@ -565,6 +566,7 @@ export class ScriptRunnerServer {
                     pid: statuses[name]?.pid || null,
                     isFavorite: favorites.has(name),
                     prompt: statuses[name]?.prompt || null,
+                    ports: statuses[name]?.ports || [],
                     metadata: { packageManager: pm }
                   })
                 );
@@ -1202,6 +1204,7 @@ export class ScriptRunnerServer {
   }
 
   stop(): Promise<void> {
+    this.processManager.portMonitor?.stop();
     return new Promise((resolve) => {
       if (this.wss) {
         for (const client of this.wss.clients) {

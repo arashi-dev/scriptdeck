@@ -274,6 +274,75 @@ export function getInjectorStyles(): string {
     .agy-script-cmd:hover {
       color: var(--agy-text-main, #e2e8f0);
     }
+    .agy-script-ports {
+      display: flex;
+      align-items: baseline;
+      gap: 4px;
+      margin-top: 2px;
+      font-size: 10px;
+      font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+      color: var(--agy-info-pill-color, #60a5fa);
+      min-width: 0;
+    }
+    .agy-script-ports-list {
+      flex: 1;
+      min-width: 0;
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      word-break: break-word;
+      line-height: 1.35;
+    }
+    .agy-script-ports.expanded .agy-script-ports-list {
+      display: block;
+      -webkit-line-clamp: unset;
+      overflow: visible;
+    }
+    .agy-port-link {
+      background: transparent;
+      border: none;
+      padding: 0;
+      margin: 0;
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+      display: inline;
+      text-align: left;
+    }
+    .agy-port-link.is-http {
+      text-decoration: underline;
+      text-decoration-color: rgba(96, 165, 250, 0.45);
+      text-underline-offset: 2px;
+    }
+    .agy-port-link:hover {
+      color: var(--foreground, #ffffff);
+    }
+    .agy-ports-toggle {
+      background: rgba(96, 165, 250, 0.14);
+      border: 1px solid rgba(96, 165, 250, 0.3);
+      color: var(--agy-info-pill-color, #60a5fa);
+      border-radius: 4px;
+      padding: 0 4px;
+      font-size: 9px;
+      line-height: 14px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .agy-ports-toggle:hover {
+      background: rgba(96, 165, 250, 0.24);
+    }
+    .agy-mini-task-ports {
+      font-size: 9px;
+      font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+      color: var(--agy-info-pill-color, #60a5fa);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 110px;
+      flex-shrink: 1;
+    }
     .agy-script-actions {
       display: flex;
       align-items: center;

@@ -359,3 +359,21 @@ test('formatStatusBreakdown: includes interactive script rows with Stop/Restart/
   assert.ok(html.includes('data-badge-action="attach"'));
   assert.ok(html.includes('exit 2'));
 });
+
+test('formatStatusBreakdown: shows compact truncated exposed port summary with full tooltip on active tasks', () => {
+  const summary = deriveProjectStatusSummary([
+    {
+      name: 'dev',
+      status: 'running',
+      startedAt: Date.now() - 5000,
+      ports: [
+        { ip: '0.0.0.0', port: 3000, transport: 'tcp', protocol: 'http', display: 'http://0.0.0.0:3000' },
+        { ip: '127.0.0.1', port: 4000, transport: 'tcp', protocol: 'ws', display: 'ws://127.0.0.1:4000' }
+      ]
+    }
+  ]);
+  const html = formatStatusBreakdown('my-app', summary, summary.tasks);
+  assert.ok(html.includes('agy-mini-task-ports'));
+  assert.ok(html.includes('title="http://0.0.0.0:3000, ws://127.0.0.1:4000"'));
+  assert.ok(html.includes('...'));
+});

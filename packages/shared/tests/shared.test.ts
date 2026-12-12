@@ -19,6 +19,11 @@ import {
   isIdleScriptStatus,
   normalizeProjectKey,
   sortScriptsWithFavorites,
+  formatEndpointAddress,
+  formatExposedEndpoint,
+  formatEndpointsCommaList,
+  getEndpointBrowserUrl,
+  type ExposedEndpoint,
   parseSemver,
   compareSemver,
   getRuntimeVersion,
@@ -182,4 +187,53 @@ test('sortScriptsWithFavorites: favorites top alpha-numeric, non-favorites non-i
     policySorted.map((s) => s.name),
     ['dev', 'build', 'nuke', 'deploy']
   );
+});
+
+test('endpoint formatting helpers handle IPv4, IPv6, plain fallback, and browser URLs', () => {
+  assert.strictEqual(formatEndpointAddress('0.0.0.0', 3000), '0.0.0.0:3000');
+  assert.strictEqual(formatEndpointAddress('::1', 4000), '[::1]:4000');
+  assert.strictEqual(formatEndpointAddress('[::]', 5173), '[::]:5173');
+
+  const httpEp: ExposedEndpoint = {
+    ip: '0.0.0.0',
+    port: 3000,
+    transport: 'tcp',
+    protocol: 'http',
+    display: 'http://0.0.0.0:3000'
+  };
+  const wsEp: ExposedEndpoint = {
+    ip: '127.0.0.1',
+    port: 4000,
+    transport: 'tcp',
+    protocol: 'ws',
+    display: 'ws://127.0.0.1:4000'
+  };
+  const plainEp: ExposedEndpoint = {
+    ip: '::1',
+    port: 8080,
+    transport: 'tcp',
+    protocol: null,
+    display: '[::1]:8080'
+  };
+
+  assert.strictEqual(formatExposedEndpoint(httpEp), 'http://0.0.0.0:3000');
+  assert.strictEqual(formatExposedEndpoint(wsEp), 'ws://127.0.0.1:4000');
+  assert.strictEqual(formatExposedEndpoint(plainEp), '[::1]:8080');
+  assert.strictEqual(
+    formatEndpointsCommaList([httpEp, wsEp, plainEp]),
+    'http://0.0.0.0:3000, ws://127.0.0.1:4000, [::1]:8080'
+  );
+  assert.strictEqual(formatEndpointsCommaList([]), '');
+
+  assert.strictEqual(getEndpointBrowserUrl(httpEp), 'http://127.0.0.1:3000');
+  assert.strictEqual(
+    getEndpointBrowserUrl({ ip: '::', port: 5173, protocol: 'https' }),
+    'https://127.0.0.1:5173'
+  );
+  assert.strictEqual(
+    getEndpointBrowserUrl({ ip: '::1', port: 5173, protocol: 'http' }),
+    'http://[::1]:5173'
+  );
+  assert.strictEqual(getEndpointBrowserUrl(wsEp), null);
+  assert.strictEqual(getEndpointBrowserUrl(plainEp), null);
 });

@@ -1,3 +1,5 @@
+import { formatEndpointsCommaList, type ExposedEndpoint } from '@scriptdeck/shared';
+
 const ANSI_REGEX = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[a-zA-Z]`, 'g');
 
 export function formatTimeAgo(timestamp: number | null | undefined): string {
@@ -109,20 +111,40 @@ export interface PsScriptEntry {
   endedAt?: number | null | undefined;
   durationMs?: number | null | undefined;
   dir?: string | null | undefined;
+  ports?: ExposedEndpoint[] | undefined;
+}
+
+export interface FormatPsTableOptions {
+  noTrunc?: boolean | undefined;
+  maxPortsWidth?: number | undefined;
+}
+
+function truncatePortsCell(raw: string, maxLen: number): string {
+  if (!raw || raw.length <= maxLen) return raw;
+  if (maxLen <= 3) return raw.slice(0, maxLen);
+  return `${raw.slice(0, maxLen - 3)}...`;
 }
 
 export function formatPsTable(
   scripts: PsScriptEntry[] | null | undefined,
   isAll = false,
-  noColor = false
+  noColor = false,
+  options: FormatPsTableOptions = {}
 ): string {
   if (!scripts || scripts.length === 0) {
     return 'No scripts have been executed yet.';
   }
 
+  const noTrunc = Boolean(options.noTrunc);
+  const colsBudget =
+    options.maxPortsWidth ??
+    (process.stdout.columns && process.stdout.columns > 0
+      ? Math.max(28, Math.min(48, process.stdout.columns - (isAll ? 82 : 60)))
+      : 44);
+
   const headers = isAll
-    ? ['DIRECTORY', 'SCRIPT', 'STATUS', 'PID', 'STARTED', 'EXITED', 'DURATION']
-    : ['SCRIPT', 'STATUS', 'PID', 'STARTED', 'EXITED', 'DURATION'];
+    ? ['DIRECTORY', 'SCRIPT', 'STATUS', 'PID', 'STARTED', 'EXITED', 'DURATION', 'PORTS']
+    : ['SCRIPT', 'STATUS', 'PID', 'STARTED', 'EXITED', 'DURATION', 'PORTS'];
 
   const rows = scripts.map((s) => {
     const statusCol = formatStatus(s.status, s.exitCode, noColor);
@@ -130,12 +152,14 @@ export function formatPsTable(
     const startedCol = formatTimeAgo(s.startedAt);
     const exitedCol = s.endedAt ? formatTimeAgo(s.endedAt) : '-';
     const durCol = formatDuration(s.durationMs);
+    const rawPorts = formatEndpointsCommaList(s.ports) || '-';
+    const portsCol = noTrunc ? rawPorts : truncatePortsCell(rawPorts, colsBudget);
 
     if (isAll) {
-      return [s.dir || process.cwd(), s.name, statusCol, pidCol, startedCol, exitedCol, durCol];
+      return [s.dir || process.cwd(), s.name, statusCol, pidCol, startedCol, exitedCol, durCol, portsCol];
     }
 
-    return [s.name, statusCol, pidCol, startedCol, exitedCol, durCol];
+    return [s.name, statusCol, pidCol, startedCol, exitedCol, durCol, portsCol];
   });
 
   return buildTable(headers, rows);

@@ -498,3 +498,66 @@ test('ProcessManager: PTY natural exit and stopScript complete cleanly across PT
   assert.strictEqual(stoppedSpawn, true);
   assert.strictEqual(mgr.findScriptState('spawn-sleep', 'pty-win-check')?.status, 'stopped');
 });
+
+test('ProcessManager: detects live listening port of child server and clears it on stop/reset', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-pm-ports-'));
+  const serverScript = path.join(tmpDir, 'listen.ts');
+  fs.writeFileSync(
+    serverScript,
+    `import net from 'node:net';
+const srv = net.createServer();
+srv.listen(0, '127.0.0.1', () => {
+  const addr = srv.address();
+  if (addr && typeof addr === 'object') {
+    console.log('Listening on http://127.0.0.1:' + addr.port);
+  }
+});
+setInterval(() => {}, 1000);
+`,
+    'utf8'
+  );
+
+  const mgr = new ProcessManager(tmpDir);
+  const statusUpdates: Array<{ status?: string; ports?: Array<{ display: string; port: number }> }> = [];
+  mgr.on('status', (name: string, info: { status?: string; ports?: Array<{ display: string; port: number }> }) => {
+    if (name === 'serve') statusUpdates.push(info);
+  });
+
+  try {
+    mgr.runScript('serve', { name: 'bun', command: 'bun', runArgs: ['run', serverScript] }, tmpDir, 'port-proj', {
+      usePty: false
+    });
+
+    const deadline = Date.now() + 8000;
+    let detectedPort = 0;
+    while (Date.now() < deadline) {
+      await mgr.refreshPorts();
+      const state = mgr.findScriptState('serve', 'port-proj', tmpDir);
+      if (state && state.ports.length > 0) {
+        detectedPort = state.ports[0]?.port ?? 0;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    const activeState = mgr.findScriptState('serve', 'port-proj', tmpDir);
+    assert.ok(activeState, 'Expected script state');
+    assert.ok(detectedPort > 0, 'Expected OS port monitor to detect real listening port');
+    assert.strictEqual(activeState.ports[0]?.ip, '127.0.0.1');
+    assert.strictEqual(activeState.ports[0]?.protocol, 'http');
+    assert.strictEqual(activeState.ports[0]?.display, `http://127.0.0.1:${detectedPort}`);
+    assert.ok(statusUpdates.some((s) => (s.ports || []).some((p) => p.port === detectedPort)));
+
+    await mgr.stopScript('serve', 'port-proj', tmpDir);
+    assert.deepStrictEqual(mgr.findScriptState('serve', 'port-proj', tmpDir)?.ports, []);
+
+    mgr.resetStatus('serve', 'port-proj', tmpDir);
+    assert.deepStrictEqual(mgr.findScriptState('serve', 'port-proj', tmpDir)?.ports, []);
+  } finally {
+    await mgr.stopAll();
+    mgr.portMonitor.stop();
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {}
+  }
+});

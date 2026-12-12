@@ -62,6 +62,71 @@ export interface SortableScriptItem {
   allowed?: boolean | undefined;
 }
 
+export type EndpointProtocol = 'http' | 'https' | 'ws' | 'wss';
+
+export interface ExposedEndpoint {
+  ip: string;
+  port: number;
+  transport: 'tcp';
+  protocol: EndpointProtocol | null;
+  display: string;
+  pid?: number | null | undefined;
+  processName?: string | null | undefined;
+}
+
+/**
+ * Formats an IP address and TCP port, bracketing IPv6 literals.
+ */
+export function formatEndpointAddress(ip: string, port: number): string {
+  const bare = String(ip || '').trim().replace(/^\[|\]$/g, '');
+  if (!bare) return `:${port}`;
+  return bare.includes(':') ? `[${bare}]:${port}` : `${bare}:${port}`;
+}
+
+/**
+ * Formats an exposed endpoint as `<scheme>://ip:port` when protocol is known,
+ * or plain `ip:port` when protocol is unknown.
+ */
+export function formatExposedEndpoint(
+  endpoint: Pick<ExposedEndpoint, 'ip' | 'port' | 'protocol'> & { display?: string | undefined }
+): string {
+  const addr = formatEndpointAddress(endpoint.ip, endpoint.port);
+  if (endpoint.protocol === 'http' || endpoint.protocol === 'https' || endpoint.protocol === 'ws' || endpoint.protocol === 'wss') {
+    return `${endpoint.protocol}://${addr}`;
+  }
+  return addr;
+}
+
+/**
+ * Formats an array of exposed endpoints into a comma-separated display string.
+ */
+export function formatEndpointsCommaList(
+  endpoints: ReadonlyArray<ExposedEndpoint | string> | null | undefined
+): string {
+  if (!Array.isArray(endpoints) || endpoints.length === 0) return '';
+  return endpoints
+    .map((ep) => (typeof ep === 'string' ? ep : ep.display || formatExposedEndpoint(ep)))
+    .filter(Boolean)
+    .join(', ');
+}
+
+/**
+ * Returns a navigable browser URL for HTTP/HTTPS endpoints, rewriting wildcard
+ * bind addresses (`0.0.0.0`, `::`) to `127.0.0.1` while returning null for non-HTTP endpoints.
+ */
+export function getEndpointBrowserUrl(
+  endpoint: Pick<ExposedEndpoint, 'ip' | 'port' | 'protocol'>
+): string | null {
+  if (endpoint.protocol !== 'http' && endpoint.protocol !== 'https') {
+    return null;
+  }
+  const bare = String(endpoint.ip || '').trim().replace(/^\[|\]$/g, '');
+  const host = !bare || bare === '0.0.0.0' || bare === '::' || bare === '*'
+    ? '127.0.0.1'
+    : bare;
+  return `${endpoint.protocol}://${formatEndpointAddress(host, endpoint.port)}`;
+}
+
 export function getApiBaseUrl(port: number = DEFAULT_PORT, host: string = DEFAULT_HOST): string {
   return `http://${host}:${port}`;
 }

@@ -1,3 +1,4 @@
+import type { ExposedEndpoint } from '@scriptdeck/shared';
 import { ProjectMatcher, type ProjectMetaInput } from './project-matcher.ts';
 import type { UpdateBannerState, UpdateInfo } from './update-banner.ts';
 
@@ -13,6 +14,7 @@ export interface ScriptEntry {
   durationMs?: number | null;
   exitCode?: number | null;
   prompt?: string | null;
+  ports?: ExposedEndpoint[] | undefined;
   [key: string]: unknown;
 }
 
@@ -170,6 +172,7 @@ export class ScriptDeckState {
           item.durationMs = live.durationMs ?? null;
           item.exitCode = live.exitCode ?? null;
           item.prompt = live.prompt ?? null;
+          item.ports = Array.isArray(live.ports) ? live.ports : [];
         } else {
           item.status = 'idle';
           item.pid = null;
@@ -177,6 +180,7 @@ export class ScriptDeckState {
           item.durationMs = null;
           item.exitCode = null;
           item.prompt = null;
+          item.ports = [];
         }
       }
     }
@@ -261,6 +265,7 @@ export class ScriptDeckState {
         target.durationMs = info?.durationMs ?? null;
         target.exitCode = info?.exitCode ?? null;
         target.prompt = info?.prompt ?? null;
+        target.ports = Array.isArray(info?.ports) ? info.ports : [];
       }
     }
   }

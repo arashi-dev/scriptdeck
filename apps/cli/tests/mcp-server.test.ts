@@ -485,3 +485,41 @@ test('mcp-server: enforces allowed:false / enabled:false, merges config defaults
     /disabled for this project/
   );
 });
+
+test('mcp-server: includes exposed ports on list_scripts, list_projects, and detached run_script', async () => {
+  const samplePorts = [
+    { ip: '0.0.0.0', port: 3000, transport: 'tcp' as const, protocol: 'http' as const, display: 'http://0.0.0.0:3000' },
+    { ip: '127.0.0.1', port: 4000, transport: 'tcp' as const, protocol: 'ws' as const, display: 'ws://127.0.0.1:4000' }
+  ];
+  const mockClient: McpClientLike = {
+    getScripts: async () => ({
+      dir: '/proj',
+      enabled: true,
+      scripts: [
+        {
+          name: 'dev',
+          command: 'vite',
+          runner: 'pnpm',
+          status: 'running',
+          pid: 555,
+          allowed: true,
+          ports: samplePorts
+        }
+      ]
+    }),
+    runScript: async () => ({ status: 'running', pid: 555 }),
+    getProjects: async () => ({ projects: [{ dir: '/proj', label: 'proj' }] }),
+    getPs: async () => ({ scripts: [{ name: 'dev', status: 'running', pid: 555, ports: samplePorts }] })
+  };
+
+  const listed = (await handleListScripts(mockClient, { project: '/proj' })) as {
+    scripts: Array<{ name: string; ports?: unknown[] }>;
+  };
+  assert.deepStrictEqual(listed.scripts[0]?.ports, samplePorts);
+
+  const projects = await handleListProjects(mockClient, { include_processes: true });
+  assert.deepStrictEqual((projects.processes[0] as { ports?: unknown[] })?.ports, samplePorts);
+
+  const runRes = await handleRunScript(mockClient, { script: 'dev', project: '/proj', detach: true });
+  assert.deepStrictEqual(runRes.ports, samplePorts);
+});

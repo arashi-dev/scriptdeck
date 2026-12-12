@@ -212,3 +212,30 @@ test('command-deck: places disallowed scripts last and renders disallowed and pr
   assert.ok(deckEl.innerHTML.includes('Run manually (excluded from 1-at-a-time runner)'));
   assert.ok(deckEl.innerHTML.includes('agy-disabled-project-badge'));
 });
+
+test('command-deck: renders exposed ports on active scripts with browser URL rewrite', () => {
+  const state = new ScriptDeckState();
+  state.applySyncSnapshot({
+    projects: [{ label: 'api', dir: 'E:\\dev\\api', labels: ['api'] }],
+    statuses: [
+      {
+        name: 'dev',
+        project: 'E:\\dev\\api',
+        dir: 'E:\\dev\\api',
+        labels: ['api'],
+        status: 'running',
+        pid: 123,
+        ports: [
+          { ip: '0.0.0.0', port: 3000, transport: 'tcp', protocol: 'http', display: 'http://0.0.0.0:3000' },
+          { ip: '127.0.0.1', port: 4000, transport: 'tcp', protocol: 'ws', display: 'ws://127.0.0.1:4000' }
+        ]
+      }
+    ]
+  });
+
+  const deckEl = { innerHTML: '' };
+  renderCommandDeckOverlay(deckEl as unknown as HTMLElement, { state });
+  assert.ok(deckEl.innerHTML.includes('agy-script-ports'));
+  assert.ok(deckEl.innerHTML.includes('data-deck-action="open-port" data-url="http://127.0.0.1:3000"'));
+  assert.ok(deckEl.innerHTML.includes('data-deck-action="copy-port" data-display="ws://127.0.0.1:4000"'));
+});

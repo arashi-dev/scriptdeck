@@ -1,4 +1,10 @@
-import { isActiveScriptStatus } from '@scriptdeck/shared';
+import {
+  isActiveScriptStatus,
+  formatExposedEndpoint,
+  formatEndpointsCommaList,
+  getEndpointBrowserUrl,
+  type ExposedEndpoint
+} from '@scriptdeck/shared';
 import { loadFavorites, toggleFavorite, sortScriptsWithFavorites, type StorageLike } from './favorites.ts';
 import { renderUpdateBannerHtml, syncUpdateBannerElement, type UpdateBannerState } from './update-banner.ts';
 import type { ScriptEntry } from './state.ts';
@@ -113,6 +119,59 @@ export function renderProjectDisabledBadgeHtml(enabled: boolean): string {
     : '';
 }
 
+const expandedPortRows = new Set<string>();
+
+export function buildPortRowKey(project: string | null | undefined, scriptName: string): string {
+  return `${project || '__default__'}::${scriptName}`;
+}
+
+export function renderExposedPortsHtml(
+  ports: readonly ExposedEndpoint[] | null | undefined,
+  {
+    portKey,
+    expanded = false,
+    actionAttr = 'data-action'
+  }: {
+    portKey: string;
+    expanded?: boolean;
+    actionAttr?: string;
+  }
+): string {
+  if (!Array.isArray(ports) || ports.length === 0) return '';
+  const fullList = formatEndpointsCommaList(ports);
+  if (!fullList) return '';
+
+  const parts = ports.map((ep) => {
+    const label = ep.display || formatExposedEndpoint(ep);
+    const safeLabel = escapeHtml(label);
+    const browserUrl = getEndpointBrowserUrl(ep);
+    if (browserUrl) {
+      return `<button type="button" class="agy-port-link is-http" ${actionAttr}="open-port" data-url="${escapeHtml(browserUrl)}" data-display="${safeLabel}" title="Open ${escapeHtml(browserUrl)}">${safeLabel}</button>`;
+    }
+    return `<button type="button" class="agy-port-link" ${actionAttr}="copy-port" data-display="${safeLabel}" title="Click to copy: ${safeLabel}">${safeLabel}</button>`;
+  });
+
+  const canOverflow = ports.length > 2 || fullList.length > 36;
+  const toggleBtn = canOverflow
+    ? `<button type="button" class="agy-ports-toggle" ${actionAttr}="toggle-ports-expand" data-port-key="${escapeHtml(portKey)}" title="${expanded ? 'Collapse ports' : 'Show all ports'}">${expanded ? 'less' : '...'}</button>`
+    : '';
+
+  return `
+    <div class="agy-script-ports${expanded ? ' expanded' : ''}" title="${escapeHtml(fullList)}">
+      <span class="agy-script-ports-list">${parts.join(', ')}</span>
+      ${toggleBtn}
+    </div>
+  `;
+}
+
+export function copyTextWithTitleFeedback(el: Element, text: string): void {
+  if (!text || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+  navigator.clipboard.writeText(text).catch(() => {});
+  const prevTitle = el.getAttribute('title');
+  el.setAttribute('title', 'Copied!');
+  setTimeout(() => el.setAttribute('title', prevTitle || ''), 1200);
+}
+
 function isYesNoPrompt(promptText: string | null | undefined): boolean {
   return /\([yY]\/[nN]\)|\[[yY]\/[nN]\]/.test(promptText || '');
 }
@@ -169,7 +228,12 @@ function buildActionButtonsHtml(s: ScriptEntry, showRunnerPill = false): { runne
   return { runnerBadge, actionsHtml: `${playOrStop}${restartBtn}${dismissBtn}${termBtn}` };
 }
 
-function buildRowInnerHtml(s: ScriptEntry, isFav: boolean, showRunnerPill: boolean): string {
+function buildRowInnerHtml(
+  s: ScriptEntry,
+  isFav: boolean,
+  showRunnerPill: boolean,
+  project: string | null = null
+): string {
   const safeName = escapeHtml(s.name);
   const safeCmd = escapeHtml(s.command || '');
   const status = s.status || 'idle';
@@ -179,6 +243,14 @@ function buildRowInnerHtml(s: ScriptEntry, isFav: boolean, showRunnerPill: boole
     : (status === 'needs_interaction' ? 'input needed' : (durStr ? `(${durStr})` : ''));
   const metaClass = status === 'failed' ? 'agy-script-meta error' : 'agy-script-meta';
   const { runnerBadge, actionsHtml } = buildActionButtonsHtml(s, showRunnerPill);
+  const portKey = buildPortRowKey(project, s.name);
+  const portsHtml = isActiveScriptStatus(status)
+    ? renderExposedPortsHtml(s.ports, {
+        portKey,
+        expanded: expandedPortRows.has(portKey),
+        actionAttr: 'data-action'
+      })
+    : '';
 
   let promptHtml = '';
   if (status === 'needs_interaction') {
@@ -215,6 +287,7 @@ function buildRowInnerHtml(s: ScriptEntry, isFav: boolean, showRunnerPill: boole
           ${metaText ? `<span class="${metaClass}">${escapeHtml(metaText)}</span>` : ''}
         </div>
         <span class="agy-script-cmd" data-action="copy-cmd" data-cmd="${safeCmd}" title="Click to copy: ${safeCmd}">${safeCmd}</span>
+        ${portsHtml}
       </div>
       <div class="agy-script-actions">${actionsHtml}</div>
     </div>
@@ -324,7 +397,7 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
         const isFav = favorites.has(s.name);
         const isSelected = idx === selectedIndex;
         const disallowedCls = s.allowed === false ? ' disallowed' : '';
-        return `<div class="agy-script-item${isSelected ? ' selected' : ''}${disallowedCls}" data-script="${escapeHtml(s.name)}">${buildRowInnerHtml(s, isFav, showRunnerPill)}</div>`;
+        return `<div class="agy-script-item${isSelected ? ' selected' : ''}${disallowedCls}" data-script="${escapeHtml(s.name)}">${buildRowInnerHtml(s, isFav, showRunnerPill, project)}</div>`;
       }).join('');
     }
 
@@ -458,11 +531,27 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
 
       if (action === 'copy-cmd') {
         const cmd = actionEl.getAttribute('data-cmd') || '';
-        if (cmd && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-          navigator.clipboard.writeText(cmd).catch(() => {});
-          const prevTitle = actionEl.getAttribute('title');
-          actionEl.setAttribute('title', 'Copied!');
-          setTimeout(() => actionEl.setAttribute('title', prevTitle || ''), 1200);
+        copyTextWithTitleFeedback(actionEl, cmd);
+        return;
+      }
+      if (action === 'open-port') {
+        const url = actionEl.getAttribute('data-url') || '';
+        if (url && typeof window !== 'undefined') {
+          window.open?.(url, '_blank', 'noopener');
+        }
+        return;
+      }
+      if (action === 'copy-port') {
+        const disp = actionEl.getAttribute('data-display') || '';
+        copyTextWithTitleFeedback(actionEl, disp);
+        return;
+      }
+      if (action === 'toggle-ports-expand') {
+        const portKey = actionEl.getAttribute('data-port-key') || '';
+        if (portKey) {
+          if (expandedPortRows.has(portKey)) expandedPortRows.delete(portKey);
+          else expandedPortRows.add(portKey);
+          renderPopover(popoverEl, ctx);
         }
         return;
       }
@@ -644,6 +733,12 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
     const isTypingInPrompt = Boolean(activePromptInput && doc.activeElement === activePromptInput);
     const prevPromptVal = activePromptInput ? activePromptInput.value : '';
 
+    const portKey = buildPortRowKey(project, s.name);
+    const isPortsExpanded = expandedPortRows.has(portKey);
+    const portsSig = isActiveScriptStatus(s.status) && Array.isArray(s.ports)
+      ? s.ports.map((p) => p.display).join(',')
+      : '';
+
     const nextSignature = JSON.stringify([
       s.status || 'idle',
       isFav,
@@ -653,7 +748,9 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
       s.exitCode ?? null,
       s.prompt || '',
       formatScriptDuration(s),
-      showRunnerPill
+      showRunnerPill,
+      portsSig,
+      isPortsExpanded
     ]);
 
     if (row.__renderSignature__ !== nextSignature) {
@@ -663,7 +760,7 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
         const durStr = formatScriptDuration(s);
         if (metaEl && durStr) metaEl.textContent = durStr;
       } else {
-        row.innerHTML = buildRowInnerHtml(s, isFav, showRunnerPill);
+        row.innerHTML = buildRowInnerHtml(s, isFav, showRunnerPill, project);
         if (prevPromptVal && s.status === 'needs_interaction') {
           const newInput = row.querySelector<HTMLInputElement>('.agy-prompt-input');
           if (newInput) newInput.value = prevPromptVal;

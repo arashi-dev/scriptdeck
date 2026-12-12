@@ -349,7 +349,7 @@ Usage: scriptdeck <command> [options]
 Commands:
   ls, list                 List available scripts in current directory
   run [-d] <script> [args] Run a script (attached by default, -d for detached)
-  ps [-a] [--json]         List status of running/finished scripts
+  ps [-a] [--no-trunc] [--json]  List status and exposed ports of running/finished scripts
   logs [-f] <script>       View or follow script output logs
   stop [-f] <script>       Stop a running script
   attach <script>          Attach terminal to a running script PTY
@@ -1053,6 +1053,7 @@ async function handlePs(client: CliClientLike, args: string[], project: string |
   const isJson = args.includes('--json');
   const isAll = args.includes('-a') || args.includes('--all');
   const noColor = args.includes('--no-color');
+  const noTrunc = args.includes('--no-trunc');
 
   let scripts: Array<PsScriptEntry & Record<string, unknown>> = [];
 
@@ -1112,7 +1113,7 @@ async function handlePs(client: CliClientLike, args: string[], project: string |
     return;
   }
 
-  console.log(formatPsTable(executed, isAll, noColor));
+  console.log(formatPsTable(executed, isAll, noColor, { noTrunc }));
 }
 
 function getClientPort(client: CliClientLike): number {

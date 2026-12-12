@@ -235,3 +235,39 @@ test('ScriptDeckState & AntigravityDaemonClient: tracks project enabled state an
   assert.strictEqual(bodies[0]?.body?.forceManual, true);
   assert.strictEqual(bodies[1]?.body?.forceManual, true);
 });
+
+test('ScriptDeckState: syncs exposed ports across SYNC, STATUS, and idle transitions', () => {
+  const state = new ScriptDeckState();
+  const samplePorts = [
+    { ip: '0.0.0.0', port: 3000, transport: 'tcp' as const, protocol: 'http' as const, display: 'http://0.0.0.0:3000' },
+    { ip: '127.0.0.1', port: 4000, transport: 'tcp' as const, protocol: 'ws' as const, display: 'ws://127.0.0.1:4000' }
+  ];
+
+  state.setProjectScripts('PortApp', {
+    dir: 'E:\\dev\\PortApp',
+    labels: ['PortApp'],
+    packageManager: { name: 'pnpm' },
+    scripts: [{ name: 'dev', status: 'running', pid: 42, ports: samplePorts }]
+  });
+  assert.strictEqual(state.getTasksForSidebarLabel('PortApp')[0]?.ports?.length, 2);
+
+  state.applyStatusEvent({
+    scriptName: 'dev',
+    project: 'E:\\dev\\PortApp',
+    dir: 'E:\\dev\\PortApp',
+    labels: ['PortApp'],
+    statusInfo: {
+      name: 'dev',
+      status: 'running',
+      pid: 42,
+      ports: [samplePorts[0]!]
+    }
+  });
+  assert.strictEqual(state.getCachedProjectScripts('PortApp')?.scripts[0]?.ports?.length, 1);
+
+  state.applySyncSnapshot({
+    projects: [{ label: 'portapp', dir: 'E:\\dev\\PortApp', labels: ['PortApp'] }],
+    statuses: []
+  });
+  assert.deepStrictEqual(state.getCachedProjectScripts('PortApp')?.scripts[0]?.ports, []);
+});

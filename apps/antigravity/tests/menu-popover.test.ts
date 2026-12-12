@@ -419,3 +419,35 @@ test('menu-popover: sorts disallowed scripts last with muted class/badge and sho
   const nukeIdx = popoverEl.innerHTML.indexOf('data-script="nuke"');
   assert.ok(devIdx < nukeIdx && buildIdx < nukeIdx, 'disallowed script must sort after allowed scripts');
 });
+
+test('menu-popover: renders exposed ports with http open URL rewrite, ws/plain copy, and overflow toggle', () => {
+  const popoverEl = {
+    innerHTML: '',
+    querySelector() { return null; },
+    querySelectorAll() { return []; }
+  };
+
+  renderPopover(popoverEl as unknown as HTMLElement, {
+    project: 'web',
+    packageManager: 'pnpm',
+    scripts: [
+      {
+        name: 'dev',
+        command: 'vite',
+        status: 'running',
+        ports: [
+          { ip: '0.0.0.0', port: 3000, transport: 'tcp', protocol: 'http', display: 'http://0.0.0.0:3000' },
+          { ip: '127.0.0.1', port: 4000, transport: 'tcp', protocol: 'ws', display: 'ws://127.0.0.1:4000' },
+          { ip: '127.0.0.1', port: 9229, transport: 'tcp', protocol: null, display: '127.0.0.1:9229' }
+        ]
+      }
+    ]
+  });
+
+  assert.ok(popoverEl.innerHTML.includes('agy-script-ports'));
+  assert.ok(popoverEl.innerHTML.includes('http://0.0.0.0:3000'));
+  assert.ok(popoverEl.innerHTML.includes('data-action="open-port" data-url="http://127.0.0.1:3000"'));
+  assert.ok(popoverEl.innerHTML.includes('data-action="copy-port" data-display="ws://127.0.0.1:4000"'));
+  assert.ok(popoverEl.innerHTML.includes('data-action="copy-port" data-display="127.0.0.1:9229"'));
+  assert.ok(popoverEl.innerHTML.includes('data-action="toggle-ports-expand"'));
+});

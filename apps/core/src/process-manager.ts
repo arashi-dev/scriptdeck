@@ -2,11 +2,12 @@ import path from 'node:path';
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { Writable } from 'node:stream';
-import type { ResolvedScriptPolicy, ScriptStatus } from '@scriptdeck/shared';
+import type { ExposedEndpoint, ResolvedScriptPolicy, ScriptStatus } from '@scriptdeck/shared';
 import { buildScriptCommand, type PackageManagerInfo } from './pm-detector.ts';
 import { normalizeProjectKey } from './favorites-store.ts';
 import { canonicalizeDiskPath } from './project-resolver.ts';
 import { isPtyBackendAvailable, spawnPtyProcess, type PtyHandle } from './pty-backend.ts';
+import { PortMonitor, type PortMonitorCollectorDeps } from './port-monitor.ts';
 
 function isPathLike(val: unknown): val is string {
   return typeof val === 'string' && (val.includes('/') || val.includes('\\') || val.startsWith('file:'));
@@ -39,6 +40,7 @@ export interface ScriptProcessState {
   logBuffer: RingBuffer;
   command: string | null;
   args: string[];
+  ports: ExposedEndpoint[];
 }
 
 export interface RunScriptOptions {
@@ -62,6 +64,7 @@ export interface ScriptStatusSummary {
   durationMs: number | null;
   exitCode: number | null;
   prompt: string | null;
+  ports?: ExposedEndpoint[] | undefined;
 }
 
 export type PromptHookMatcher = RegExp | ((text: string, state: ScriptProcessState) => boolean);
@@ -110,8 +113,9 @@ export class ProcessManager extends EventEmitter {
   nodePty: unknown;
   _runSeq: number;
   promptHooks: PromptHookMatcher[];
+  portMonitor: PortMonitor;
 
-  constructor(workspaceDir: string = process.cwd()) {
+  constructor(workspaceDir: string = process.cwd(), portMonitorDeps: PortMonitorCollectorDeps = {}) {
     super();
     this.workspaceDir = canonicalizeDiskPath(path.resolve(workspaceDir)) || path.resolve(workspaceDir);
     this.scripts = new Map(); // scriptKey -> ScriptState
@@ -120,6 +124,65 @@ export class ProcessManager extends EventEmitter {
     this.promptHooks = [
       /(?:\?|\[[yY]\/[nN]\]|\([yY]\/[nN]\)|password:|confirm:|select:|choose:)\s*$/i
     ];
+    this.portMonitor = new PortMonitor(
+      () => this._getMonitoredScripts(),
+      (key, ports) => {
+        const state = this.scripts.get(key);
+        if (!state || (state.status !== 'running' && state.status !== 'needs_interaction')) {
+          return;
+        }
+        state.ports = ports;
+        const eventProject = state.project || null;
+        this.emit('status', state.name, this._buildStatusSummary(state), eventProject);
+      },
+      portMonitorDeps
+    );
+  }
+
+  private _getMonitoredScripts() {
+    const active: Array<{
+      key: string;
+      pid: number;
+      activeRunId: number;
+      logEntries: ReturnType<RingBuffer['getEntries']>;
+      currentPorts: ExposedEndpoint[];
+    }> = [];
+    for (const state of this.scripts.values()) {
+      if ((state.status === 'running' || state.status === 'needs_interaction') && state.pid) {
+        active.push({
+          key: state.key,
+          pid: state.pid,
+          activeRunId: state.activeRunId,
+          logEntries: state.logBuffer.getEntries(),
+          currentPorts: state.ports
+        });
+      }
+    }
+    return active;
+  }
+
+  private _buildStatusSummary(state: ScriptProcessState): ScriptStatusSummary {
+    const isRunning = state.status === 'running' || state.status === 'needs_interaction';
+    const duration = isRunning && state.startedAt
+      ? Date.now() - state.startedAt
+      : state.durationMs;
+    return {
+      name: state.name,
+      project: state.project,
+      dir: state.canonicalDir || state.projectDir || null,
+      status: state.status,
+      pid: state.pid,
+      startedAt: state.startedAt,
+      endedAt: state.endedAt,
+      durationMs: duration,
+      exitCode: state.exitCode,
+      prompt: state.lastPrompt || null,
+      ports: [...state.ports]
+    };
+  }
+
+  refreshPorts(): Promise<void> {
+    return this.portMonitor.pollOnce();
   }
 
   /**
@@ -170,7 +233,8 @@ export class ProcessManager extends EventEmitter {
         status: 'needs_interaction',
         startedAt: state.startedAt,
         durationMs: state.startedAt ? Date.now() - state.startedAt : 0,
-        prompt: clean
+        prompt: clean,
+        ports: [...state.ports]
       }, project);
       return true;
     }
@@ -285,7 +349,8 @@ export class ProcessManager extends EventEmitter {
       activeRunId: 0,
       logBuffer: new RingBuffer(10000),
       command: null,
-      args: []
+      args: [],
+      ports: []
     };
     this.scripts.set(key, created);
     return created;
@@ -305,23 +370,7 @@ export class ProcessManager extends EventEmitter {
         continue;
       }
 
-      const isRunning = (state.status === 'running' || state.status === 'needs_interaction');
-      const duration = isRunning && state.startedAt
-        ? Date.now() - state.startedAt
-        : state.durationMs;
-
-      const info: ScriptStatusSummary = {
-        name: state.name,
-        project: state.project,
-        dir: state.canonicalDir || state.projectDir || null,
-        status: state.status,
-        pid: state.pid,
-        startedAt: state.startedAt,
-        endedAt: state.endedAt,
-        durationMs: duration,
-        exitCode: state.exitCode,
-        prompt: state.lastPrompt || null
-      };
+      const info = this._buildStatusSummary(state);
 
       if (project || projectDir) {
         res[state.name] = info;
@@ -390,6 +439,7 @@ export class ProcessManager extends EventEmitter {
     state.durationMs = 0;
     state.exitCode = null;
     state.lastPrompt = null;
+    state.ports = [];
     const runId = ++this._runSeq;
     state.activeRunId = runId;
 
@@ -436,6 +486,7 @@ export class ProcessManager extends EventEmitter {
         state.pid = ptyProcess.pid;
         state.ptyProcess = ptyProcess;
         state.childProcess = ptyProcess;
+        this.portMonitor.notifyScriptStarted();
         state.stdin = {
           write: (chunk: string, enc?: string | (() => void), cb?: () => void) => {
             ptyProcess.write(chunk);
@@ -467,10 +518,12 @@ export class ProcessManager extends EventEmitter {
           state.ptyProcess = null;
           state.childProcess = null;
           state.stdin = null;
+          state.ports = [];
 
           if (state.status !== 'stopped') {
             state.status = exitCode === 0 ? 'success' : 'failed';
           }
+          this.portMonitor.notifyScriptEnded(state.key);
 
           const endNotice = state.logBuffer.append(
             `[antigravity-runner] Process finished with exit code ${exitCode} (${(state.durationMs / 1000).toFixed(1)}s)\n`,
@@ -486,7 +539,8 @@ export class ProcessManager extends EventEmitter {
             startedAt: state.startedAt,
             endedAt: state.endedAt,
             durationMs: state.durationMs,
-            exitCode
+            exitCode,
+            ports: []
           };
 
           this.emit('status', scriptName, statusInfo, eventProject);
@@ -513,6 +567,7 @@ export class ProcessManager extends EventEmitter {
       state.pid = child.pid ?? null;
       state.childProcess = child;
       state.stdin = child.stdin;
+      this.portMonitor.notifyScriptStarted();
 
       child.stdout.on('data', (chunk: Buffer) => {
         const text = chunk.toString();
@@ -542,10 +597,12 @@ export class ProcessManager extends EventEmitter {
         state.exitCode = code;
         state.childProcess = null;
         state.stdin = null;
+        state.ports = [];
 
         if (state.status !== 'stopped') {
           state.status = code === 0 ? 'success' : 'failed';
         }
+        this.portMonitor.notifyScriptEnded(state.key);
 
         const endNotice = state.logBuffer.append(
           `[antigravity-runner] Process finished with exit code ${code} (${(state.durationMs / 1000).toFixed(1)}s)\n`,
@@ -561,7 +618,8 @@ export class ProcessManager extends EventEmitter {
           startedAt: state.startedAt,
           endedAt: state.endedAt,
           durationMs: state.durationMs,
-          exitCode: code
+          exitCode: code,
+          ports: []
         };
 
         this.emit('status', scriptName, statusInfo, eventProject);
@@ -624,7 +682,8 @@ export class ProcessManager extends EventEmitter {
           dir: state.canonicalDir || state.projectDir || null,
           status: 'running',
           startedAt: state.startedAt,
-          durationMs: state.startedAt ? Date.now() - state.startedAt : 0
+          durationMs: state.startedAt ? Date.now() - state.startedAt : 0,
+          ports: [...state.ports]
         }, eventProject);
       }
 
@@ -657,7 +716,8 @@ export class ProcessManager extends EventEmitter {
         dir: state.canonicalDir || state.projectDir || null,
         status: 'running',
         startedAt: state.startedAt,
-        durationMs: state.startedAt ? Date.now() - state.startedAt : 0
+        durationMs: state.startedAt ? Date.now() - state.startedAt : 0,
+        ports: [...state.ports]
       }, eventProject);
     }
 
@@ -711,6 +771,8 @@ export class ProcessManager extends EventEmitter {
     }
 
     state.status = 'stopped';
+    state.ports = [];
+    this.portMonitor.notifyScriptEnded(state.key);
     const pid = state.pid;
     const isPty = Boolean(state.ptyProcess);
     const childRef = isPty ? null : (state.childProcess as ChildProcessWithoutNullStreams | null);
@@ -821,6 +883,8 @@ export class ProcessManager extends EventEmitter {
     state.durationMs = null;
     state.exitCode = null;
     state.lastPrompt = null;
+    state.ports = [];
+    this.portMonitor.notifyScriptEnded(state.key);
 
     const eventProject = state.project || project;
     this.emit('status', scriptName, {
@@ -832,7 +896,8 @@ export class ProcessManager extends EventEmitter {
       endedAt: null,
       durationMs: null,
       exitCode: null,
-      prompt: null
+      prompt: null,
+      ports: []
     }, eventProject);
 
     return true;
