@@ -2,6 +2,16 @@
 
 All notable changes to ScriptDeck are documented in this file.
 
+## [1.4.0] - 2026-12-12
+
+### Features
+
+- feat: watch exposed ports across running script process trees (2d6c0b4)
+
+### Other Changes
+
+- docs: rewrite README and add LICENSE, CONTRIBUTING, CLI, and config docs (69bd004)
+
 ## [1.3.2] - 2026-12-10
 
 ### Bug Fixes

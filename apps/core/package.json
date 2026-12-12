@@ -1,6 +1,6 @@
 {
   "name": "@scriptdeck/core",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "main": "../../dist/apps/core/index.js",

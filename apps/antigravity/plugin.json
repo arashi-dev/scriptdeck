@@ -1,7 +1,7 @@
 {
   "name": "scriptdeck",
   "displayName": "ScriptDeck",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": "The command deck for your package scripts — discover, launch concurrently, and stream live logs directly in your workspace and AI agents.",
   "logo": "assets/logo.svg",
   "author": "Antigravity Developer",
