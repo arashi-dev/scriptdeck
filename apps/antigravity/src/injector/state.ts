@@ -1,4 +1,5 @@
 import type { ExposedEndpoint } from '@scriptdeck/shared';
+import type { StreamStatus } from './daemon-client.ts';
 import { ProjectMatcher, type ProjectMetaInput } from './project-matcher.ts';
 import type { UpdateBannerState, UpdateInfo } from './update-banner.ts';
 
@@ -37,6 +38,13 @@ export interface CachedProjectScripts {
   packageManager: string;
   scripts: ScriptEntry[];
   updatedAt: number;
+  stale?: boolean;
+}
+
+export interface ConnectionBannerState {
+  status: StreamStatus;
+  isRecovering: boolean;
+  message: string | null;
 }
 
 export interface SyncSnapshotPayload {
@@ -92,6 +100,44 @@ export class ScriptDeckState {
   isUpdating = false;
   updateConfirmPending = false;
   updateError: string | null = null;
+
+  streamStatus: StreamStatus = 'offline';
+  isRecovering = false;
+  recoveryMessage: string | null = null;
+
+  setStreamState(patch: Partial<ConnectionBannerState> = {}): void {
+    if (patch.status !== undefined) {
+      this.streamStatus = patch.status;
+      if (patch.status === 'reconnecting' || patch.status === 'offline') {
+        this.markAllCachesStale();
+      }
+    }
+    if (typeof patch.isRecovering === 'boolean') {
+      this.isRecovering = patch.isRecovering;
+    }
+    if (patch.message !== undefined) {
+      this.recoveryMessage = patch.message;
+    }
+  }
+
+  getConnectionState(): ConnectionBannerState {
+    return {
+      status: this.streamStatus,
+      isRecovering: this.isRecovering,
+      message: this.recoveryMessage
+    };
+  }
+
+  markAllCachesStale(): void {
+    for (const cached of this.projectScriptsCache.values()) {
+      cached.stale = true;
+    }
+  }
+
+  isProjectCacheStale(projectRef: string | null | undefined): boolean {
+    const cached = this.getCachedProjectScripts(projectRef);
+    return Boolean(cached?.stale);
+  }
 
   setUpdateInfo(info: UpdateInfo | null | undefined): void {
     this.updateInfo = info || null;
@@ -209,7 +255,8 @@ export class ScriptDeckState {
       defaults: data?.defaults || null,
       packageManager: pkgManager,
       scripts: Array.isArray(data?.scripts) ? data.scripts : [],
-      updatedAt: Date.now()
+      updatedAt: Date.now(),
+      stale: false
     };
     if (data?.dir) cachedEntry.dir = data.dir;
     if (data?.labels) cachedEntry.labels = data.labels;

@@ -14,6 +14,7 @@ export interface AgyScriptsGlobalApi {
   closeLogDrawer: () => void;
   toggleFavorite: (name: string, project?: string | null, event?: Event) => Promise<void>;
   refresh: () => Promise<void>;
+  getStreamStatus: () => string;
   openCommandDeck: () => void;
   closeCommandDeck: () => void;
   toggleCommandDeck: () => void;
@@ -86,6 +87,7 @@ declare global {
     __currentOptions__?: unknown;
     __delegatedBound__?: boolean;
     __renderSignature__?: string;
+    __connectionHtml__?: string;
     __scrollTrackBound__?: boolean;
     __actionClickBound__?: boolean;
     __onBadgeAction__?: (action: string, scriptName: string, projectLabel: string) => void;

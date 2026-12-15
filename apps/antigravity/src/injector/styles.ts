@@ -678,8 +678,34 @@ export function getInjectorStyles(): string {
     }
 
     /* Update Notification Banner */
-    .agy-update-slot {
+    .agy-update-slot, .agy-connection-slot {
       display: none;
+    }
+    .agy-connection-banner {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 10px;
+      font-size: 11px;
+      background: rgba(245, 158, 11, 0.11);
+      border-bottom: 1px solid rgba(245, 158, 11, 0.25);
+      color: #fde68a;
+    }
+    .agy-connection-spinner {
+      width: 10px;
+      height: 10px;
+      border: 1.5px solid rgba(245, 158, 11, 0.32);
+      border-top-color: #fbbf24;
+      border-radius: 50%;
+      flex-shrink: 0;
+      animation: agy-spin 0.8s linear infinite;
+    }
+    .agy-connection-text {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     .agy-update-banner {
       display: flex;

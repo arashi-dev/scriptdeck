@@ -66,7 +66,10 @@ import type { UpdateInfo } from './update-banner.ts';
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let mountRafHandle: number | null = null;
   let mountTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  let popoverRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  let popoverRecoveryDelayMs = 1000;
   let legacyMigrated = false;
+  const projectFetchSeq = new Map<string, number>();
 
   // 1. Inject Styles
   function injectStyles(): void {
@@ -146,7 +149,33 @@ import type { UpdateInfo } from './update-banner.ts';
     }
   }
 
+  function clearPopoverRecoveryTimer(): void {
+    if (popoverRecoveryTimer) {
+      clearTimeout(popoverRecoveryTimer);
+      popoverRecoveryTimer = null;
+    }
+  }
+
+  function schedulePopoverRecovery(): void {
+    if (!state.isMenuOpen || !state.activeProject) return;
+    if (popoverRecoveryTimer) return;
+    const targetProject = state.activeProject;
+    const delay = popoverRecoveryDelayMs;
+    popoverRecoveryDelayMs = Math.min(Math.round(popoverRecoveryDelayMs * 1.6), 10000);
+    popoverRecoveryTimer = setTimeout(() => {
+      popoverRecoveryTimer = null;
+      if (!state.isMenuOpen || state.activeProject !== targetProject) return;
+      daemonClient.forceReconnectOrProbe();
+      const hasCached = Boolean(state.getCachedProjectScripts(targetProject));
+      if (!hasCached || state.streamStatus !== 'connected' || state.isProjectCacheStale(targetProject)) {
+        void fetchScriptsAndRender(targetProject, { silentIfCached: hasCached });
+      }
+    }, delay);
+  }
+
   function closePopoverMenu(): void {
+    clearPopoverRecoveryTimer();
+    popoverRecoveryDelayMs = 1000;
     saveCurrentPopoverScroll();
     state.isMenuOpen = false;
     state.activeAnchorBtn = null;
@@ -175,7 +204,6 @@ import type { UpdateInfo } from './update-banner.ts';
       onStopAll: (proj) => { void stopAllScripts(proj); },
       onSendInput: (name, input, proj) => { void sendScriptInput(name, input, proj); },
       onOpenLogs: (name, proj) => { void openTerminal(name, proj); },
-      onRefresh: () => { void fetchScriptsAndRender(state.activeProject); },
       onToggleFavorite: (name, proj, evt) => { void toggleFavorite(name, proj, evt); },
       onSearchChange: (q) => {
         state.searchFilter = q;
@@ -187,6 +215,7 @@ import type { UpdateInfo } from './update-banner.ts';
         renderActivePopover();
       },
       updateBannerState: state.getUpdateBannerState(),
+      connectionState: state.getConnectionState(),
       globalActiveCount: state.getAllTasksFlat().filter((t) => isActiveScriptStatus(t.status)).length,
       onUpdateAction: (action) => handleUpdateAction(action),
       onClose: closePopoverMenu
@@ -352,8 +381,7 @@ import type { UpdateInfo } from './update-banner.ts';
       renderPopoverStateMessage(popover, {
         project,
         message: 'Loading scripts...',
-        isLoading: true,
-        onRefresh: () => { void fetchScriptsAndRender(project); }
+        isLoading: true
       });
       void fetchScriptsAndRender(project, { focusSearch: true });
     }
@@ -364,25 +392,45 @@ import type { UpdateInfo } from './update-banner.ts';
     { silentIfCached = false, focusSearch = false }: { silentIfCached?: boolean; focusSearch?: boolean } = {}
   ): Promise<void> {
     const popover = ensurePopoverExists();
+    const seqKey = state.getCanonicalKey(targetProject) || targetProject || '__default__';
+    const seq = (projectFetchSeq.get(seqKey) || 0) + 1;
+    projectFetchSeq.set(seqKey, seq);
+
     try {
       const data = await daemonClient.getScripts(targetProject, {
         recoverDaemon: true,
         onStarting: (msg) => {
-          if (state.isMenuOpen && state.activeProject === targetProject && !silentIfCached) {
-            renderPopoverStateMessage(popover, {
-              project: targetProject,
-              message: msg,
-              isLoading: true,
-              onRefresh: () => { void fetchScriptsAndRender(targetProject); }
-            });
+          if (projectFetchSeq.get(seqKey) !== seq) return;
+          state.setStreamState({ isRecovering: true, message: msg });
+          if (state.isMenuOpen && state.activeProject === targetProject) {
+            if (state.getCachedProjectScripts(targetProject)) {
+              renderActivePopover();
+            } else if (!silentIfCached) {
+              renderPopoverStateMessage(popover, {
+                project: targetProject,
+                message: msg,
+                isLoading: true
+              });
+            }
           }
         }
       });
 
+      if (projectFetchSeq.get(seqKey) !== seq) return;
+
+      const wasMessageMode = popover.__mode__ === 'message';
       const resolvedKey = state.setProjectScripts(targetProject, data);
       if (state.activeProject === targetProject) {
         state.activeProjectKey = resolvedKey;
       }
+
+      const streamConnected = daemonClient.getStreamStatus() === 'connected';
+      state.setStreamState({
+        isRecovering: false,
+        message: streamConnected ? null : 'Reconnecting to daemon...'
+      });
+      popoverRecoveryDelayMs = 1000;
+      clearPopoverRecoveryTimer();
 
       if (!legacyMigrated) {
         legacyMigrated = true;
@@ -391,21 +439,37 @@ import type { UpdateInfo } from './update-banner.ts';
 
       scheduleSidebarMount();
       if (state.isMenuOpen && state.activeProject === targetProject) {
-        renderActivePopover({ focusSearch, restoreScroll: !silentIfCached });
+        renderActivePopover({
+          focusSearch: focusSearch || wasMessageMode,
+          restoreScroll: !silentIfCached && !wasMessageMode
+        });
+        if (!streamConnected) {
+          schedulePopoverRecovery();
+        }
       }
       if (state.isCommandDeckOpen) {
         renderCommandDeck();
       }
     } catch (err) {
-      if (state.isMenuOpen && state.activeProject === targetProject && !state.getCachedProjectScripts(targetProject)) {
-        const apiErr = err as ApiError | undefined;
-        const msg = apiErr?.status ? `Failed to load (HTTP ${apiErr.status})` : 'Plugin daemon not connected. Click retry.';
-        renderPopoverStateMessage(popover, {
-          project: targetProject,
-          message: msg,
-          isError: true,
-          onRefresh: () => { void fetchScriptsAndRender(targetProject); }
-        });
+      if (projectFetchSeq.get(seqKey) !== seq) return;
+      const apiErr = err as ApiError | undefined;
+      const msg = apiErr?.status
+        ? `Daemon unavailable (HTTP ${apiErr.status}) — retrying...`
+        : 'Reconnecting to plugin daemon...';
+      state.setStreamState({ isRecovering: true, message: msg });
+
+      if (state.isMenuOpen && state.activeProject === targetProject) {
+        if (state.getCachedProjectScripts(targetProject)) {
+          renderActivePopover();
+        } else {
+          renderPopoverStateMessage(popover, {
+            project: targetProject,
+            message: msg,
+            isLoading: true,
+            isError: true
+          });
+        }
+        schedulePopoverRecovery();
       }
     }
   }
@@ -448,8 +512,20 @@ import type { UpdateInfo } from './update-banner.ts';
       state.applySyncSnapshot(snapshot);
       checkPendingUpdateToast();
       scheduleSidebarMount();
-      if (state.isMenuOpen) renderActivePopover();
-      if (state.isCommandDeckOpen) renderCommandDeck();
+      if (state.isMenuOpen && state.activeProject) {
+        void fetchScriptsAndRender(state.activeProject, { silentIfCached: true });
+      }
+      if (state.isCommandDeckOpen) {
+        for (const [key, cached] of state.projectScriptsCache.entries()) {
+          if (cached.stale) {
+            const projLabel = cached.projectLabel || state.matcher.getDisplayLabel(key);
+            if (projLabel && (!state.isMenuOpen || projLabel !== state.activeProject)) {
+              void fetchScriptsAndRender(projLabel, { silentIfCached: true });
+            }
+          }
+        }
+        renderCommandDeck();
+      }
     } catch {}
   }
 
@@ -651,6 +727,21 @@ import type { UpdateInfo } from './update-banner.ts';
       onOpen: () => {
         void hydrateFromDaemon();
       },
+      onStatusChange: (status) => {
+        state.setStreamState({
+          status,
+          isRecovering: status === 'connected' ? false : state.isRecovering,
+          message: status === 'connected' ? null : (status === 'reconnecting' ? 'Reconnecting to daemon...' : state.recoveryMessage)
+        });
+        if (state.isMenuOpen) {
+          if (state.getCachedProjectScripts(state.activeProject)) {
+            renderActivePopover();
+          }
+          if (status === 'reconnecting' || status === 'offline') {
+            schedulePopoverRecovery();
+          }
+        }
+      },
       onMessage: (data) => {
         if (!data || !data.type) return;
 
@@ -662,8 +753,25 @@ import type { UpdateInfo } from './update-banner.ts';
           state.applySyncSnapshot(syncSnapshot);
           checkPendingUpdateToast();
           scheduleSidebarMount();
-          if (state.isMenuOpen) renderActivePopover();
+          if (state.isMenuOpen && state.activeProject) {
+            if (!state.getCachedProjectScripts(state.activeProject) || state.isProjectCacheStale(state.activeProject)) {
+              void fetchScriptsAndRender(state.activeProject, { silentIfCached: true });
+            } else {
+              renderActivePopover();
+            }
+          }
           if (state.isCommandDeckOpen) renderCommandDeck();
+        } else if (data.type === WS_EVENT_TYPES.PROJECTS_CHANGED) {
+          if (Array.isArray(data.projects)) {
+            state.matcher.ingestProjects(data.projects as NonNullable<SyncSnapshotPayload['projects']>);
+          }
+          scheduleSidebarMount();
+          if (state.isMenuOpen && state.activeProject) {
+            void fetchScriptsAndRender(state.activeProject, { silentIfCached: true });
+          }
+          if (state.isCommandDeckOpen) {
+            void warmAllProjectCaches();
+          }
         } else if (data.type === WS_EVENT_TYPES.UPDATE_STATUS) {
           if (data.updateInfo !== undefined) {
             state.setUpdateInfo(data.updateInfo as UpdateInfo | null);
@@ -733,6 +841,7 @@ import type { UpdateInfo } from './update-banner.ts';
     closeLogDrawer: () => {},
     toggleFavorite,
     refresh: () => fetchScriptsAndRender(state.activeProject),
+    getStreamStatus: () => daemonClient.getStreamStatus(),
     openCommandDeck,
     closeCommandDeck,
     toggleCommandDeck,
@@ -840,8 +949,27 @@ import type { UpdateInfo } from './update-banner.ts';
   };
   window.addEventListener('keydown', onWindowKeyDown, true);
 
+  const onWakeRecovery = (): void => {
+    daemonClient.forceReconnectOrProbe();
+    if (state.isMenuOpen && state.activeProject) {
+      const hasCached = Boolean(state.getCachedProjectScripts(state.activeProject));
+      if (!hasCached || state.isProjectCacheStale(state.activeProject) || daemonClient.getStreamStatus() !== 'connected') {
+        void fetchScriptsAndRender(state.activeProject, { silentIfCached: hasCached });
+      }
+    }
+  };
+  const onVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      onWakeRecovery();
+    }
+  };
+  window.addEventListener('online', onWakeRecovery);
+  window.addEventListener('focus', onWakeRecovery);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
   window.__AGY_SCRIPTS_CLEANUP__ = () => {
     clearInterval(durationTickTimer);
+    clearPopoverRecoveryTimer();
     if (mountRafHandle !== null) {
       try {
         if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(mountRafHandle);
@@ -855,5 +983,8 @@ import type { UpdateInfo } from './update-banner.ts';
     daemonClient.destroy();
     document.removeEventListener('click', onDocClick);
     window.removeEventListener('keydown', onWindowKeyDown, true);
+    window.removeEventListener('online', onWakeRecovery);
+    window.removeEventListener('focus', onWakeRecovery);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
   };
 })();

@@ -59,6 +59,7 @@ export interface ScriptRunnerServerOptions {
   runtimeOptions?: UpdaterOptions & ConfigOptions & SharedPathOptions | undefined;
   port?: number | undefined;
   role?: string | undefined;
+  wsHeartbeatIntervalMs?: number | undefined;
   onDaemonStop?: (() => void | Promise<void>) | null | undefined;
 }
 
@@ -90,10 +91,13 @@ export class ScriptRunnerServer {
   _updateInFlight: Promise<void> | null;
   desiredPort: number;
   role: string;
+  wsHeartbeatIntervalMs: number;
   onDaemonStop: (() => void | Promise<void>) | null;
   actualPort: number | null;
   httpServer: http.Server | null;
   wss: WebSocketServer | null;
+  wsHeartbeatTimer: ReturnType<typeof setInterval> | null;
+  private aliveClients: WeakMap<WebSocket, boolean>;
 
   constructor({
     packageWatcher,
@@ -106,6 +110,7 @@ export class ScriptRunnerServer {
     runtimeOptions = {},
     port = DEFAULT_PORT,
     role = 'singleton',
+    wsHeartbeatIntervalMs = 25000,
     onDaemonStop = null
   }: ScriptRunnerServerOptions) {
     this.packageWatcher = packageWatcher;
@@ -125,10 +130,13 @@ export class ScriptRunnerServer {
     this._updateInFlight = null;
     this.desiredPort = port;
     this.role = role;
+    this.wsHeartbeatIntervalMs = wsHeartbeatIntervalMs;
     this.onDaemonStop = onDaemonStop;
     this.actualPort = null;
     this.httpServer = null;
     this.wss = null;
+    this.wsHeartbeatTimer = null;
+    this.aliveClients = new WeakMap();
 
     this.setupListeners();
   }
@@ -247,6 +255,18 @@ export class ScriptRunnerServer {
         file: evt?.file || null
       });
     });
+
+    // Forward Antigravity project registry updates
+    if (typeof this.projectResolver.on === 'function') {
+      this.projectResolver.on('projects_changed', (projects: ProjectInfo[]) => {
+        const list = Array.isArray(projects) ? projects : this.projectResolver.listProjects();
+        this.packageWatcher.watchProjects(list.map((p) => p.dir));
+        this.broadcast({
+          type: WS_EVENT_TYPES.PROJECTS_CHANGED,
+          projects: list
+        });
+      });
+    }
   }
 
   _getProjectConfig(targetDir: string): EffectiveProjectConfig {
@@ -1079,6 +1099,11 @@ export class ScriptRunnerServer {
       // WebSocket setup
       this.wss = new WebSocketServer({ server, path: '/api/stream' });
       this.wss.on('connection', (ws) => {
+        this.aliveClients.set(ws, true);
+        ws.on('pong', () => {
+          this.aliveClients.set(ws, true);
+        });
+
         // Send initial project catalog and active/non-idle script statuses snapshot
         try {
           const projects = typeof this.projectResolver.listProjects === 'function'
@@ -1103,6 +1128,7 @@ export class ScriptRunnerServer {
         } catch {}
 
         ws.on('message', (msg) => {
+          this.aliveClients.set(ws, true);
           try {
             const data = JSON.parse(rawDataToString(msg)) as {
               action?: string | undefined;
@@ -1115,6 +1141,12 @@ export class ScriptRunnerServer {
               cols?: number | string | undefined;
               rows?: number | string | undefined;
             };
+            if (data.type === 'ping' || data.action === 'ping') {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+              }
+              return;
+            }
             if (data.action === 'set_active_script') {
               this.notificationService.setActiveViewedScript(data.scriptName ?? null, data.project || null);
             }
@@ -1158,6 +1190,25 @@ export class ScriptRunnerServer {
         });
       });
 
+      if (this.wsHeartbeatIntervalMs > 0) {
+        if (this.wsHeartbeatTimer) clearInterval(this.wsHeartbeatTimer);
+        this.wsHeartbeatTimer = setInterval(() => {
+          if (!this.wss) return;
+          for (const client of this.wss.clients) {
+            if (client.readyState !== WebSocket.OPEN) continue;
+            if (this.aliveClients.get(client) === false) {
+              try { client.terminate(); } catch {}
+              continue;
+            }
+            this.aliveClients.set(client, false);
+            try { client.ping(); } catch {}
+          }
+        }, this.wsHeartbeatIntervalMs);
+        if (typeof this.wsHeartbeatTimer.unref === 'function') {
+          this.wsHeartbeatTimer.unref();
+        }
+      }
+
       const tryListen = (portToTry: number) => {
         const onError = (err: NodeJS.ErrnoException) => {
           if (err.code === 'EADDRINUSE') {
@@ -1167,12 +1218,17 @@ export class ScriptRunnerServer {
           }
         };
         server.once('error', onError);
-        server.listen(portToTry, '127.0.0.1', () => {
+        try {
+          server.listen(portToTry, '127.0.0.1', () => {
+            server.off('error', onError);
+            const addr = server.address() as AddressInfo | null;
+            this.actualPort = addr ? addr.port : portToTry;
+            resolve(this.actualPort);
+          });
+        } catch (err) {
           server.off('error', onError);
-          const addr = server.address() as AddressInfo | null;
-          this.actualPort = addr ? addr.port : portToTry;
-          resolve(this.actualPort);
-        });
+          onError(err as NodeJS.ErrnoException);
+        }
       };
 
       tryListen(this.desiredPort);
@@ -1205,6 +1261,11 @@ export class ScriptRunnerServer {
 
   stop(): Promise<void> {
     this.processManager.portMonitor?.stop();
+    this.projectResolver.stopWatching?.();
+    if (this.wsHeartbeatTimer) {
+      clearInterval(this.wsHeartbeatTimer);
+      this.wsHeartbeatTimer = null;
+    }
     return new Promise((resolve) => {
       if (this.wss) {
         for (const client of this.wss.clients) {

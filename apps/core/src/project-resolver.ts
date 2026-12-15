@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 export interface ProjectInfo {
@@ -47,11 +48,15 @@ export function canonicalizeDiskPath(uriOrPath?: string | null): string | null {
   return clean;
 }
 
+export interface ProjectResolverOptions {
+  geminiDir?: string | undefined;
+}
+
 /**
  * Resolves project labels to absolute local filesystem directories
  * by inspecting Antigravity/Gemini configuration files.
  */
-export class ProjectResolver {
+export class ProjectResolver extends EventEmitter {
   defaultCwd: string;
   geminiDir: string;
   configProjectsDir: string;
@@ -59,18 +64,31 @@ export class ProjectResolver {
   projectMap: Map<string, string>;
   dirLabelsMap: Map<string, Set<string>>;
   manualAliases: Array<{ label: string; diskPath: string }>;
+  private geminiWatcher: fs.FSWatcher | null;
+  private configProjectsWatcher: fs.FSWatcher | null;
+  private watchDebounceTimer: ReturnType<typeof setTimeout> | null;
+  private watchPollTimer: ReturnType<typeof setInterval> | null;
+  private watchStopped: boolean;
 
-  constructor(defaultCwd: string = process.cwd()) {
+  constructor(defaultCwd: string = process.cwd(), options: ProjectResolverOptions = {}) {
+    super();
     this.defaultCwd = this.normalizeDiskPath(path.resolve(defaultCwd)) || path.resolve(defaultCwd);
-    this.geminiDir = path.join(
-      process.env.USERPROFILE || process.env.HOME || os.homedir(),
-      '.gemini'
-    );
+    this.geminiDir = options.geminiDir
+      ? path.resolve(options.geminiDir)
+      : path.join(
+          process.env.USERPROFILE || process.env.HOME || os.homedir(),
+          '.gemini'
+        );
     this.configProjectsDir = path.join(this.geminiDir, 'config', 'projects');
     this.projectsJsonPath = path.join(this.geminiDir, 'projects.json');
     this.projectMap = new Map(); // normalized project label -> canonical directory path
     this.dirLabelsMap = new Map(); // normalized directory key -> Set of label strings
     this.manualAliases = []; // [{ label, diskPath }] preserved across refresh()
+    this.geminiWatcher = null;
+    this.configProjectsWatcher = null;
+    this.watchDebounceTimer = null;
+    this.watchPollTimer = null;
+    this.watchStopped = false;
     this.refresh();
   }
 
@@ -324,5 +342,92 @@ export class ProjectResolver {
     }
 
     return list;
+  }
+
+  private _scheduleRegistryRefresh(): void {
+    if (this.watchStopped) return;
+    if (this.watchDebounceTimer) clearTimeout(this.watchDebounceTimer);
+    this.watchDebounceTimer = setTimeout(() => {
+      this.watchDebounceTimer = null;
+      if (this.watchStopped) return;
+      this.refresh();
+      this.emit('projects_changed', this.listProjects());
+    }, 150);
+  }
+
+  private _attachRegistryWatchers(): void {
+    if (this.watchStopped) return;
+    if (!this.geminiWatcher && fs.existsSync(this.geminiDir)) {
+      try {
+        const w = fs.watch(this.geminiDir, (_evt, filename) => {
+          const base = filename ? path.basename(String(filename)) : null;
+          if (!base || base === 'projects.json') {
+            this._scheduleRegistryRefresh();
+          }
+          if (!base || base === 'config') {
+            this._attachRegistryWatchers();
+          }
+        });
+        w.on('error', () => {
+          try { w.close(); } catch {}
+          if (this.geminiWatcher === w) this.geminiWatcher = null;
+        });
+        this.geminiWatcher = w;
+      } catch {}
+    }
+
+    if (!this.configProjectsWatcher && fs.existsSync(this.configProjectsDir)) {
+      try {
+        const w = fs.watch(this.configProjectsDir, (_evt, filename) => {
+          const base = filename ? path.basename(String(filename)) : null;
+          if (!base || base.endsWith('.json')) {
+            this._scheduleRegistryRefresh();
+          }
+        });
+        w.on('error', () => {
+          try { w.close(); } catch {}
+          if (this.configProjectsWatcher === w) this.configProjectsWatcher = null;
+        });
+        this.configProjectsWatcher = w;
+      } catch {}
+    }
+  }
+
+  startWatching(): void {
+    this.watchStopped = false;
+    this._attachRegistryWatchers();
+    if (!this.watchPollTimer) {
+      this.watchPollTimer = setInterval(() => {
+        if (this.watchStopped) return;
+        const hadConfigWatcher = Boolean(this.configProjectsWatcher);
+        this._attachRegistryWatchers();
+        if (!hadConfigWatcher && this.configProjectsWatcher) {
+          this._scheduleRegistryRefresh();
+        }
+      }, 2000);
+      if (typeof this.watchPollTimer.unref === 'function') {
+        this.watchPollTimer.unref();
+      }
+    }
+  }
+
+  stopWatching(): void {
+    this.watchStopped = true;
+    if (this.watchDebounceTimer) {
+      clearTimeout(this.watchDebounceTimer);
+      this.watchDebounceTimer = null;
+    }
+    if (this.watchPollTimer) {
+      clearInterval(this.watchPollTimer);
+      this.watchPollTimer = null;
+    }
+    if (this.geminiWatcher) {
+      try { this.geminiWatcher.close(); } catch {}
+      this.geminiWatcher = null;
+    }
+    if (this.configProjectsWatcher) {
+      try { this.configProjectsWatcher.close(); } catch {}
+      this.configProjectsWatcher = null;
+    }
   }
 }

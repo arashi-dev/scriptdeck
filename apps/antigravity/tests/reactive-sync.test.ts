@@ -271,3 +271,155 @@ test('ScriptDeckState: syncs exposed ports across SYNC, STATUS, and idle transit
   });
   assert.deepStrictEqual(state.getCachedProjectScripts('PortApp')?.scripts[0]?.ports, []);
 });
+
+test('AntigravityDaemonClient: connects to /api/stream, detects hung handshakes and zombie sockets, and prevents post-destroy timers', async () => {
+  const createdUrls: string[] = [];
+  const sockets: Array<{
+    url: string;
+    readyState: number;
+    sent: string[];
+    closed: boolean;
+    onopen: (() => void) | null;
+    onmessage: ((e: { data: unknown }) => void) | null;
+    onclose: (() => void) | null;
+    onerror: (() => void) | null;
+    send: (d: string) => void;
+    close: () => void;
+  }> = [];
+
+  class MockWebSocket {
+    url: string;
+    readyState = 0;
+    sent: string[] = [];
+    closed = false;
+    onopen: (() => void) | null = null;
+    onmessage: ((e: { data: unknown }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    constructor(url: string) {
+      this.url = url;
+      createdUrls.push(url);
+      sockets.push(this);
+    }
+    send(data: string) {
+      this.sent.push(data);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+
+  let port = 54321;
+  const statuses: string[] = [];
+  const client = new AntigravityDaemonClient({
+    getPort: () => port,
+    setPort: (p) => { port = p; },
+    getCsrfToken: () => 'csrf',
+    WebSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+    handshakeTimeoutMs: 40,
+    heartbeatIntervalMs: 40,
+    heartbeatTimeoutMs: 40,
+    initialReconnectDelayMs: 25,
+    maxReconnectDelayMs: 60,
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({ sidecars: [] })
+    })
+  });
+
+  // 1. Connects to /api/stream and times out hung CONNECTING handshake -> reconnects
+  client.connectWebSocket({
+    onStatusChange: (s) => { statuses.push(s); }
+  });
+  assert.strictEqual(createdUrls[0], 'ws://127.0.0.1:54321/api/stream');
+  await new Promise((r) => setTimeout(r, 95));
+  assert.ok(sockets[0]?.closed, 'hung handshake socket should be closed');
+  assert.ok(sockets.length >= 2, 'should schedule reconnect after hung handshake');
+
+  // 2. Open socket sends ping when idle and drops if pong does not arrive
+  const ws2 = sockets[1]!;
+  ws2.readyState = 1;
+  ws2.onopen?.();
+  assert.strictEqual(client.getStreamStatus(), 'connected');
+  await new Promise((r) => setTimeout(r, 110));
+  assert.ok(ws2.sent.some((m) => m.includes('"type":"ping"')), 'should send heartbeat ping');
+  assert.ok(ws2.closed, 'unresponsive socket should be dropped on missed pong');
+
+  // 3. updateDaemonPort resets backoff and reconnects immediately on new /api/stream URL
+  await new Promise((r) => setTimeout(r, 40));
+  client.updateDaemonPort(55999);
+  assert.strictEqual(createdUrls[createdUrls.length - 1], 'ws://127.0.0.1:55999/api/stream');
+
+  // 4. destroy() during async adoptRunningPortSilently() must not schedule new sockets
+  const countBeforeDestroy = sockets.length;
+  const latest = sockets[sockets.length - 1]!;
+  latest.readyState = 1;
+  latest.onopen?.();
+  latest.onclose?.();
+  client.destroy();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.strictEqual(sockets.length, countBeforeDestroy);
+  assert.ok(statuses.includes('offline'));
+});
+
+test('AntigravityDaemonClient: recovers on HTTP 502/503/504 gateway errors via sidecar discovery', async () => {
+  let port = 54321;
+  let attempts = 0;
+
+  const client = new AntigravityDaemonClient({
+    getPort: () => port,
+    setPort: (p) => { port = p; },
+    getCsrfToken: () => 'csrf',
+    fetchImpl: async (url) => {
+      if (url.includes('GetSidecars')) {
+        return {
+          ok: true,
+          json: async () => ({
+            sidecars: [{ sidecarId: 'scriptdeck', status: 'SIDECAR_STATUS_RUNNING', webPort: 56123 }]
+          })
+        };
+      }
+      attempts++;
+      if (url.startsWith('http://127.0.0.1:54321')) {
+        return { ok: false, status: 502, json: async () => ({ error: 'Bridge upstream error' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ scripts: [{ name: 'dev', status: 'idle' }] }) };
+    }
+  });
+
+  const res = await client.getScripts('my-app');
+  assert.strictEqual(port, 56123);
+  assert.strictEqual(attempts, 2);
+  assert.strictEqual(res.scripts?.[0]?.name, 'dev');
+});
+
+test('ScriptDeckState: tracks streamStatus, recoveryMessage, and marks caches stale on disconnect', () => {
+  const state = new ScriptDeckState();
+  state.setProjectScripts('AppOne', {
+    dir: 'E:\\dev\\AppOne',
+    labels: ['AppOne'],
+    packageManager: { name: 'pnpm' },
+    scripts: [{ name: 'dev', status: 'idle' }]
+  });
+
+  assert.strictEqual(state.isProjectCacheStale('AppOne'), false);
+  state.setStreamState({ status: 'reconnecting', isRecovering: true, message: 'Reconnecting to daemon...' });
+  assert.strictEqual(state.isProjectCacheStale('AppOne'), true);
+  assert.deepStrictEqual(state.getConnectionState(), {
+    status: 'reconnecting',
+    isRecovering: true,
+    message: 'Reconnecting to daemon...'
+  });
+
+  state.setProjectScripts('AppOne', {
+    dir: 'E:\\dev\\AppOne',
+    labels: ['AppOne'],
+    packageManager: { name: 'pnpm' },
+    scripts: [{ name: 'dev', status: 'running' }]
+  });
+  state.setStreamState({ status: 'connected', isRecovering: false, message: null });
+  assert.strictEqual(state.isProjectCacheStale('AppOne'), false);
+  assert.strictEqual(state.getConnectionState().status, 'connected');
+});

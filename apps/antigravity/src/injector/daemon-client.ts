@@ -1,7 +1,9 @@
-import { API_ROUTES, DEFAULT_PORT } from '@scriptdeck/shared';
+import { API_ROUTES, DEFAULT_PORT, getWsStreamUrl } from '@scriptdeck/shared';
 import type { ProjectMetaInput } from './project-matcher.ts';
 import type { ProjectScriptsApiResponse, ScriptEntry } from './state.ts';
 import type { UpdateInfo } from './update-banner.ts';
+
+export type StreamStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline';
 
 export interface FetchResponseLike {
   ok: boolean;
@@ -19,12 +21,18 @@ export interface DaemonClientOptions {
   WebSocketImpl?: typeof WebSocket;
   pollIntervalMs?: number;
   pollMaxAttempts?: number;
+  handshakeTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  initialReconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
 }
 
 export interface ConnectWebSocketHandlers {
   onOpen?: () => void;
   onMessage?: (data: Record<string, unknown>) => void;
   onClose?: () => void;
+  onStatusChange?: (status: StreamStatus) => void;
 }
 
 export interface ApiError extends Error {
@@ -49,6 +57,10 @@ export interface UpdateActionResponse {
   targetVersion?: string;
 }
 
+function isRecoverableGatewayStatus(status?: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
 /**
  * Communicates with the local ScriptDeck HTTP/WebSocket daemon and handles
  * Antigravity LanguageServer sidecar port discovery & wake-up.
@@ -61,11 +73,23 @@ export class AntigravityDaemonClient {
   private readonly WebSocketImpl: typeof WebSocket | null;
   private readonly pollIntervalMs: number;
   private readonly pollMaxAttempts: number;
+  private readonly handshakeTimeoutMs: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly initialReconnectDelayMs: number;
+  private readonly maxReconnectDelayMs: number;
 
   private pendingResolvePromise: Promise<boolean> | null = null;
   private ws: WebSocket | null = null;
-  private reconnectDelay = 1000;
+  private wsGeneration = 0;
+  private wsHandlers: ConnectWebSocketHandlers = {};
+  private hasConnectedEver = false;
+  private streamStatus: StreamStatus = 'offline';
+  private reconnectDelay: number;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatAckTimer: ReturnType<typeof setTimeout> | null = null;
   private isDestroyed = false;
 
   constructor(options: DaemonClientOptions = {}) {
@@ -78,6 +102,12 @@ export class AntigravityDaemonClient {
     this.WebSocketImpl = options.WebSocketImpl || (typeof WebSocket === 'function' ? WebSocket : null);
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
     this.pollMaxAttempts = options.pollMaxAttempts ?? 16;
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 4000;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15000;
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 5000;
+    this.initialReconnectDelayMs = options.initialReconnectDelayMs ?? 1000;
+    this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15000;
+    this.reconnectDelay = this.initialReconnectDelayMs;
   }
 
   getApiBase(): string {
@@ -85,17 +115,75 @@ export class AntigravityDaemonClient {
   }
 
   getWsBase(): string {
-    return `ws://127.0.0.1:${this.getPort()}`;
+    return getWsStreamUrl(this.getPort());
+  }
+
+  getStreamStatus(): StreamStatus {
+    return this.streamStatus;
+  }
+
+  private _setStreamStatus(next: StreamStatus): void {
+    if (this.streamStatus === next) return;
+    this.streamStatus = next;
+    this.wsHandlers.onStatusChange?.(next);
+  }
+
+  private _clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private _clearWsTimers(): void {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+    if (this.heartbeatIdleTimer) {
+      clearTimeout(this.heartbeatIdleTimer);
+      this.heartbeatIdleTimer = null;
+    }
+    if (this.heartbeatAckTimer) {
+      clearTimeout(this.heartbeatAckTimer);
+      this.heartbeatAckTimer = null;
+    }
+  }
+
+  private _closeSocketQuietly(ws: WebSocket | null): void {
+    if (!ws) return;
+    try { ws.onopen = null; } catch {}
+    try { ws.onmessage = null; } catch {}
+    try { ws.onclose = null; } catch {}
+    try { ws.onerror = null; } catch {}
+    try { ws.close(); } catch {}
   }
 
   updateDaemonPort(newPort: number): void {
     const portNum = Number(newPort);
     if (!portNum || portNum === this.getPort()) return;
     this.setPort(portNum);
+    this.reconnectDelay = this.initialReconnectDelayMs;
+    this._clearReconnectTimer();
+
+    const hadSocketOrHandlers = Boolean(
+      this.ws ||
+      this.hasConnectedEver ||
+      this.wsHandlers.onOpen ||
+      this.wsHandlers.onMessage ||
+      this.wsHandlers.onClose ||
+      this.wsHandlers.onStatusChange
+    );
+
     if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {}
+      this.wsGeneration++;
+      this._clearWsTimers();
+      this._closeSocketQuietly(this.ws);
+      this.ws = null;
+    }
+
+    if (!this.isDestroyed && hadSocketOrHandlers && this.WebSocketImpl) {
+      this.connectWebSocket();
     }
   }
 
@@ -225,8 +313,17 @@ export class AntigravityDaemonClient {
       }
       return await res.json() as T;
     } catch (err) {
-      if (recoverDaemon && !(err as ApiError)?.status) {
-        const recovered = await this.resolveOrStartDaemon(onStarting);
+      const status = (err as ApiError)?.status;
+      const shouldRecover = !status || isRecoverableGatewayStatus(status);
+      if (shouldRecover) {
+        const prevPort = this.getPort();
+        let recovered = false;
+        if (recoverDaemon) {
+          recovered = await this.resolveOrStartDaemon(onStarting);
+        } else {
+          const adopted = await this.adoptRunningPortSilently().catch(() => false);
+          recovered = adopted && this.getPort() !== prevPort;
+        }
         if (recovered) {
           const retryRes = await perform();
           if (!retryRes.ok) {
@@ -328,65 +425,182 @@ export class AntigravityDaemonClient {
     });
   }
 
-  connectWebSocket({ onOpen, onMessage, onClose }: ConnectWebSocketHandlers = {}): WebSocket | null {
+  private _sendHeartbeatPing(gen: number, ws: WebSocket): void {
+    if (this.isDestroyed || gen !== this.wsGeneration || this.ws !== ws || ws.readyState !== 1) return;
+    if (this.heartbeatAckTimer) return;
+
+    try {
+      ws.send(JSON.stringify({ type: 'ping' }));
+    } catch {
+      this._forceDropSocket(gen, ws);
+      return;
+    }
+
+    if (this.heartbeatTimeoutMs > 0) {
+      this.heartbeatAckTimer = setTimeout(() => {
+        this.heartbeatAckTimer = null;
+        if (this.isDestroyed || gen !== this.wsGeneration || this.ws !== ws) return;
+        this._forceDropSocket(gen, ws);
+      }, this.heartbeatTimeoutMs);
+    }
+  }
+
+  private _resetHeartbeatIdleTimer(gen: number, ws: WebSocket): void {
+    if (this.heartbeatIdleTimer) {
+      clearTimeout(this.heartbeatIdleTimer);
+      this.heartbeatIdleTimer = null;
+    }
+    if (this.heartbeatAckTimer) {
+      clearTimeout(this.heartbeatAckTimer);
+      this.heartbeatAckTimer = null;
+    }
+    if (this.heartbeatIntervalMs <= 0 || this.isDestroyed || gen !== this.wsGeneration) return;
+    this.heartbeatIdleTimer = setTimeout(() => {
+      this.heartbeatIdleTimer = null;
+      this._sendHeartbeatPing(gen, ws);
+    }, this.heartbeatIntervalMs);
+  }
+
+  private _scheduleReconnect(gen: number): void {
+    if (this.isDestroyed || gen !== this.wsGeneration) return;
+    this._clearReconnectTimer();
+    const delay = this.reconnectDelay;
+    this.reconnectDelay = Math.min(Math.round(this.reconnectDelay * 1.6), this.maxReconnectDelayMs);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.isDestroyed || gen !== this.wsGeneration) return;
+      this.connectWebSocket();
+    }, delay);
+  }
+
+  private _forceDropSocket(gen: number, ws: WebSocket): void {
+    if (gen !== this.wsGeneration) return;
+    this._clearWsTimers();
+    this._closeSocketQuietly(ws);
+    if (this.ws === ws) this.ws = null;
+    this.wsHandlers.onClose?.();
+    if (this.isDestroyed) {
+      this._setStreamStatus('offline');
+      return;
+    }
+    this._setStreamStatus('reconnecting');
+    void (async () => {
+      await this.adoptRunningPortSilently().catch(() => false);
+      if (this.isDestroyed || gen !== this.wsGeneration) return;
+      this._scheduleReconnect(gen);
+    })();
+  }
+
+  connectWebSocket(handlers: ConnectWebSocketHandlers = {}): WebSocket | null {
+    if (handlers.onOpen || handlers.onMessage || handlers.onClose || handlers.onStatusChange) {
+      this.wsHandlers = { ...this.wsHandlers, ...handlers };
+    }
     if (!this.WebSocketImpl || this.isDestroyed) return null;
     if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return this.ws;
 
-    const ws = new this.WebSocketImpl(this.getWsBase());
+    this._clearReconnectTimer();
+    this._clearWsTimers();
+
+    const gen = ++this.wsGeneration;
+    this._setStreamStatus(this.hasConnectedEver ? 'reconnecting' : 'connecting');
+
+    let ws: WebSocket;
+    try {
+      ws = new this.WebSocketImpl(this.getWsBase());
+    } catch {
+      this.ws = null;
+      this._setStreamStatus('reconnecting');
+      this._scheduleReconnect(gen);
+      return null;
+    }
+
     this.ws = ws;
     if (typeof window !== 'undefined') {
       window.__AGY_SCRIPTS_WS__ = ws;
     }
 
+    if (this.handshakeTimeoutMs > 0) {
+      this.handshakeTimer = setTimeout(() => {
+        this.handshakeTimer = null;
+        if (this.isDestroyed || gen !== this.wsGeneration || this.ws !== ws) return;
+        if (ws.readyState === 0) {
+          this._forceDropSocket(gen, ws);
+        }
+      }, this.handshakeTimeoutMs);
+    }
+
     ws.onopen = () => {
-      this.reconnectDelay = 1000;
-      onOpen?.();
+      if (this.isDestroyed || gen !== this.wsGeneration || this.ws !== ws) return;
+      if (this.handshakeTimer) {
+        clearTimeout(this.handshakeTimer);
+        this.handshakeTimer = null;
+      }
+      this.hasConnectedEver = true;
+      this.reconnectDelay = this.initialReconnectDelayMs;
+      this._setStreamStatus('connected');
+      this._resetHeartbeatIdleTimer(gen, ws);
+      this.wsHandlers.onOpen?.();
     };
 
     ws.onmessage = (event) => {
+      if (this.isDestroyed || gen !== this.wsGeneration || this.ws !== ws) return;
+      this._resetHeartbeatIdleTimer(gen, ws);
       try {
         if (typeof event.data !== 'string') return;
         const data = JSON.parse(event.data) as Record<string, unknown>;
-        onMessage?.(data);
+        if (data.type === 'pong') return;
+        this.wsHandlers.onMessage?.(data);
       } catch {}
     };
 
     ws.onclose = () => {
-      onClose?.();
-      if (this.isDestroyed) return;
+      if (gen !== this.wsGeneration) return;
+      this._clearWsTimers();
+      if (this.ws === ws) this.ws = null;
+      this.wsHandlers.onClose?.();
+      if (this.isDestroyed) {
+        this._setStreamStatus('offline');
+        return;
+      }
+      this._setStreamStatus('reconnecting');
 
       void (async () => {
         await this.adoptRunningPortSilently().catch(() => false);
-        const delay = this.reconnectDelay;
-        this.reconnectDelay = Math.min(this.reconnectDelay * 1.6, 15000);
-        this.reconnectTimer = setTimeout(() => {
-          this.connectWebSocket({
-            ...(onOpen ? { onOpen } : {}),
-            ...(onMessage ? { onMessage } : {}),
-            ...(onClose ? { onClose } : {})
-          });
-        }, delay);
+        if (this.isDestroyed || gen !== this.wsGeneration) return;
+        this._scheduleReconnect(gen);
       })();
     };
 
     ws.onerror = () => {
-      // Triggers onclose
+      // Triggers onclose in standard WebSocket implementations
     };
 
     return ws;
   }
 
+  forceReconnectOrProbe(): void {
+    if (this.isDestroyed || !this.WebSocketImpl) return;
+    const ws = this.ws;
+    if (!ws || ws.readyState === 2 || ws.readyState === 3) {
+      this._clearReconnectTimer();
+      this.reconnectDelay = this.initialReconnectDelayMs;
+      this.connectWebSocket();
+      return;
+    }
+    if (ws.readyState === 1) {
+      this._sendHeartbeatPing(this.wsGeneration, ws);
+    }
+  }
+
   destroy(): void {
     this.isDestroyed = true;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.wsGeneration++;
+    this._clearReconnectTimer();
+    this._clearWsTimers();
     if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {}
+      this._closeSocketQuietly(this.ws);
       this.ws = null;
     }
+    this._setStreamStatus('offline');
   }
 }

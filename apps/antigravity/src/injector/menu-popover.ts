@@ -7,7 +7,7 @@ import {
 } from '@scriptdeck/shared';
 import { loadFavorites, toggleFavorite, sortScriptsWithFavorites, type StorageLike } from './favorites.ts';
 import { renderUpdateBannerHtml, syncUpdateBannerElement, type UpdateBannerState } from './update-banner.ts';
-import type { ScriptEntry } from './state.ts';
+import type { ConnectionBannerState, ScriptEntry } from './state.ts';
 
 export interface PopoverPlacement {
   isFlipped: boolean;
@@ -32,12 +32,12 @@ export interface PopoverOptions {
   onStopAll?: (project: string | null) => void;
   onSendInput?: (name: string, input: string, project: string | null) => void;
   onOpenLogs?: (name: string, project: string | null) => void;
-  onRefresh?: () => void;
   onToggleFavorite?: (name: string, project: string | null, evt?: Event) => void;
   onSearchChange?: (query: string) => void;
   onSelectionChange?: (index: number) => void;
   onUpdateAction?: (action: string) => void;
   updateBannerState?: UpdateBannerState | null;
+  connectionState?: ConnectionBannerState | null;
   globalActiveCount?: number | null;
   onClose?: () => void;
   storage?: StorageLike | null;
@@ -295,20 +295,46 @@ function buildRowInnerHtml(
   `;
 }
 
+export function renderConnectionBannerHtml(connectionState: ConnectionBannerState | null | undefined): string {
+  if (!connectionState) return '';
+  const shouldShow =
+    connectionState.isRecovering ||
+    connectionState.status === 'reconnecting' ||
+    connectionState.status === 'offline';
+  if (!shouldShow) return '';
+  const text = connectionState.message || (
+    connectionState.isRecovering ? 'Starting plugin daemon...' : 'Reconnecting to daemon...'
+  );
+  return `
+    <div class="agy-connection-banner" role="status" aria-live="polite">
+      <span class="agy-connection-spinner" aria-hidden="true"></span>
+      <span class="agy-connection-text">${escapeHtml(text)}</span>
+    </div>
+  `;
+}
+
+function syncConnectionBannerElement(slotEl: HTMLElement | null, connectionState: ConnectionBannerState | null | undefined): void {
+  if (!slotEl) return;
+  const html = renderConnectionBannerHtml(connectionState);
+  if (slotEl.__connectionHtml__ !== html) {
+    slotEl.__connectionHtml__ = html;
+    slotEl.innerHTML = html;
+    slotEl.style.display = html ? 'block' : 'none';
+  }
+}
+
 export function renderPopoverStateMessage(
   popoverEl: HTMLElement | null,
   {
     project,
     message,
     isError = false,
-    isLoading = false,
-    onRefresh = null
+    isLoading = false
   }: {
     project?: string | null;
     message: string;
     isError?: boolean;
     isLoading?: boolean;
-    onRefresh?: (() => void) | null;
   }
 ): void {
   if (!popoverEl) return;
@@ -320,21 +346,15 @@ export function renderPopoverStateMessage(
         ${TERMINAL_ICON_HEADER_SVG}
         <span class="project-title" title="${escapeHtml(projTitle)}">${escapeHtml(projTitle)}</span>
       </div>
-      <div class="agy-popover-header-actions">
-        <button class="agy-btn-action" id="agy-btn-popover-refresh" title="Refresh scripts">↻</button>
-      </div>
+      <div class="agy-popover-header-actions"></div>
     </div>
     <div class="agy-script-list">
       <div style="padding: 22px; text-align: center; color: ${isError ? '#f87171' : 'var(--agy-text-muted, #94a3b8)'}; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 10px;">
         ${isLoading ? '<div style="width: 20px; height: 20px; border: 2px solid var(--agy-border, #334155); border-top-color: var(--agy-info-pill-color, #60a5fa); border-radius: 50%; animation: agy-spin 0.8s linear infinite;"></div>' : ''}
         <span>${escapeHtml(message)}</span>
-        ${isError ? '<div><button class="agy-btn-action" id="agy-btn-popover-retry">Retry</button></div>' : ''}
       </div>
     </div>
   `;
-
-  popoverEl.querySelector('#agy-btn-popover-refresh')?.addEventListener('click', () => onRefresh?.());
-  popoverEl.querySelector('#agy-btn-popover-retry')?.addEventListener('click', () => onRefresh?.());
 }
 
 /**
@@ -355,9 +375,9 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
     onReset,
     onStopAll,
     onOpenLogs,
-    onRefresh,
     onToggleFavorite,
     updateBannerState = null,
+    connectionState = null,
     globalActiveCount = null,
     storage = null
   } = options;
@@ -406,6 +426,7 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
     const bannerHtml = updateBannerState
       ? renderUpdateBannerHtml({ ...updateBannerState, activeCount: effectiveActiveCount })
       : '';
+    const connectionHtml = renderConnectionBannerHtml(connectionState);
     const disabledBannerHtml = projectEnabled === false
       ? '<div class="agy-project-disabled-banner">ScriptDeck disabled for AI in .scriptdeck.yaml (manual UI runs allowed)</div>'
       : '';
@@ -420,10 +441,10 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
         </div>
         <div class="agy-popover-header-actions">
           ${activeCount > 0 ? `<button class="agy-btn-action stop-all-btn" id="agy-btn-popover-stop-all" title="Stop all running scripts">Stop All (${activeCount})</button>` : ''}
-          <button class="agy-btn-action" id="agy-btn-popover-refresh" title="Refresh scripts">↻</button>
         </div>
       </div>
       ${bannerHtml}
+      ${connectionHtml}
       ${disabledBannerHtml}
       <div class="agy-script-list">${itemsHtml}</div>
     `;
@@ -431,7 +452,6 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
     const newListEl = popoverEl.querySelector?.('.agy-script-list') as HTMLElement | null;
     if (newListEl) newListEl.scrollTop = prevScroll;
 
-    popoverEl.querySelector?.('#agy-btn-popover-refresh')?.addEventListener('click', () => onRefresh?.());
     popoverEl.querySelector?.('#agy-btn-popover-stop-all')?.addEventListener('click', () => onStopAll?.(project));
 
     popoverEl.querySelectorAll?.('[data-action]').forEach((btn) => {
@@ -478,10 +498,10 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
         </div>
         <div class="agy-popover-header-actions">
           <button class="agy-btn-action stop-all-btn" id="agy-btn-popover-stop-all" style="display:none;" title="Stop all running scripts">Stop All</button>
-          <button class="agy-btn-action" id="agy-btn-popover-refresh" title="Refresh scripts">↻</button>
         </div>
       </div>
       <div class="agy-update-slot" id="agy-popover-update-slot"></div>
+      <div class="agy-connection-slot" id="agy-popover-connection-slot"></div>
       <div class="agy-project-disabled-banner" id="agy-popover-disabled-banner" style="display:none;">ScriptDeck disabled for AI in .scriptdeck.yaml (manual UI runs allowed)</div>
       <div class="agy-search-wrap">
         <input class="agy-search-input" type="text" placeholder="Filter scripts... (↑↓ Enter Esc)" aria-label="Filter scripts" />
@@ -510,11 +530,6 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
         return;
       }
 
-      if (target?.closest?.('#agy-btn-popover-refresh')) {
-        e.stopPropagation();
-        ctx.onRefresh?.();
-        return;
-      }
       if (target?.closest?.('#agy-btn-popover-stop-all')) {
         e.stopPropagation();
         ctx.onStopAll?.(ctx.project ?? null);
@@ -666,6 +681,7 @@ export function renderPopover(popoverEl: HTMLElement, options: PopoverOptions = 
     ...updateBannerState,
     activeCount: effectiveActiveCount
   });
+  syncConnectionBannerElement(popoverEl.querySelector<HTMLElement>('#agy-popover-connection-slot'), connectionState);
 
   const searchInput = popoverEl.querySelector<HTMLInputElement>('.agy-search-input');
   if (searchInput) {

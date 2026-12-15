@@ -1,6 +1,8 @@
 import { test } from 'bun:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
+import net from 'node:net';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -9,6 +11,7 @@ import { PackageWatcher } from '../src/package-watcher.ts';
 import { ProcessManager } from '../src/process-manager.ts';
 import { NotificationService } from '../src/notification-service.ts';
 import { ScriptRunnerServer } from '../src/server.ts';
+import { ProjectResolver } from '../src/project-resolver.ts';
 import { FavoritesStore } from '../src/favorites-store.ts';
 
 function rawToStr(data: RawData): string {
@@ -54,11 +57,11 @@ test('ScriptRunnerServer: exposes REST API for scripts and logs', async () => {
     packageWatcher: pkgWatcher,
     processManager: procMgr,
     notificationService: notif,
-    port: 56789
+    port: 0
   });
 
   const port = await server.start();
-  assert.ok(port >= 56789);
+  assert.ok(port > 0);
 
   try {
     // 1. GET /api/scripts
@@ -352,15 +355,17 @@ test('ScriptRunnerServer: broadcasts needs_interaction status over WebSocket and
   const procMgr = new ProcessManager(tmpDir);
   const notif = new NotificationService();
 
+  const resolver = new ProjectResolver(tmpDir, { geminiDir: path.join(tmpDir, '.gemini') });
   const server = new ScriptRunnerServer({
     packageWatcher: pkgWatcher,
     processManager: procMgr,
     notificationService: notif,
-    port: 57890
+    projectResolver: resolver,
+    port: 0
   });
 
   const port = await server.start();
-  assert.ok(port >= 57890);
+  assert.ok(port > 0);
 
   const wsMessages: Array<{
     type?: string;
@@ -842,7 +847,7 @@ setInterval(() => {}, 1000);
     packageWatcher: pkgWatcher,
     processManager: procMgr,
     notificationService: notif,
-    port: 56810
+    port: 0
   });
 
   const port = await server.start();
@@ -920,5 +925,157 @@ setInterval(() => {}, 1000);
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {}
+  }
+});
+
+test('ScriptRunnerServer: answers app ping with pong and terminates unresponsive WS clients', async () => {
+  const pkgWatcher = new PackageWatcher(process.cwd());
+  const procMgr = new ProcessManager(process.cwd());
+  const notif = new NotificationService();
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    port: 0,
+    wsHeartbeatIntervalMs: 50
+  });
+
+  const port = await server.start();
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/stream`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+
+    const pongPromise = new Promise<{ type?: string; ts?: number }>((resolve) => {
+      ws.on('message', (raw) => {
+        try {
+          const parsed = JSON.parse(rawToStr(raw)) as { type?: string; ts?: number };
+          if (parsed.type === 'pong') resolve(parsed);
+        } catch {}
+      });
+    });
+
+    ws.send(JSON.stringify({ type: 'ping' }));
+    const pong = await pongPromise;
+    assert.strictEqual(pong.type, 'pong');
+    assert.ok(typeof pong.ts === 'number');
+
+    // Connect a raw TCP WebSocket client that ignores server ping frames
+    const rawKey = crypto.randomBytes(16).toString('base64');
+    const silentSocket = net.connect(port, '127.0.0.1');
+    await new Promise<void>((resolve, reject) => {
+      silentSocket.once('connect', () => {
+        silentSocket.write(
+          `GET /api/stream HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${port}\r\n` +
+          `Upgrade: websocket\r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${rawKey}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n\r\n`
+        );
+      });
+      silentSocket.once('data', () => resolve());
+      silentSocket.once('error', reject);
+    });
+
+    const closedPromise = new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 1500);
+      silentSocket.once('close', () => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+
+    const wasTerminated = await closedPromise;
+    assert.strictEqual(wasTerminated, true);
+    assert.strictEqual(ws.readyState, WebSocket.OPEN);
+    silentSocket.destroy();
+    ws.close();
+  } finally {
+    pkgWatcher.stopWatching();
+    await server.stop();
+  }
+});
+
+test('ScriptRunnerServer: broadcasts projects_changed and watches newly added project manifests', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-srv-proj-reg-'));
+  const geminiDir = path.join(tmpRoot, '.gemini');
+  const mainDir = path.join(tmpRoot, 'MainApp');
+  const newProjDir = path.join(tmpRoot, 'LateApp');
+  fs.mkdirSync(path.join(geminiDir, 'config', 'projects'), { recursive: true });
+  fs.mkdirSync(mainDir, { recursive: true });
+  fs.mkdirSync(newProjDir, { recursive: true });
+  fs.writeFileSync(path.join(mainDir, 'package.json'), JSON.stringify({ name: 'main-app', scripts: {} }));
+  fs.writeFileSync(path.join(newProjDir, 'package.json'), JSON.stringify({ name: 'late-app', scripts: { dev: 'vite' } }));
+
+  const resolver = new ProjectResolver(mainDir, { geminiDir });
+  const pkgWatcher = new PackageWatcher(mainDir);
+  const procMgr = new ProcessManager(mainDir);
+  const notif = new NotificationService();
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    projectResolver: resolver,
+    port: 0
+  });
+
+  const port = await server.start();
+  resolver.startWatching();
+
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/stream`);
+    const msgs: Array<{ type?: string; projects?: Array<{ dir: string }>; dir?: string }> = [];
+    ws.on('message', (raw) => {
+      try {
+        msgs.push(JSON.parse(rawToStr(raw)) as (typeof msgs)[number]);
+      } catch {}
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    fs.writeFileSync(
+      path.join(geminiDir, 'projects.json'),
+      JSON.stringify({ projects: { [newProjDir]: 'Late Display' } })
+    );
+
+    const expectedNewDir = resolver.normalizeDiskPath(newProjDir) || newProjDir;
+    for (let i = 0; i < 40; i++) {
+      if (msgs.some((m) => m.type === 'projects_changed' && m.projects?.some((p) => p.dir === expectedNewDir))) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(
+      msgs.some((m) => m.type === 'projects_changed' && m.projects?.some((p) => p.dir === expectedNewDir)),
+      'Expected projects_changed broadcast with new project'
+    );
+
+    // Newly watched project should also emit scripts_changed on package.json edit
+    fs.writeFileSync(
+      path.join(newProjDir, 'package.json'),
+      JSON.stringify({ name: 'late-app', scripts: { dev: 'vite', build: 'tsc' } })
+    );
+    for (let i = 0; i < 40; i++) {
+      if (msgs.some((m) => m.type === 'scripts_changed' && m.dir === expectedNewDir)) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(
+      msgs.some((m) => m.type === 'scripts_changed' && m.dir === expectedNewDir),
+      'Expected scripts_changed for newly registered project'
+    );
+
+    ws.close();
+  } finally {
+    pkgWatcher.stopWatching();
+    await server.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

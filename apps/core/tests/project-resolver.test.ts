@@ -203,3 +203,41 @@ test('ProjectResolver.resolveProjectMeta: returns canonical dir and all alias la
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('ProjectResolver: watches Gemini project registry files and emits projects_changed', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-reg-watch-'));
+  const geminiDir = path.join(tmpRoot, '.gemini');
+  const cfgProjectsDir = path.join(geminiDir, 'config', 'projects');
+  const workspaceDir = path.join(tmpRoot, 'WorkspaceHost');
+  const newRepoDir = path.join(tmpRoot, 'NewlyAddedRepo');
+  fs.mkdirSync(cfgProjectsDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.mkdirSync(newRepoDir, { recursive: true });
+  fs.writeFileSync(path.join(newRepoDir, 'package.json'), JSON.stringify({ name: 'new-repo', scripts: { dev: 'vite' } }));
+
+  const resolver = new ProjectResolver(workspaceDir, { geminiDir });
+  try {
+    resolver.startWatching();
+    await new Promise((r) => setTimeout(r, 100));
+
+    const changedPromise = new Promise<Array<{ dir: string; labels: string[] }>>((resolve) => {
+      resolver.once('projects_changed', (projects) => {
+        resolve(projects as Array<{ dir: string; labels: string[] }>);
+      });
+    });
+
+    fs.writeFileSync(
+      path.join(geminiDir, 'projects.json'),
+      JSON.stringify({ projects: { [newRepoDir]: 'New Repo Label' } })
+    );
+
+    const updated = await changedPromise;
+    const expectedDir = resolver.normalizeDiskPath(newRepoDir) || newRepoDir;
+    const match = updated.find((p) => p.dir === expectedDir);
+    assert.ok(match);
+    assert.ok(match.labels.includes('New Repo Label'));
+  } finally {
+    resolver.stopWatching();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

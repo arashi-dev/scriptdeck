@@ -6,11 +6,18 @@ export interface SidecarBridgeServerOptions {
   port?: number | undefined;
   getTargetPort: () => number | null | undefined | Promise<number | null | undefined>;
   ensureTarget?: (() => Promise<number | null | undefined>) | null | undefined;
+  upstreamConnectTimeoutMs?: number | undefined;
 }
 
 interface PendingMessage {
   data: RawData;
   isBinary: boolean;
+}
+
+function rawDataToStringSafe(data: RawData): string {
+  if (Buffer.isBuffer(data)) return data.toString('utf8');
+  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
+  return Buffer.from(data).toString('utf8');
 }
 
 /**
@@ -22,26 +29,49 @@ export class SidecarBridgeServer {
   desiredPort: number;
   getTargetPort: () => number | null | undefined | Promise<number | null | undefined>;
   ensureTarget: (() => Promise<number | null | undefined>) | null;
+  upstreamConnectTimeoutMs: number;
   actualPort: number | null;
   httpServer: http.Server | null;
   wss: WebSocketServer | null;
+  private _pendingEnsure: Promise<number | null | undefined> | null;
 
-  constructor({ port = 0, getTargetPort, ensureTarget = null }: SidecarBridgeServerOptions) {
+  constructor({
+    port = 0,
+    getTargetPort,
+    ensureTarget = null,
+    upstreamConnectTimeoutMs = 3000
+  }: SidecarBridgeServerOptions) {
     this.desiredPort = port;
     this.getTargetPort = getTargetPort;
     this.ensureTarget = ensureTarget;
+    this.upstreamConnectTimeoutMs = upstreamConnectTimeoutMs;
     this.actualPort = null;
     this.httpServer = null;
     this.wss = null;
+    this._pendingEnsure = null;
+  }
+
+  private async _recoverTargetPort(): Promise<number | null> {
+    if (typeof this.ensureTarget !== 'function') return null;
+    if (!this._pendingEnsure) {
+      this._pendingEnsure = (async () => {
+        try {
+          return await this.ensureTarget!();
+        } finally {
+          this._pendingEnsure = null;
+        }
+      })();
+    }
+    const port = await this._pendingEnsure;
+    const numeric = Number(port);
+    return Number.isInteger(numeric) && numeric > 0 ? numeric : null;
   }
 
   async _resolveTargetPort(): Promise<number> {
     const port = await this.getTargetPort();
     if (port && Number(port) > 0) return Number(port);
-    if (typeof this.ensureTarget === 'function') {
-      const ensured = await this.ensureTarget();
-      if (ensured && Number(ensured) > 0) return Number(ensured);
-    }
+    const ensured = await this._recoverTargetPort();
+    if (ensured) return ensured;
     throw new Error('Singleton daemon port unavailable');
   }
 
@@ -49,9 +79,37 @@ export class SidecarBridgeServer {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     targetPort: number,
-    retried = false
+    retried = false,
+    bufferedBody: Buffer | null = null
   ): void {
+    const isIdempotent = req.method === 'GET' || req.method === 'HEAD';
+    if (!isIdempotent && bufferedBody === null) {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      const onData = (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes <= 2 * 1024 * 1024) {
+          chunks.push(buf);
+        }
+      };
+      req.on('data', onData);
+      req.once('end', () => {
+        req.off('data', onData);
+        this._proxyHttpRequest(req, res, targetPort, retried, Buffer.concat(chunks));
+      });
+      req.once('error', (err) => {
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Bridge request error: ${err.message}` }));
+        }
+      });
+      return;
+    }
+
     const headers: http.OutgoingHttpHeaders = { ...req.headers, host: `127.0.0.1:${targetPort}` };
+    let tcpConnected = false;
+
     const proxyReq = http.request(
       {
         hostname: '127.0.0.1',
@@ -66,13 +124,24 @@ export class SidecarBridgeServer {
       }
     );
 
+    proxyReq.on('socket', (socket) => {
+      if (!socket.connecting) {
+        tcpConnected = true;
+      } else {
+        socket.once('connect', () => {
+          tcpConnected = true;
+        });
+      }
+    });
+
     proxyReq.on('error', (err) => {
       void (async () => {
-        if (!retried && (req.method === 'GET' || req.method === 'HEAD') && typeof this.ensureTarget === 'function') {
+        const canRetryNonGet = !tcpConnected && bufferedBody !== null;
+        if (!retried && (isIdempotent || canRetryNonGet) && typeof this.ensureTarget === 'function') {
           try {
-            const recoveredPort = await this.ensureTarget();
-            if (recoveredPort && recoveredPort !== targetPort) {
-              this._proxyHttpRequest(req, res, recoveredPort, true);
+            const recoveredPort = await this._recoverTargetPort();
+            if (recoveredPort) {
+              this._proxyHttpRequest(req, res, recoveredPort, true, bufferedBody);
               return;
             }
           } catch {}
@@ -86,7 +155,11 @@ export class SidecarBridgeServer {
       })();
     });
 
-    req.pipe(proxyReq);
+    if (bufferedBody !== null) {
+      proxyReq.end(bufferedBody);
+    } else {
+      req.pipe(proxyReq);
+    }
   }
 
   start(): Promise<number> {
@@ -107,9 +180,74 @@ export class SidecarBridgeServer {
       this.wss = new WebSocketServer({ server, path: '/api/stream' });
       this.wss.on('connection', (downstreamWs) => {
         let upstreamWs: WebSocket | null = null;
+        let downstreamClosed = false;
+        let upstreamConnectTimer: ReturnType<typeof setTimeout> | null = null;
+        let pendingPingFallbackTimer: ReturnType<typeof setTimeout> | null = null;
         const pendingMessages: PendingMessage[] = [];
 
+        const clearTimers = () => {
+          if (upstreamConnectTimer) {
+            clearTimeout(upstreamConnectTimer);
+            upstreamConnectTimer = null;
+          }
+          if (pendingPingFallbackTimer) {
+            clearTimeout(pendingPingFallbackTimer);
+            pendingPingFallbackTimer = null;
+          }
+        };
+
+        const closeUpstream = () => {
+          clearTimers();
+          if (!upstreamWs) return;
+          const sock = upstreamWs;
+          upstreamWs = null;
+          try { sock.removeAllListeners(); } catch {}
+          try {
+            if (sock.readyState === WebSocket.CONNECTING) {
+              sock.terminate();
+            } else {
+              sock.close();
+            }
+          } catch {
+            try { sock.terminate(); } catch {}
+          }
+        };
+
+        const closeDownstream = () => {
+          downstreamClosed = true;
+          clearTimers();
+          try { downstreamWs.close(); } catch {}
+        };
+
+        const schedulePingFallback = (ws: WebSocket) => {
+          if (pendingPingFallbackTimer) clearTimeout(pendingPingFallbackTimer);
+          pendingPingFallbackTimer = setTimeout(() => {
+            pendingPingFallbackTimer = null;
+            if (downstreamClosed || upstreamWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+            let gotPong = false;
+            const onPong = () => {
+              gotPong = true;
+            };
+            ws.once('pong', onPong);
+            try { ws.ping(); } catch {}
+            setTimeout(() => {
+              ws.off('pong', onPong);
+              if (gotPong && !downstreamClosed && downstreamWs.readyState === WebSocket.OPEN) {
+                downstreamWs.send(JSON.stringify({ type: 'pong', bridged: true, ts: Date.now() }));
+              }
+            }, 250);
+          }, 250);
+        };
+
         downstreamWs.on('message', (data, isBinary) => {
+          if (!isBinary) {
+            try {
+              const parsed = JSON.parse(rawDataToStringSafe(data)) as { type?: string; action?: string };
+              if ((parsed.type === 'ping' || parsed.action === 'ping') && upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
+                schedulePingFallback(upstreamWs);
+              }
+            } catch {}
+          }
           if (upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
             upstreamWs.send(data, { binary: isBinary });
           } else {
@@ -118,47 +256,115 @@ export class SidecarBridgeServer {
         });
 
         downstreamWs.on('close', () => {
-          if (upstreamWs) {
-            try { upstreamWs.close(); } catch {}
-          }
+          downstreamClosed = true;
+          closeUpstream();
         });
 
         downstreamWs.on('error', () => {
-          if (upstreamWs) {
-            try { upstreamWs.close(); } catch {}
-          }
+          downstreamClosed = true;
+          closeUpstream();
         });
+
+        const connectUpstream = (targetPort: number, allowRecovery: boolean) => {
+          if (downstreamClosed) return;
+          const ws = new WebSocket(`ws://127.0.0.1:${targetPort}/api/stream`);
+          upstreamWs = ws;
+          let opened = false;
+          let handledFailure = false;
+
+          upstreamConnectTimer = setTimeout(() => {
+            if (!opened && upstreamWs === ws && ws.readyState === WebSocket.CONNECTING) {
+              try { ws.terminate(); } catch {}
+            }
+          }, this.upstreamConnectTimeoutMs);
+
+          const handlePreOpenFailure = () => {
+            if (handledFailure) return;
+            handledFailure = true;
+            if (upstreamConnectTimer) {
+              clearTimeout(upstreamConnectTimer);
+              upstreamConnectTimer = null;
+            }
+            if (upstreamWs === ws) upstreamWs = null;
+            try { ws.removeAllListeners(); } catch {}
+            try { ws.terminate(); } catch {}
+
+            if (allowRecovery && !downstreamClosed && typeof this.ensureTarget === 'function') {
+              void (async () => {
+                try {
+                  const recovered = await this._recoverTargetPort();
+                  if (recovered && !downstreamClosed) {
+                    connectUpstream(recovered, false);
+                    return;
+                  }
+                } catch {}
+                closeDownstream();
+              })();
+              return;
+            }
+            closeDownstream();
+          };
+
+          ws.on('open', () => {
+            if (downstreamClosed) {
+              closeUpstream();
+              return;
+            }
+            opened = true;
+            if (upstreamConnectTimer) {
+              clearTimeout(upstreamConnectTimer);
+              upstreamConnectTimer = null;
+            }
+            while (pendingMessages.length > 0 && ws.readyState === WebSocket.OPEN) {
+              const item = pendingMessages.shift();
+              if (item) {
+                ws.send(item.data, { binary: item.isBinary });
+              }
+            }
+          });
+
+          ws.on('message', (data, isBinary) => {
+            if (!isBinary && pendingPingFallbackTimer) {
+              try {
+                const parsed = JSON.parse(rawDataToStringSafe(data)) as { type?: string };
+                if (parsed.type === 'pong') {
+                  clearTimeout(pendingPingFallbackTimer);
+                  pendingPingFallbackTimer = null;
+                }
+              } catch {}
+            }
+            if (downstreamWs.readyState === WebSocket.OPEN) {
+              downstreamWs.send(data, { binary: isBinary });
+            }
+          });
+
+          ws.on('close', () => {
+            if (!opened) {
+              handlePreOpenFailure();
+              return;
+            }
+            clearTimers();
+            if (upstreamWs === ws) upstreamWs = null;
+            closeDownstream();
+          });
+
+          ws.on('error', () => {
+            if (!opened) {
+              handlePreOpenFailure();
+              return;
+            }
+            clearTimers();
+            if (upstreamWs === ws) upstreamWs = null;
+            closeDownstream();
+          });
+        };
 
         void (async () => {
           try {
             const targetPort = await this._resolveTargetPort();
-            const ws = new WebSocket(`ws://127.0.0.1:${targetPort}/api/stream`);
-            upstreamWs = ws;
-
-            ws.on('open', () => {
-              while (pendingMessages.length > 0 && ws.readyState === WebSocket.OPEN) {
-                const item = pendingMessages.shift();
-                if (item) {
-                  ws.send(item.data, { binary: item.isBinary });
-                }
-              }
-            });
-
-            ws.on('message', (data, isBinary) => {
-              if (downstreamWs.readyState === WebSocket.OPEN) {
-                downstreamWs.send(data, { binary: isBinary });
-              }
-            });
-
-            ws.on('close', () => {
-              try { downstreamWs.close(); } catch {}
-            });
-
-            ws.on('error', () => {
-              try { downstreamWs.close(); } catch {}
-            });
+            connectUpstream(targetPort, true);
           } catch {
-            try { downstreamWs.close(); } catch {}
+            closeDownstream();
           }
         })();
       });
@@ -172,12 +378,17 @@ export class SidecarBridgeServer {
           }
         };
         server.once('error', onError);
-        server.listen(portToTry, '127.0.0.1', () => {
+        try {
+          server.listen(portToTry, '127.0.0.1', () => {
+            server.off('error', onError);
+            const addr = server.address() as AddressInfo | null;
+            this.actualPort = addr ? addr.port : portToTry;
+            resolve(this.actualPort);
+          });
+        } catch (err) {
           server.off('error', onError);
-          const addr = server.address() as AddressInfo | null;
-          this.actualPort = addr ? addr.port : portToTry;
-          resolve(this.actualPort);
-        });
+          onError(err as NodeJS.ErrnoException);
+        }
       };
 
       tryListen(this.desiredPort);

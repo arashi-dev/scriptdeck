@@ -130,6 +130,7 @@ async function runSingleton(): Promise<void> {
 
   const releaseLock = await acquireDaemonLock(paths.lockPath);
   let server: ScriptRunnerServer | null = null;
+  let projectResolver: ProjectResolver | null = null;
   let packageWatcher: PackageWatcher | null = null;
   let processManager: ProcessManager | null = null;
   let updateTimer: ReturnType<typeof setInterval> | null = null;
@@ -173,7 +174,7 @@ async function runSingleton(): Promise<void> {
     const workspaceDir = canonicalizeDiskPath(path.resolve(rawWorkspaceDir)) || path.resolve(rawWorkspaceDir);
     console.log(`[scriptdeck] Workspace directory: ${workspaceDir}`);
 
-    const projectResolver = new ProjectResolver(workspaceDir);
+    projectResolver = new ProjectResolver(workspaceDir);
     packageWatcher = new PackageWatcher(workspaceDir);
     processManager = new ProcessManager(workspaceDir);
     const cdpBridge = new CdpBridge();
@@ -184,6 +185,7 @@ async function runSingleton(): Promise<void> {
 
     packageWatcher.startWatching();
     packageWatcher.watchProjects(knownProjects.map((p) => p.dir));
+    projectResolver.startWatching();
     const initialScripts = packageWatcher.getScripts();
     const pm = packageWatcher.getPackageManager();
     console.log(`[scriptdeck] Default workspace scripts: ${Object.keys(initialScripts).length} using ${pm?.name || 'npm'}`);
@@ -229,6 +231,7 @@ async function runSingleton(): Promise<void> {
     console.log('\n[scriptdeck] Shutting down singleton daemon...');
     if (updateTimer) clearInterval(updateTimer);
     clearDaemonState(paths, process.pid);
+    projectResolver?.stopWatching();
     packageWatcher?.stopWatching();
     await processManager?.stopAll();
     await server.stop();
@@ -265,7 +268,7 @@ async function runSidecarBridge(): Promise<void> {
 
   const bridgeServer = new SidecarBridgeServer({
     port: bridgePort,
-    getTargetPort: () => readDaemonState(paths)?.port || initialPort,
+    getTargetPort: () => readDaemonState(paths)?.port ?? null,
     ensureTarget
   });
 

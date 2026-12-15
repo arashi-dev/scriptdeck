@@ -1,6 +1,6 @@
 import { test } from 'bun:test';
 import assert from 'node:assert';
-import { renderPopover } from '../src/injector/menu-popover.ts';
+import { renderPopover, renderPopoverStateMessage } from '../src/injector/menu-popover.ts';
 
 class MockElement {
   tagName: string;
@@ -61,9 +61,6 @@ class MockElement {
   querySelector(selector: string): MockElement | null {
     if (selector === '.agy-script-list') {
       return this.children.find((c) => c.classList.contains('agy-script-list')) || null;
-    }
-    if (selector === '#agy-btn-popover-refresh') {
-      return this.children.find((c) => c.id === 'agy-btn-popover-refresh') || null;
     }
     return null;
   }
@@ -250,12 +247,12 @@ test('menu-popover: search filtering and keyboard navigation actions work with o
         pm.className = 'agy-pm-badge';
         const stopAll = new MiniNode('button', this.ownerDocument);
         stopAll.setAttribute('id', 'agy-btn-popover-stop-all');
-        const refresh = new MiniNode('button', this.ownerDocument);
-        refresh.setAttribute('id', 'agy-btn-popover-refresh');
         header.appendChild(title);
         header.appendChild(pm);
         header.appendChild(stopAll);
-        header.appendChild(refresh);
+
+        const connSlot = new MiniNode('div', this.ownerDocument);
+        connSlot.setAttribute('id', 'agy-popover-connection-slot');
 
         const searchWrap = new MiniNode('div', this.ownerDocument);
         const searchInput = new MiniNode('input', this.ownerDocument);
@@ -271,6 +268,7 @@ test('menu-popover: search filtering and keyboard navigation actions work with o
         footer.appendChild(count);
 
         this.appendChild(header);
+        this.appendChild(connSlot);
         this.appendChild(searchWrap);
         this.appendChild(list);
         this.appendChild(footer);
@@ -450,4 +448,44 @@ test('menu-popover: renders exposed ports with http open URL rewrite, ws/plain c
   assert.ok(popoverEl.innerHTML.includes('data-action="copy-port" data-display="ws://127.0.0.1:4000"'));
   assert.ok(popoverEl.innerHTML.includes('data-action="copy-port" data-display="127.0.0.1:9229"'));
   assert.ok(popoverEl.innerHTML.includes('data-action="toggle-ports-expand"'));
+});
+
+test('menu-popover: omits refresh and retry buttons and renders compact connection banner during recovery', () => {
+  const msgEl = { innerHTML: '' };
+  renderPopoverStateMessage(msgEl as unknown as HTMLElement, {
+    project: 'web',
+    message: 'Reconnecting to plugin daemon...',
+    isLoading: true,
+    isError: true
+  });
+  assert.ok(!msgEl.innerHTML.includes('agy-btn-popover-refresh'));
+  assert.ok(!msgEl.innerHTML.includes('agy-btn-popover-retry'));
+  assert.ok(msgEl.innerHTML.includes('Reconnecting to plugin daemon...'));
+
+  const listEl = {
+    innerHTML: '',
+    querySelector() { return null; },
+    querySelectorAll() { return []; }
+  };
+  renderPopover(listEl as unknown as HTMLElement, {
+    project: 'web',
+    scripts: [{ name: 'dev', command: 'vite', status: 'running' }],
+    connectionState: { status: 'reconnecting', isRecovering: false, message: 'Reconnecting to daemon...' }
+  });
+  assert.ok(!listEl.innerHTML.includes('agy-btn-popover-refresh'));
+  assert.ok(listEl.innerHTML.includes('agy-connection-banner'));
+  assert.ok(listEl.innerHTML.includes('Reconnecting to daemon...'));
+  assert.ok(listEl.innerHTML.includes('data-script="dev"'));
+
+  const connectedEl = {
+    innerHTML: '',
+    querySelector() { return null; },
+    querySelectorAll() { return []; }
+  };
+  renderPopover(connectedEl as unknown as HTMLElement, {
+    project: 'web',
+    scripts: [{ name: 'dev', command: 'vite', status: 'running' }],
+    connectionState: { status: 'connected', isRecovering: false, message: null }
+  });
+  assert.ok(!connectedEl.innerHTML.includes('agy-connection-banner'));
 });

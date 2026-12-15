@@ -188,3 +188,86 @@ test('package-watcher: emits config_changed for .scriptdeck.yaml and global conf
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('package-watcher: watches Python/Cargo manifests, lazy .cargo and global dirs, enclosing root config, and recovers from watcher errors', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pkg-watcher-resilient-'));
+  const monoRoot = path.join(tmpRoot, 'mono');
+  const subPkg = path.join(monoRoot, 'apps', 'web');
+  const pyProj = path.join(tmpRoot, 'py-app');
+  const globalDir = path.join(tmpRoot, 'late-global-cfg');
+
+  fs.mkdirSync(path.join(monoRoot, '.git'), { recursive: true });
+  fs.mkdirSync(subPkg, { recursive: true });
+  fs.mkdirSync(pyProj, { recursive: true });
+  fs.writeFileSync(path.join(monoRoot, 'package.json'), JSON.stringify({ name: 'mono', private: true, workspaces: ['apps/*'] }));
+  fs.writeFileSync(path.join(subPkg, 'package.json'), JSON.stringify({ name: 'web', scripts: { dev: 'vite' } }));
+  fs.writeFileSync(path.join(pyProj, 'requirements.txt'), 'pytest\n');
+
+  const watcher = new PackageWatcher(subPkg, { configDir: globalDir });
+  try {
+    watcher.startWatching();
+    watcher.watchProjects([subPkg, pyProj]);
+    await new Promise((r) => setTimeout(r, 120));
+
+    // 1. Python requirements.txt change triggers change event
+    const pyChange = new Promise<string>((resolve) => {
+      const handler = (_u: PackageData, _o: PackageData, dir: string) => {
+        if (path.basename(dir) === 'py-app') {
+          watcher.off('change', handler);
+          resolve(dir);
+        }
+      };
+      watcher.on('change', handler);
+    });
+    fs.writeFileSync(path.join(pyProj, 'requirements.txt'), 'pytest\nuvicorn\n');
+    await pyChange;
+
+    // 2. Enclosing monorepo .scriptdeck.yaml triggers config_changed for nested subPkg
+    const rootCfgEvt = new Promise<{ dir?: string; file?: string }>((resolve) => {
+      const handler = (evt: { dir?: string; rootDir?: string; file?: string }) => {
+        if (evt.rootDir && evt.dir && path.basename(evt.dir) === 'web') {
+          watcher.off('config_changed', handler);
+          resolve(evt);
+        }
+      };
+      watcher.on('config_changed', handler);
+    });
+    fs.writeFileSync(path.join(monoRoot, '.scriptdeck.yaml'), 'defaults:\n  allowed: false\n');
+    const rootEvt = await rootCfgEvt;
+    assert.strictEqual(rootEvt.file, '.scriptdeck.yaml');
+
+    // 3. Lazy global config directory created after startup attaches and emits config_changed
+    const lateGlobalEvt = new Promise<{ global?: boolean }>((resolve) => {
+      const handler = (evt: { global?: boolean }) => {
+        if (evt.global) {
+          watcher.off('config_changed', handler);
+          resolve(evt);
+        }
+      };
+      watcher.on('config_changed', handler);
+    });
+    fs.mkdirSync(globalDir, { recursive: true });
+    fs.writeFileSync(path.join(globalDir, 'config.yaml'), 'defaults:\n  allowed: true\n');
+    const globalRes = await lateGlobalEvt;
+    assert.strictEqual(globalRes.global, true);
+
+    // 4. Watcher error recovery re-attaches watcher cleanly
+    watcher.watcher?.emit('error', new Error('simulated EBUSY'));
+    await new Promise((r) => setTimeout(r, 650));
+    const recoveredChange = new Promise<PackageData>((resolve) => {
+      const handler = (updated: PackageData, _o: PackageData, dir: string) => {
+        if (path.basename(dir) === 'web') {
+          watcher.off('change', handler);
+          resolve(updated);
+        }
+      };
+      watcher.on('change', handler);
+    });
+    fs.writeFileSync(path.join(subPkg, 'package.json'), JSON.stringify({ name: 'web', scripts: { dev: 'vite', build: 'tsc' } }));
+    const updatedPkg = await recoveredChange;
+    assert.strictEqual(updatedPkg.scripts.build, 'tsc');
+  } finally {
+    watcher.stopWatching();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
