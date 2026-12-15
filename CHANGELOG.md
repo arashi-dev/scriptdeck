@@ -2,6 +2,12 @@
 
 All notable changes to ScriptDeck are documented in this file.
 
+## [1.4.1] - 2026-12-15
+
+### Bug Fixes
+
+- fix(antigravity): enable real-time dropdown subscriptions and automatic recovery (cecde29)
+
 ## [1.4.0] - 2026-12-12
 
 ### Features
