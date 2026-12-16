@@ -19,7 +19,8 @@ import {
   unregisterHookInSettings,
   setupAgent,
   syncStagedIntegrations,
-  ensureWindowsToastAumid
+  ensureWindowsToastAumid,
+  resolveWorkspaceRoot
 } from '../../../scripts/setup-agent.ts';
 import { DaemonClient } from '../src/daemon-client.ts';
 import { readAgentRulesConfig } from '../src/agent-rules.ts';
@@ -784,6 +785,34 @@ test('installer: Windows toast AUMID registration and uninstall cleanup run with
     });
     assert.strictEqual(hookUnregCalled, 1);
     assert.ok(uninstRes.removed.includes('HKCU\\Software\\Classes\\AppUserModelId\\ScriptDeck'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('installer: resolveWorkspaceRoot distinguishes source, compiled dist/, and staged runtime roots', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-workspace-root-'));
+
+  try {
+    // 1. Built monorepo (<repo>/dist/scripts -> <repo>)
+    const repoRoot = path.join(tmpRoot, 'repo');
+    const distScriptsDir = path.join(repoRoot, 'dist', 'scripts');
+    fs.mkdirSync(path.join(repoRoot, 'apps', 'antigravity'), { recursive: true });
+    fs.mkdirSync(distScriptsDir, { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, 'apps', 'antigravity', 'plugin.json'), '{}', 'utf8');
+    assert.strictEqual(resolveWorkspaceRoot(distScriptsDir), repoRoot);
+
+    // 2. Source checkout (<repo>/scripts -> <repo>)
+    const srcScriptsDir = path.join(repoRoot, 'scripts');
+    fs.mkdirSync(srcScriptsDir, { recursive: true });
+    assert.strictEqual(resolveWorkspaceRoot(srcScriptsDir), repoRoot);
+
+    // 3. Staged release archive (versions/<ver>/scripts -> versions/<ver>)
+    const stagedRoot = path.join(tmpRoot, 'home', '.scriptdeck', 'versions', '1.4.1');
+    const stagedScriptsDir = path.join(stagedRoot, 'scripts');
+    fs.mkdirSync(stagedScriptsDir, { recursive: true });
+    fs.writeFileSync(path.join(stagedRoot, 'runtime-manifest.json'), JSON.stringify({ version: '1.4.1' }), 'utf8');
+    assert.strictEqual(resolveWorkspaceRoot(stagedScriptsDir), stagedRoot);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

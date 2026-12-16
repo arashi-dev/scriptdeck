@@ -107,27 +107,40 @@ async function loadCoreUpdater(): Promise<CoreUpdaterModule> {
   throw new Error('Could not locate core updater module');
 }
 
-async function loadRootScript<T = Record<string, unknown>>(scriptName: string): Promise<T> {
+/**
+ * Resolves the filesystem path for a bundled root script across Bun source,
+ * monorepo `dist/`, and staged `versions/<ver>/` layouts.
+ */
+export function resolveRootScriptPath(scriptName: string, fromFilename: string = __filename): string {
   const base = scriptName.replace(/\.(js|ts)$/, '');
-  const runningTs = __filename.endsWith('.ts');
+  const fromDir = path.dirname(fromFilename);
+  const runningTs = fromFilename.endsWith('.ts');
   const candidates = runningTs
     ? [
-        path.resolve(__dirname, `../../../scripts/${base}.ts`),
-        path.resolve(__dirname, `../../scripts/${base}.ts`),
-        path.resolve(__dirname, `../../../dist/scripts/${base}.js`),
-        path.resolve(__dirname, `../../../scripts/${base}.js`)
+        path.resolve(fromDir, `../../../scripts/${base}.ts`),
+        path.resolve(fromDir, `../../scripts/${base}.ts`),
+        path.resolve(fromDir, `../../../dist/scripts/${base}.js`),
+        path.resolve(fromDir, `../../../scripts/${base}.js`),
+        path.resolve(fromDir, `../../../../scripts/${base}.js`)
       ]
     : [
-        path.resolve(__dirname, `../../../scripts/${base}.js`),
-        path.resolve(__dirname, `../../scripts/${base}.js`),
-        path.resolve(__dirname, `../../../scripts/${base}.ts`)
+        path.resolve(fromDir, `../../../scripts/${base}.js`),
+        path.resolve(fromDir, `../../../../scripts/${base}.js`),
+        path.resolve(fromDir, `../../scripts/${base}.js`),
+        path.resolve(fromDir, `../../../scripts/${base}.ts`),
+        path.resolve(fromDir, `../../../../scripts/${base}.ts`)
       ];
   for (const cand of candidates) {
     if (fs.existsSync(cand)) {
-      return (await import(pathToFileURL(cand).href)) as T;
+      return cand;
     }
   }
   throw new Error(`Could not locate script: ${scriptName}`);
+}
+
+async function loadRootScript<T = Record<string, unknown>>(scriptName: string): Promise<T> {
+  const resolved = resolveRootScriptPath(scriptName);
+  return (await import(pathToFileURL(resolved).href)) as T;
 }
 
 const RESERVED_COMMANDS = new Set([

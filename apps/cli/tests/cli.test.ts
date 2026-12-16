@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { formatTimeAgo, formatDuration, formatPsTable, formatLsTable } from '../src/formatter.ts';
-import { runCli, type CliClientLike, type CoreUpdaterModule } from '../src/cli.ts';
+import { resolveRootScriptPath, runCli, type CliClientLike, type CoreUpdaterModule } from '../src/cli.ts';
 import type { RunTuiOptions } from '../src/tui.ts';
 
 test('formatter: formatTimeAgo and formatDuration', () => {
@@ -770,5 +770,60 @@ test('formatter and cli ps: render PORTS column with default truncation, --no-tr
     assert.strictEqual(parsedJson.find((s) => s.name === 'dev')?.ports?.length, 3);
   } finally {
     console.log = originalLog;
+  }
+});
+
+test('cli: resolveRootScriptPath locates setup-agent and uninstall-plugin across staged, dist, and source layouts', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-cli-root-script-'));
+
+  try {
+    // 1. Staged release archive layout: versions/<ver>/apps/cli/dist/src/cli.js -> versions/<ver>/scripts/*.js
+    const stagedRoot = path.join(tmpRoot, 'staged', 'versions', '1.4.1');
+    const stagedCli = path.join(stagedRoot, 'apps', 'cli', 'dist', 'src', 'cli.js');
+    const stagedSetup = path.join(stagedRoot, 'scripts', 'setup-agent.js');
+    const stagedUninstall = path.join(stagedRoot, 'scripts', 'uninstall-plugin.js');
+    fs.mkdirSync(path.dirname(stagedCli), { recursive: true });
+    fs.mkdirSync(path.dirname(stagedSetup), { recursive: true });
+    fs.writeFileSync(stagedCli, '', 'utf8');
+    fs.writeFileSync(stagedSetup, '', 'utf8');
+    fs.writeFileSync(stagedUninstall, '', 'utf8');
+
+    assert.strictEqual(resolveRootScriptPath('setup-agent.js', stagedCli), stagedSetup);
+    assert.strictEqual(resolveRootScriptPath('uninstall-plugin.js', stagedCli), stagedUninstall);
+
+    // 2. Compiled monorepo layout: <repo>/dist/apps/cli/src/cli.js -> <repo>/dist/scripts/*.js
+    const distRoot = path.join(tmpRoot, 'repo-dist', 'dist');
+    const distCli = path.join(distRoot, 'apps', 'cli', 'src', 'cli.js');
+    const distSetup = path.join(distRoot, 'scripts', 'setup-agent.js');
+    const distUninstall = path.join(distRoot, 'scripts', 'uninstall-plugin.js');
+    fs.mkdirSync(path.dirname(distCli), { recursive: true });
+    fs.mkdirSync(path.dirname(distSetup), { recursive: true });
+    fs.writeFileSync(distCli, '', 'utf8');
+    fs.writeFileSync(distSetup, '', 'utf8');
+    fs.writeFileSync(distUninstall, '', 'utf8');
+
+    assert.strictEqual(resolveRootScriptPath('setup-agent.js', distCli), distSetup);
+    assert.strictEqual(resolveRootScriptPath('uninstall-plugin.js', distCli), distUninstall);
+
+    // 3. Bun TypeScript source checkout: <repo>/apps/cli/src/cli.ts -> <repo>/scripts/*.ts
+    const devRoot = path.join(tmpRoot, 'repo-dev');
+    const devCli = path.join(devRoot, 'apps', 'cli', 'src', 'cli.ts');
+    const devSetup = path.join(devRoot, 'scripts', 'setup-agent.ts');
+    const devUninstall = path.join(devRoot, 'scripts', 'uninstall-plugin.ts');
+    fs.mkdirSync(path.dirname(devCli), { recursive: true });
+    fs.mkdirSync(path.dirname(devSetup), { recursive: true });
+    fs.writeFileSync(devCli, '', 'utf8');
+    fs.writeFileSync(devSetup, '', 'utf8');
+    fs.writeFileSync(devUninstall, '', 'utf8');
+
+    assert.strictEqual(resolveRootScriptPath('setup-agent.js', devCli), devSetup);
+    assert.strictEqual(resolveRootScriptPath('uninstall-plugin.js', devCli), devUninstall);
+
+    assert.throws(
+      () => resolveRootScriptPath('missing-script.js', stagedCli),
+      /Could not locate script: missing-script\.js/
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

@@ -170,7 +170,31 @@ const {
   shouldUseColor
 } = await loadInlinePromptsModule();
 
-export const monorepoRoot = path.resolve(__dirname, '..');
+/**
+ * Resolves the effective runtime or repository root from a script directory,
+ * stepping past `dist/` when executed from `<repo>/dist/scripts/`.
+ */
+export function resolveWorkspaceRoot(fromDir: string = __dirname): string {
+  const parent = path.resolve(fromDir, '..');
+  if (
+    fs.existsSync(path.join(parent, 'runtime-manifest.json')) ||
+    fs.existsSync(path.join(parent, 'apps', 'antigravity', 'plugin.json'))
+  ) {
+    return parent;
+  }
+  if (path.basename(parent) === 'dist') {
+    const repoCandidate = path.resolve(parent, '..');
+    if (
+      fs.existsSync(path.join(repoCandidate, 'apps', 'antigravity', 'plugin.json')) ||
+      fs.existsSync(path.join(repoCandidate, 'pnpm-workspace.yaml'))
+    ) {
+      return repoCandidate;
+    }
+  }
+  return parent;
+}
+
+export const monorepoRoot = resolveWorkspaceRoot(__dirname);
 export const cliDir = path.join(monorepoRoot, 'apps', 'cli');
 export const coreDir = path.join(monorepoRoot, 'apps', 'core');
 export const antigravityDir = path.join(monorepoRoot, 'apps', 'antigravity');

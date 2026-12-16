@@ -321,6 +321,34 @@ export async function packageRelease({
         { cwd: smokeDir, encoding: 'utf8' }
       );
 
+      const smokeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-smoke-home-'));
+      try {
+        const smokeEnv = {
+          ...process.env,
+          HOME: smokeHome,
+          USERPROFILE: smokeHome,
+          APPDATA: smokeHome,
+          SCRIPTDECK_HOME: path.join(smokeHome, '.scriptdeck'),
+          NODE_ENV: 'test'
+        };
+        execFileSync(
+          process.execPath,
+          [cliEntry, 'setup', '--yes', '--no-global-rule', '--no-default-allowed'],
+          { cwd: smokeDir, env: smokeEnv, encoding: 'utf8' }
+        );
+        const uninstallOut = execFileSync(
+          process.execPath,
+          [cliEntry, '--port', '1', 'uninstall', '--purge', '--json'],
+          { cwd: smokeDir, env: smokeEnv, encoding: 'utf8' }
+        );
+        const parsedUninstall = JSON.parse(uninstallOut) as { ok?: boolean };
+        if (!parsedUninstall.ok) {
+          throw new Error(`Smoke check failed: CLI uninstall returned non-ok payload: ${uninstallOut}`);
+        }
+      } finally {
+        try { fs.rmSync(smokeHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+      }
+
       if (fs.existsSync(path.join(smokeDir, 'apps', 'antigravity', 'hooks.json'))) {
         throw new Error('Smoke check failed: legacy hooks.json must not be staged');
       }
