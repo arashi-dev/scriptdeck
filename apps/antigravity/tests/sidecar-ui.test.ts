@@ -67,16 +67,37 @@ function createMockDocument() {
     'sd-stop-all-btn',
     'sd-connection-banner',
     'sd-update-slot',
-    'sd-projects-strip',
+    'sd-tasks-popover',
+    'sd-ws-trigger',
+    'sd-ws-popover',
+    'sd-ws-list',
     'sd-search-input',
+    'sd-context-bar',
+    'sd-context-path',
     'sd-pm-badge',
     'sd-proj-disabled-badge',
-    'sd-breakdown-bar',
     'sd-scripts-scroll',
+    'sd-scripts-list',
+    'sd-split-handle',
     'sd-logs-pane',
+    'sd-tabs-list',
+    'sd-logs-toolbar',
+    'sd-logs-body',
     'sd-logs-output',
+    'sd-log-search-input',
+    'sd-log-match-count',
+    'sd-log-wrap-btn',
+    'sd-log-copy-btn',
+    'sd-log-clear-btn',
+    'sd-log-collapse-btn',
+    'sd-log-maximize-btn',
+    'sd-copy-attach-btn',
+    'sd-jump-latest-btn',
+    'sd-stdin-form',
+    'sd-stdin-input',
     'sd-refresh-btn',
-    'sd-stdin-input'
+    'sd-footer-count',
+    'sd-main'
   ]) {
     ensure(id);
   }
@@ -135,10 +156,14 @@ test('createSidecarHttpTransport: marks getScripts and getLogs as ui-browse so t
     await transport.getScripts('/demo');
     await transport.getLogs('dev', '/demo', 50);
     await transport.runScript('dev', '/demo');
+    await transport.clearLogs?.('dev', '/demo');
+    await transport.resetScript?.('dev', '/demo');
 
     assert.strictEqual(capturedHeaders.find((h) => h.url.startsWith('/api/scripts?'))?.source, 'ui-browse');
     assert.strictEqual(capturedHeaders.find((h) => h.url.includes('/logs?'))?.source, 'ui-browse');
     assert.strictEqual(capturedHeaders.find((h) => h.url.includes('/run?'))?.source, null);
+    assert.strictEqual(capturedHeaders.find((h) => h.url.includes('/clear?'))?.source, null);
+    assert.strictEqual(capturedHeaders.find((h) => h.url.includes('/reset?'))?.source, null);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -193,15 +218,17 @@ test('ScriptDeckShell: layered resolution, non-pinning fallback, Option B sessio
   assert.strictEqual(shell1.state.pinnedProjectSource, 'host');
   assert.strictEqual(shell1.state.activeProject, '/workspace/proj-c');
   assert.strictEqual(shell1.state.getOrderedProjects()[0]?.dir, '/workspace/proj-c');
-  const strip1 = doc1.elements.get('sd-projects-strip')!.innerHTML;
-  assert.ok(strip1.indexOf('data-pinned="true"') !== -1);
-  assert.ok(strip1.indexOf('ProjC') < strip1.indexOf('ProjA'));
+  shell1.state.workspaceMenuOpen = true;
+  shell1.renderAll();
+  const wsList1 = doc1.elements.get('sd-ws-list')!.innerHTML;
+  assert.ok(wsList1.indexOf('data-pinned="true"') !== -1);
+  assert.ok(wsList1.indexOf('ProjC') < wsList1.indexOf('ProjA'));
 
   // 2. Manual switch keeps pinned project anchored first
   await shell1.selectProject('/workspace/proj-a');
   assert.strictEqual(shell1.state.activeProject, '/workspace/proj-a');
   assert.strictEqual(shell1.state.getOrderedProjects()[0]?.dir, '/workspace/proj-c');
-  assert.ok(doc1.elements.get('sd-projects-strip')!.innerHTML.indexOf('ProjC') < doc1.elements.get('sd-projects-strip')!.innerHTML.indexOf('ProjA'));
+  assert.ok(doc1.elements.get('sd-ws-list')!.innerHTML.indexOf('ProjC') < doc1.elements.get('sd-ws-list')!.innerHTML.indexOf('ProjA'));
 
   // 3. Option B: subsequent sync with newer lastActiveProject does NOT re-pin or hijack active tab
   shell1.applyServerEvent({
@@ -224,7 +251,9 @@ test('ScriptDeckShell: layered resolution, non-pinning fallback, Option B sessio
   assert.strictEqual(shell2.state.pinnedProjectSource, 'daemon');
   assert.strictEqual(shell2.state.activeProject, '/workspace/proj-b');
   assert.strictEqual(shell2.state.getOrderedProjects()[0]?.dir, '/workspace/proj-b');
-  assert.ok(doc2.elements.get('sd-projects-strip')!.innerHTML.includes('Last active project (pinned)'));
+  shell2.state.workspaceMenuOpen = true;
+  shell2.renderAll();
+  assert.ok(doc2.elements.get('sd-ws-list')!.innerHTML.includes('Last active project (pinned)'));
 
   // 5. No host signal and no daemon lastActiveProject selects running project WITHOUT pinning
   const doc3 = createMockDocument();
@@ -234,7 +263,9 @@ test('ScriptDeckShell: layered resolution, non-pinning fallback, Option B sessio
   assert.strictEqual(shell3.state.pinnedProjectKey, null);
   assert.strictEqual(shell3.state.pinnedProjectSource, null);
   assert.strictEqual(shell3.state.activeProject, '/workspace/proj-b');
-  assert.strictEqual(doc3.elements.get('sd-projects-strip')!.innerHTML.includes('data-pinned="true"'), false);
+  shell3.state.workspaceMenuOpen = true;
+  shell3.renderAll();
+  assert.strictEqual(doc3.elements.get('sd-ws-list')!.innerHTML.includes('data-pinned="true"'), false);
 });
 
 test('ScriptDeckShell: preserves per-project scroll, updates live SSE logs/favorites, and tracks active log view state', async () => {
@@ -306,6 +337,32 @@ test('ScriptDeckShell: preserves per-project scroll, updates live SSE logs/favor
 
   shell.applyServerEvent({ type: 'favorites_changed', dir: '/workspace/proj-a', favorites: ['dev'] });
   assert.strictEqual(shell.state.getCachedProjectScripts('/workspace/proj-a')?.scripts[0]?.isFavorite, true);
+
+  // Stdin draft value is preserved across live status events
+  const stdinEl = doc.elements.get('sd-stdin-input')!;
+  stdinEl.value = 'my-draft-reply';
+  shell.applyServerEvent({ type: 'status', scriptName: 'dev', dir: '/workspace/proj-a', statusInfo: { name: 'dev', status: 'running' } });
+  assert.strictEqual(stdinEl.value, 'my-draft-reply');
+
+  // Escape unwinds popovers -> filter -> maximized mode
+  shell.state.workspaceMenuOpen = true;
+  shell.handleKeydown({ key: 'Escape', preventDefault() {}, target: { tagName: 'DIV' } } as unknown as KeyboardEvent);
+  assert.strictEqual(shell.state.workspaceMenuOpen, false);
+
+  shell.state.searchFilter = 'de';
+  shell.handleKeydown({ key: 'Escape', preventDefault() {}, target: { tagName: 'DIV' } } as unknown as KeyboardEvent);
+  assert.strictEqual(shell.state.searchFilter, '');
+
+  shell.state.setDrawerMode('maximized');
+  shell.handleKeydown({ key: 'Escape', preventDefault() {}, target: { tagName: 'DIV' } } as unknown as KeyboardEvent);
+  assert.strictEqual(shell.state.drawerMode, 'split');
+
+  // Clear active logs empties tab buffer and increments version
+  const clearedCount = { n: 0 };
+  mockTransport.clearLogs = async () => { clearedCount.n += 1; };
+  await shell.handleClearActiveLogs();
+  assert.strictEqual(clearedCount.n, 1);
+  assert.strictEqual(shell.state.getActiveLogTab()?.lines.length, 0);
 });
 
 test('sidecar-ui build: compiles self-contained index.html bundle without external CDN dependencies', () => {

@@ -365,6 +365,24 @@ export class DaemonClient {
     return this.request('POST', '/api/stop-all', project ? { project } : {}, project ? { project } : {});
   }
 
+  async clearLogs(scriptName: string, project: string | null = null): Promise<Record<string, unknown>> {
+    return this.request(
+      'POST',
+      `/api/scripts/${encodeURIComponent(scriptName)}/clear`,
+      project ? { project } : {},
+      project ? { project } : {}
+    );
+  }
+
+  async resetScript(scriptName: string, project: string | null = null): Promise<Record<string, unknown>> {
+    return this.request(
+      'POST',
+      `/api/scripts/${encodeURIComponent(scriptName)}/reset`,
+      project ? { project } : {},
+      project ? { project } : {}
+    );
+  }
+
   async setViewState(patch: {
     activeScript?: string | null | undefined;
     project?: string | null | undefined;

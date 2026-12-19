@@ -77,6 +77,25 @@ export function createSidecarHttpTransport(): DeckTransport {
         body: JSON.stringify(project ? { project } : {})
       });
     },
+    async clearLogs(name: string, project: string | null) {
+      return fetchJson(`${API_ROUTES.SCRIPTS}/${encodeURIComponent(name)}/clear${qProj(project)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(project ? { project } : {})
+      });
+    },
+    async resetScript(name: string, project: string | null) {
+      return fetchJson(`${API_ROUTES.SCRIPTS}/${encodeURIComponent(name)}/reset${qProj(project)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(project ? { project } : {})
+      });
+    },
+    async openUrl(url: string) {
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    },
     async toggleFavorite(name: string, project: string | null) {
       return fetchJson<{ isFavorite?: boolean; favorites?: string[] }>(
         `${API_ROUTES.SCRIPTS}/${encodeURIComponent(name)}/favorite${qProj(project)}`,
@@ -135,11 +154,30 @@ function mountSidecarUi(): void {
     params.get('debugHostContext') === '1';
 
   if (debugHostContext) {
+    const computed = typeof window.getComputedStyle === 'function'
+      ? window.getComputedStyle(document.documentElement)
+      : null;
+    const hostVars: Record<string, string> = {};
+    if (computed) {
+      for (let i = 0; i < computed.length; i++) {
+        const prop = computed[i];
+        if (prop && /^--(color|agy|vscode|font)-/i.test(prop)) {
+          hostVars[prop] = computed.getPropertyValue(prop).trim();
+        }
+      }
+    }
     console.log('[scriptdeck:debug-host-context] sidecar init', {
       href: window.location.href,
       search: window.location.search,
       hash: window.location.hash,
-      referrer: document.referrer
+      referrer: document.referrer,
+      htmlClass: document.documentElement?.className || '',
+      dataTheme: document.documentElement?.dataset?.theme || null,
+      prefersDark:
+        typeof window.matchMedia === 'function'
+          ? window.matchMedia('(prefers-color-scheme: dark)').matches
+          : null,
+      hostVars
     });
     window.addEventListener('message', (ev) => {
       console.log('[scriptdeck:debug-host-context] window message', {

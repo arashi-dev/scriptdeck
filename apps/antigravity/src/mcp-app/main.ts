@@ -39,6 +39,10 @@ export function extractToolData<T>(result: ToolResultPayload | null | undefined)
 export interface McpAppClientLike {
   callServerTool: (req: { name: string; arguments?: Record<string, unknown> }) => Promise<ToolResultPayload>;
   openLink?: (req: { url: string }) => Promise<{ isError?: boolean | undefined }>;
+  request?: (
+    req: { method: string; params?: Record<string, unknown> },
+    schema?: unknown
+  ) => Promise<unknown>;
 }
 
 export function applyHostContextToDocument(
@@ -57,6 +61,14 @@ export function applyHostContextToDocument(
     applyHostFonts(ctx.styles.css.fonts);
   }
 }
+
+const PASSTHROUGH_RESULT_SCHEMA = {
+  '~standard': {
+    version: 1,
+    vendor: 'scriptdeck',
+    validate: (value: unknown) => ({ value })
+  }
+};
 
 export function createMcpAppTransport(client: McpAppClientLike): DeckTransport {
   const call = async <T>(name: string, args: Record<string, unknown> = {}): Promise<T> => {
@@ -115,6 +127,18 @@ export function createMcpAppTransport(client: McpAppClientLike): DeckTransport {
     async stopAll(project: string | null) {
       return call('scriptdeck_stop_all', project ? { project } : {});
     },
+    async clearLogs(name: string, project: string | null) {
+      return call('scriptdeck_clear_logs', {
+        script: name,
+        ...(project ? { project } : {})
+      });
+    },
+    async resetScript(name: string, project: string | null) {
+      return call('scriptdeck_reset_script', {
+        script: name,
+        ...(project ? { project } : {})
+      });
+    },
     async toggleFavorite(name: string, project: string | null) {
       return call<{ isFavorite?: boolean; favorites?: string[] }>('scriptdeck_toggle_favorite', {
         script: name,
@@ -146,10 +170,22 @@ export function createMcpAppTransport(client: McpAppClientLike): DeckTransport {
       return call('scriptdeck_apply_update', { force });
     },
     async openUrl(url: string) {
+      if (typeof client.request === 'function' && /^https?:\/\//i.test(url)) {
+        try {
+          const res = (await client.request(
+            {
+              method: 'com.google.antigravity/toggle-aux-pane',
+              params: { tabType: 'browserView', uri: url }
+            },
+            PASSTHROUGH_RESULT_SCHEMA
+          )) as { isError?: boolean } | null | undefined;
+          if (!res || !res.isError) return;
+        } catch {}
+      }
       if (client.openLink) {
         await client.openLink({ url });
       } else {
-        window.open(url, '_blank', 'noopener');
+        window.open(url, '_blank', 'noopener,noreferrer');
       }
     }
   };
@@ -162,7 +198,7 @@ async function mountMcpApp(): Promise<void> {
 
   const root = document.getElementById('app') || document.body;
   const app = new App({ name: 'ScriptDeck', version: '1.4.1' });
-  const transport = createMcpAppTransport(app);
+  const transport = createMcpAppTransport(app as unknown as McpAppClientLike);
   const shell = new ScriptDeckShell(root, transport, document);
 
   app.ontoolinput = ({ arguments: args }) => {

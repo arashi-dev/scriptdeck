@@ -539,6 +539,8 @@ test('mcp-server: advertises resources capability, serves ui://scriptdeck/deck.h
   }> = [];
 
   const toggled: Array<{ script: string; project?: string | null }> = [];
+  const cleared: Array<{ script: string; project?: string | null }> = [];
+  const resetScripts: Array<{ script: string; project?: string | null }> = [];
   const stoppedAll: Array<string | null> = [];
   const viewStates: Array<Record<string, unknown>> = [];
 
@@ -557,6 +559,14 @@ test('mcp-server: advertises resources capability, serves ui://scriptdeck/deck.h
     stopAll: async (project) => {
       stoppedAll.push(project ?? null);
       return { ok: true, stoppedScripts: ['dev'] };
+    },
+    clearLogs: async (script, project) => {
+      cleared.push({ script, ...(project !== undefined ? { project } : {}) });
+      return { ok: true, script, project };
+    },
+    resetScript: async (script, project) => {
+      resetScripts.push({ script, ...(project !== undefined ? { project } : {}) });
+      return { ok: true, script, project, reset: true };
     },
     setViewState: async (patch) => {
       viewStates.push(patch as Record<string, unknown>);
@@ -645,6 +655,31 @@ test('mcp-server: advertises resources capability, serves ui://scriptdeck/deck.h
       params: { name: 'scriptdeck_stop_all', arguments: {} }
     });
     assert.strictEqual(stoppedAll.length, 1);
+
+    const clearTool = sent[1]?.result?.tools?.find((t) => t.name === 'scriptdeck_clear_logs');
+    const resetTool = sent[1]?.result?.tools?.find((t) => t.name === 'scriptdeck_reset_script');
+    assert.deepStrictEqual((clearTool?._meta?.ui as { visibility?: string[] })?.visibility, ['app']);
+    assert.deepStrictEqual((resetTool?._meta?.ui as { visibility?: string[] })?.visibility, ['app']);
+
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'scriptdeck_clear_logs', arguments: { script: 'dev', project: '/proj-a' } }
+    });
+    assert.strictEqual(cleared[0]?.script, 'dev');
+    assert.strictEqual(cleared[0]?.project, '/proj-a');
+    assert.strictEqual(sent[9]?.result?.structuredContent?.ok, true);
+
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'scriptdeck_reset_script', arguments: { script: 'dev', project: '/proj-a' } }
+    });
+    assert.strictEqual(resetScripts[0]?.script, 'dev');
+    assert.strictEqual(resetScripts[0]?.project, '/proj-a');
+    assert.strictEqual(sent[10]?.result?.structuredContent?.reset, true);
   } finally {
     fs.rmSync(fakeHtmlDir, { recursive: true, force: true });
   }

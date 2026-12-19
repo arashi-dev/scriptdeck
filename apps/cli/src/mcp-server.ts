@@ -178,6 +178,40 @@ export const TOOLS = [
     }
   },
   {
+    name: 'scriptdeck_clear_logs',
+    description: 'Clear buffered logs for a script from the MCP App UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        script: { type: 'string', description: 'Script name' },
+        project: PROJECT_PARAM_SCHEMA
+      },
+      required: ['script']
+    },
+    _meta: {
+      ui: {
+        visibility: ['app']
+      }
+    }
+  },
+  {
+    name: 'scriptdeck_reset_script',
+    description: 'Reset a non-running script status back to idle from the MCP App UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        script: { type: 'string', description: 'Script name' },
+        project: PROJECT_PARAM_SCHEMA
+      },
+      required: ['script']
+    },
+    _meta: {
+      ui: {
+        visibility: ['app']
+      }
+    }
+  },
+  {
     name: 'scriptdeck_set_view_state',
     description: 'Report active focused log viewing state to suppress background notifications cleanly.',
     inputSchema: {
@@ -465,6 +499,8 @@ export interface McpClientLike {
   setConfig?: ((patch: ProjectConfigPatch | Record<string, unknown>, project?: string | null) => Promise<Record<string, unknown>>) | undefined;
   toggleFavorite?: ((script: string, project?: string | null) => Promise<Record<string, unknown>>) | undefined;
   stopAll?: ((project?: string | null) => Promise<Record<string, unknown>>) | undefined;
+  clearLogs?: ((script: string, project?: string | null) => Promise<Record<string, unknown>>) | undefined;
+  resetScript?: ((script: string, project?: string | null) => Promise<Record<string, unknown>>) | undefined;
   setViewState?: ((patch: { activeScript?: string | null | undefined; project?: string | null | undefined; isFocused?: boolean | undefined }) => Promise<Record<string, unknown>>) | undefined;
   getUpdateStatus?: ((refresh?: boolean) => Promise<Record<string, unknown>>) | undefined;
   applyUpdate?: ((force?: boolean) => Promise<Record<string, unknown>>) | undefined;
@@ -789,6 +825,24 @@ export async function handleStopAll(
   args: { project?: string | undefined } = {}
 ): Promise<Record<string, unknown>> {
   return (await client.stopAll?.(args.project || null)) || { ok: true, stoppedScripts: [] };
+}
+
+export async function handleClearLogs(
+  client: McpClientLike,
+  args: { script?: string | undefined; project?: string | undefined } = {}
+): Promise<Record<string, unknown>> {
+  if (!args.script) throw new Error('Missing required parameter: script');
+  const project = args.project || process.cwd();
+  return (await client.clearLogs?.(args.script, project)) || { ok: false };
+}
+
+export async function handleResetScript(
+  client: McpClientLike,
+  args: { script?: string | undefined; project?: string | undefined } = {}
+): Promise<Record<string, unknown>> {
+  if (!args.script) throw new Error('Missing required parameter: script');
+  const project = args.project || process.cwd();
+  return (await client.resetScript?.(args.script, project)) || { ok: false };
 }
 
 export async function handleRunScript(
@@ -1195,6 +1249,12 @@ export class McpServer {
           break;
         case 'scriptdeck_stop_all':
           result = await handleStopAll(this.client, toolArgs as Parameters<typeof handleStopAll>[1]);
+          break;
+        case 'scriptdeck_clear_logs':
+          result = await handleClearLogs(this.client, toolArgs as Parameters<typeof handleClearLogs>[1]);
+          break;
+        case 'scriptdeck_reset_script':
+          result = await handleResetScript(this.client, toolArgs as Parameters<typeof handleResetScript>[1]);
           break;
         case 'scriptdeck_set_view_state':
           result = (await this.client.setViewState?.(

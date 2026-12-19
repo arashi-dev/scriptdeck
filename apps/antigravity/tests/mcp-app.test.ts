@@ -25,9 +25,10 @@ test('extractToolData: prefers structuredContent and parses text JSON fallback',
   );
 });
 
-test('createMcpAppTransport: routes all operations through app.callServerTool and openLink', async () => {
+test('createMcpAppTransport: routes all operations including clear/reset through callServerTool and prefers toggle-aux-pane', async () => {
   const toolCalls: Array<{ name: string; arguments?: Record<string, unknown> }> = [];
   const openedLinks: string[] = [];
+  const hostRequests: Array<{ method: string; params?: Record<string, unknown> }> = [];
 
   const mockClient: McpAppClientLike = {
     async callServerTool(req) {
@@ -44,6 +45,13 @@ test('createMcpAppTransport: routes all operations through app.callServerTool an
         return { structuredContent: { isFavorite: true, favorites: ['dev'] } };
       }
       return { structuredContent: { ok: true } };
+    },
+    async request(req) {
+      hostRequests.push(req);
+      if (req.params?.uri === 'http://127.0.0.1:3000') {
+        return { isError: false };
+      }
+      return { isError: true };
     },
     async openLink(req) {
       openedLinks.push(req.url);
@@ -65,13 +73,20 @@ test('createMcpAppTransport: routes all operations through app.callServerTool an
 
   await transport.runScript('dev', '/app-a');
   await transport.toggleFavorite('dev', '/app-a');
+  await transport.clearLogs?.('dev', '/app-a');
+  await transport.resetScript?.('dev', '/app-a');
   await transport.setViewState?.({ activeScript: 'dev', project: '/app-a', isFocused: true });
   await transport.openUrl?.('http://127.0.0.1:3000');
+  await transport.openUrl?.('http://127.0.0.1:4000');
 
   assert.ok(toolCalls.some((c) => c.name === 'scriptdeck_run_script' && c.arguments?.detach === true));
   assert.ok(toolCalls.some((c) => c.name === 'scriptdeck_toggle_favorite' && c.arguments?.script === 'dev'));
+  assert.ok(toolCalls.some((c) => c.name === 'scriptdeck_clear_logs' && c.arguments?.script === 'dev'));
+  assert.ok(toolCalls.some((c) => c.name === 'scriptdeck_reset_script' && c.arguments?.script === 'dev'));
   assert.ok(toolCalls.some((c) => c.name === 'scriptdeck_set_view_state' && c.arguments?.activeScript === 'dev'));
-  assert.deepStrictEqual(openedLinks, ['http://127.0.0.1:3000']);
+  assert.strictEqual(hostRequests[0]?.method, 'com.google.antigravity/toggle-aux-pane');
+  assert.deepStrictEqual(hostRequests[0]?.params, { tabType: 'browserView', uri: 'http://127.0.0.1:3000' });
+  assert.deepStrictEqual(openedLinks, ['http://127.0.0.1:4000']);
 });
 
 test('applyHostContextToDocument: syncs host dark/light theme and CSS variables', () => {

@@ -1,8 +1,21 @@
 import type { ExposedEndpoint } from '@scriptdeck/shared';
 import { ProjectMatcher, type ProjectMetaInput } from './project-matcher.ts';
 import type { UpdateBannerState, UpdateInfo } from './update-banner.ts';
+import { readPref, writePref } from './storage.ts';
 
 export type StreamStatus = 'connected' | 'reconnecting' | 'offline';
+export type DrawerMode = 'split' | 'collapsed' | 'maximized';
+
+export const SPLIT_RATIO_MIN = 0.22;
+export const SPLIT_RATIO_MAX = 0.78;
+export const DEFAULT_SPLIT_RATIO = 0.44;
+export const PREF_SPLIT_RATIO_KEY = 'scriptdeck.splitRatio';
+export const PREF_LOG_WRAP_KEY = 'scriptdeck.logWrap';
+
+export function clampSplitRatio(ratio: number): number {
+  if (!Number.isFinite(ratio)) return DEFAULT_SPLIT_RATIO;
+  return Math.min(SPLIT_RATIO_MAX, Math.max(SPLIT_RATIO_MIN, ratio));
+}
 
 export interface ScriptEntry {
   name: string;
@@ -104,6 +117,7 @@ export interface LogTabState {
   canonicalKey: string;
   lines: LogLineEntry[];
   followScroll: boolean;
+  version: number;
 }
 
 const MAX_LOG_LINES_PER_TAB = 1500;
@@ -125,6 +139,16 @@ export class ScriptDeckState {
   lastActiveProject: LastActiveProjectMeta | null = null;
   searchFilter = '';
   isLoadingScripts = false;
+
+  drawerMode: DrawerMode = 'split';
+  splitRatio = clampSplitRatio(parseFloat(readPref(PREF_SPLIT_RATIO_KEY, String(DEFAULT_SPLIT_RATIO))));
+  logWrap = readPref(PREF_LOG_WRAP_KEY, '1') !== '0';
+  logSearch = '';
+  workspaceMenuOpen = false;
+  workspaceSearch = '';
+  activeTasksMenuOpen = false;
+  selectedScriptName: string | null = null;
+  readonly pendingActions = new Set<string>();
 
   readonly matcher = new ProjectMatcher();
   readonly projectTasksMap = new Map<string, TaskEntry[]>();
@@ -393,6 +417,71 @@ export class ScriptDeckState {
     }
   }
 
+  setDrawerMode(mode: DrawerMode): void {
+    this.drawerMode = mode;
+  }
+
+  setSplitRatio(ratio: number): number {
+    this.splitRatio = clampSplitRatio(ratio);
+    writePref(PREF_SPLIT_RATIO_KEY, String(Number(this.splitRatio.toFixed(3))));
+    return this.splitRatio;
+  }
+
+  toggleLogWrap(): boolean {
+    this.logWrap = !this.logWrap;
+    writePref(PREF_LOG_WRAP_KEY, this.logWrap ? '1' : '0');
+    return this.logWrap;
+  }
+
+  setPendingAction(canonicalKey: string, scriptName: string, action: string, pending: boolean): void {
+    const key = `${canonicalKey}::${scriptName}::${action}`;
+    if (pending) this.pendingActions.add(key);
+    else this.pendingActions.delete(key);
+  }
+
+  isActionPending(canonicalKey: string, scriptName: string, action: string): boolean {
+    return this.pendingActions.has(`${canonicalKey}::${scriptName}::${action}`);
+  }
+
+  isScriptBusy(canonicalKey: string, scriptName: string): boolean {
+    const prefix = `${canonicalKey}::${scriptName}::`;
+    for (const k of this.pendingActions) {
+      if (k.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  getAttentionTasks(): TaskEntry[] {
+    const rank = (status?: string): number => {
+      if (status === 'failed') return 0;
+      if (status === 'needs_interaction') return 1;
+      if (status === 'running') return 2;
+      return 3;
+    };
+    return this.getAllTasksFlat()
+      .filter((t) => t.status === 'failed' || t.status === 'needs_interaction' || t.status === 'running')
+      .sort((a, b) => {
+        const ra = rank(a.status);
+        const rb = rank(b.status);
+        if (ra !== rb) return ra - rb;
+        const projCmp = (a.displayProject || '').localeCompare(b.displayProject || '', undefined, { sensitivity: 'base' });
+        if (projCmp !== 0) return projCmp;
+        return (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' });
+      });
+  }
+
+  getBackgroundAttentionSeverity(activeCanonicalKey: string | null | undefined): 'error' | 'interaction' | null {
+    let hasInteraction = false;
+    for (const [key, tasks] of this.projectTasksMap.entries()) {
+      if (activeCanonicalKey && key === activeCanonicalKey) continue;
+      for (const t of tasks) {
+        if (t.status === 'failed') return 'error';
+        if (t.status === 'needs_interaction') hasInteraction = true;
+      }
+    }
+    return hasInteraction ? 'interaction' : null;
+  }
+
   openOrFocusLogTab(scriptName: string, project: string, initialLines?: LogLineEntry[]): LogTabState {
     const canonicalKey = this.getCanonicalKey(project);
     const id = getLogTabId(scriptName, canonicalKey);
@@ -404,15 +493,28 @@ export class ScriptDeckState {
         project,
         canonicalKey,
         lines: [],
-        followScroll: true
+        followScroll: true,
+        version: 1
       };
       this.logTabs.set(id, tab);
     }
     if (Array.isArray(initialLines)) {
       tab.lines = initialLines.slice(-MAX_LOG_LINES_PER_TAB);
+      tab.version += 1;
     }
     this.activeLogTabId = id;
+    if (this.drawerMode === 'collapsed') {
+      this.drawerMode = 'split';
+    }
     return tab;
+  }
+
+  clearLogTab(id: string): void {
+    const tab = this.logTabs.get(id);
+    if (!tab) return;
+    tab.lines = [];
+    tab.version += 1;
+    tab.followScroll = true;
   }
 
   appendLogEntry(
@@ -427,6 +529,7 @@ export class ScriptDeckState {
     tab.lines.push(entry);
     if (tab.lines.length > MAX_LOG_LINES_PER_TAB) {
       tab.lines.splice(0, tab.lines.length - MAX_LOG_LINES_PER_TAB);
+      tab.version += 1;
     }
     return true;
   }
