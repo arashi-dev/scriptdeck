@@ -2,6 +2,17 @@
 
 All notable changes to ScriptDeck are documented in this file.
 
+## [1.5.0] - 2026-12-19
+
+### Features
+
+- feat(antigravity): redesign native panel UI and add clear/reset MCP tools (c10b57e)
+- feat(antigravity): migrate to native UI and pin active chat project tab (742d255)
+
+### Bug Fixes
+
+- fix(cli): resolve staged setup and uninstall script paths (b61516e)
+
 ## [1.4.1] - 2026-12-15
 
 ### Bug Fixes
