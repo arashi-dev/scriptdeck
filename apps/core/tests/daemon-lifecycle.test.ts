@@ -334,6 +334,108 @@ test('SidecarBridgeServer: proxies HTTP and WebSocket /api/stream to singleton s
   }
 });
 
+test('SidecarBridgeServer: serves Sidecar Web UI HTML and proxies HTTP + SSE /api/events with recovery', async () => {
+  process.env.NODE_ENV = 'test';
+  const packageWatcher = new PackageWatcher(process.cwd());
+  const processManager = new ProcessManager(process.cwd());
+  const notificationService = new NotificationService();
+
+  const singleton1 = new ScriptRunnerServer({
+    packageWatcher,
+    processManager,
+    notificationService,
+    runtimeOptions: { env: {}, ignoreEnv: true },
+    port: 0,
+    role: 'singleton'
+  });
+  let currentTargetPort = await singleton1.start();
+
+  const singleton2 = new ScriptRunnerServer({
+    packageWatcher,
+    processManager,
+    notificationService,
+    runtimeOptions: { env: {}, ignoreEnv: true },
+    port: 0,
+    role: 'singleton'
+  });
+
+  const bridge = new SidecarBridgeServer({
+    port: 0,
+    getTargetPort: () => currentTargetPort,
+    ensureTarget: async () => {
+      currentTargetPort = await singleton2.start();
+      return currentTargetPort;
+    },
+    getSidecarUiHtml: () => '<!doctype html><html><body>ScriptDeck Sidecar</body></html>'
+  });
+  const bridgePort = await bridge.start();
+
+  try {
+    // 1. Serves Sidecar Web UI static HTML at /
+    const uiRes = await new Promise<{ status: number; contentType: string; body: string }>((resolve, reject) => {
+      const req = http.get(`http://127.0.0.1:${bridgePort}/`, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { body += c; });
+        res.on('end', () => resolve({ status: res.statusCode || 0, contentType: String(res.headers['content-type'] || ''), body }));
+      });
+      req.on('error', reject);
+    });
+    assert.strictEqual(uiRes.status, 200);
+    assert.ok(uiRes.contentType.includes('text/html'));
+    assert.ok(uiRes.body.includes('ScriptDeck Sidecar'));
+
+    // 2. Streams /api/events SSE transparently
+    const sseEvents: Array<{ type?: string; marker?: string }> = [];
+    const sseReq = http.get(`http://127.0.0.1:${bridgePort}/api/events`);
+    const sseRes = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      sseReq.once('response', resolve);
+      sseReq.once('error', reject);
+    });
+    assert.strictEqual(sseRes.statusCode, 200);
+    assert.ok(String(sseRes.headers['content-type'] || '').includes('text/event-stream'));
+
+    let buf = '';
+    sseRes.setEncoding('utf8');
+    sseRes.on('data', (chunk: string) => {
+      buf += chunk;
+      let idx = buf.indexOf('\n\n');
+      while (idx !== -1) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of block.split('\n')) {
+          if (line.startsWith('data: ')) {
+            try { sseEvents.push(JSON.parse(line.slice(6)) as { type?: string; marker?: string }); } catch {}
+          }
+        }
+        idx = buf.indexOf('\n\n');
+      }
+    });
+
+    for (let i = 0; i < 30 && !sseEvents.some((e) => e.type === 'sync'); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(sseEvents.some((e) => e.type === 'sync'));
+
+    singleton1.broadcast({ type: 'status', marker: 'bridge-sse-ok' });
+    for (let i = 0; i < 30 && !sseEvents.some((e) => e.marker === 'bridge-sse-ok'); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(sseEvents.some((e) => e.marker === 'bridge-sse-ok'));
+    sseReq.destroy();
+
+    // 3. Upstream port recovery when singleton1 stops and singleton2 starts on ensureTarget
+    await singleton1.stop();
+    const recoveredHealth = await httpJson<{ status: string; port: number }>(bridgePort, '/api/health');
+    assert.strictEqual(recoveredHealth.status, 200);
+    assert.strictEqual(recoveredHealth.body.port, currentTargetPort);
+  } finally {
+    await bridge.stop();
+    await singleton1.stop().catch(() => {});
+    await singleton2.stop().catch(() => {});
+  }
+});
+
 test('daemon-lifecycle: startParentWatcher invokes onOrphan when parent dies', () => {
   let parentAlive = true;
   let orphanTriggered = 0;

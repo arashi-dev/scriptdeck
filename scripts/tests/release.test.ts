@@ -140,20 +140,30 @@ test('generate-manifest: builds latest.json and SHA256SUMS.txt from platform arc
   }
 });
 
-test('package-release: stageAntigravityPluginFiles bundles rules, both skills, and root dist ui-bundle without hooks', () => {
+test('package-release: stageAntigravityPluginFiles bundles assets, rules, both skills, sidecar-ui, and mcp-app without hooks', () => {
   const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-stage-agy-'));
-  const tmpBundleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-ui-bundle-'));
+  const tmpUiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-native-ui-'));
   try {
     const srcAgy = path.resolve(import.meta.dirname, '../../apps/antigravity');
-    const fakeBundle = path.join(tmpBundleDir, 'ui-bundle.js');
-    fs.writeFileSync(fakeBundle, '// root dist ui bundle\n', 'utf8');
-    stageAntigravityPluginFiles(srcAgy, dest, { uiBundlePath: fakeBundle });
+    const fakeSidecarDir = path.join(tmpUiDir, 'sidecar-ui');
+    fs.mkdirSync(fakeSidecarDir, { recursive: true });
+    const fakeSidecarHtml = path.join(fakeSidecarDir, 'index.html');
+    const fakeMcpAppHtml = path.join(tmpUiDir, 'mcp-app.html');
+    fs.writeFileSync(fakeSidecarHtml, '<!doctype html><html><body>sidecar</body></html>', 'utf8');
+    fs.writeFileSync(fakeMcpAppHtml, '<!doctype html><html><body>mcp-app</body></html>', 'utf8');
+    stageAntigravityPluginFiles(srcAgy, dest, {
+      sidecarUiHtmlPath: fakeSidecarHtml,
+      mcpAppHtmlPath: fakeMcpAppHtml
+    });
 
     assert.strictEqual(fs.existsSync(path.join(dest, 'plugin.json')), true);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'assets', 'logo.svg')), true);
     assert.strictEqual(fs.existsSync(path.join(dest, 'rules', 'AGENTS.md')), true);
     assert.strictEqual(fs.existsSync(path.join(dest, 'skills', 'scriptdeck', 'SKILL.md')), true);
     assert.strictEqual(fs.existsSync(path.join(dest, 'skills', 'scriptdeck-setup', 'SKILL.md')), true);
-    assert.strictEqual(fs.existsSync(path.join(dest, 'dist', 'ui-bundle.js')), true);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'dist', 'sidecar-ui', 'index.html')), true);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'dist', 'mcp-app.html')), true);
+    assert.strictEqual(fs.existsSync(path.join(dest, 'dist', 'ui-bundle.js')), false);
     assert.strictEqual(fs.existsSync(path.join(dest, 'hooks.json')), false);
     assert.strictEqual(fs.existsSync(path.join(dest, 'hooks', 'pre-tool-use.mjs')), false);
 
@@ -161,20 +171,24 @@ test('package-release: stageAntigravityPluginFiles bundles rules, both skills, a
     assert.ok(parsed.outDir.endsWith(path.join('dist', 'releases')));
   } finally {
     fs.rmSync(dest, { recursive: true, force: true });
-    fs.rmSync(tmpBundleDir, { recursive: true, force: true });
+    fs.rmSync(tmpUiDir, { recursive: true, force: true });
   }
 });
 
 test('package-release: root build stages single-root dist/ including dist/packages/scriptdeck-npm', () => {
   const repoRoot = path.resolve(import.meta.dirname, '..', '..');
   const distNpm = path.join(repoRoot, 'dist', 'packages', 'scriptdeck-npm', 'package.json');
-  const distUi = path.join(repoRoot, 'dist', 'apps', 'antigravity', 'ui-bundle.js');
+  const distSidecarUi = path.join(repoRoot, 'dist', 'apps', 'antigravity', 'sidecar-ui', 'index.html');
+  const distMcpApp = path.join(repoRoot, 'dist', 'apps', 'antigravity', 'mcp-app.html');
   if (fs.existsSync(distNpm)) {
     const pkg = JSON.parse(fs.readFileSync(distNpm, 'utf8')) as { name?: string };
     assert.strictEqual(pkg.name, 'scriptdeck');
   }
-  if (fs.existsSync(distUi)) {
-    assert.ok(fs.statSync(distUi).size > 0);
+  if (fs.existsSync(distSidecarUi)) {
+    assert.ok(fs.statSync(distSidecarUi).size > 0);
+  }
+  if (fs.existsSync(distMcpApp)) {
+    assert.ok(fs.statSync(distMcpApp).size > 0);
   }
 });
 

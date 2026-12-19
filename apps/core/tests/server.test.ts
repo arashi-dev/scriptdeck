@@ -1,6 +1,7 @@
 import { test } from 'bun:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import os from 'node:os';
@@ -818,7 +819,8 @@ test('ScriptRunnerServer: propagates exposed ports through /api/ps, /api/scripts
   const srvScript = path.join(tmpDir, 'serve.ts');
   fs.writeFileSync(
     srvScript,
-    `import net from 'node:net';
+    `import http from 'node:http';
+import net from 'node:net';
 const s = net.createServer();
 s.listen(0, '127.0.0.1', () => {
   const a = s.address();
@@ -1074,6 +1076,174 @@ test('ScriptRunnerServer: broadcasts projects_changed and watches newly added pr
 
     ws.close();
   } finally {
+    pkgWatcher.stopWatching();
+    await server.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('ScriptRunnerServer: /api/events SSE streams sync, broadcasts, and cleans up disconnected clients', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-sse-test-'));
+  fs.writeFileSync(path.join(tmpRoot, 'package.json'), JSON.stringify({ name: 'sse-app', scripts: { hello: 'echo sse-ok' } }));
+  const pkgWatcher = new PackageWatcher(tmpRoot);
+  const procMgr = new ProcessManager(tmpRoot);
+  const notif = new NotificationService();
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    port: 0
+  });
+  const port = await server.start();
+
+  try {
+    const events: Array<{ type?: string; scriptName?: string; favorite?: boolean }> = [];
+    const sseReq = http.get(`http://127.0.0.1:${port}/api/events`);
+    const sseRes = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      sseReq.once('response', resolve);
+      sseReq.once('error', reject);
+    });
+    assert.strictEqual(sseRes.statusCode, 200);
+    assert.ok(String(sseRes.headers['content-type'] || '').includes('text/event-stream'));
+
+    let buffer = '';
+    sseRes.setEncoding('utf8');
+    sseRes.on('data', (chunk: string) => {
+      buffer += chunk;
+      let sepIdx = buffer.indexOf('\n\n');
+      while (sepIdx !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        for (const line of block.split('\n')) {
+          if (line.startsWith('data: ')) {
+            try {
+              events.push(JSON.parse(line.slice(6)) as (typeof events)[number]);
+            } catch {}
+          }
+        }
+        sepIdx = buffer.indexOf('\n\n');
+      }
+    });
+
+    for (let i = 0; i < 30 && !events.some((e) => e.type === 'sync'); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(events.some((e) => e.type === 'sync'), 'Expected initial sync event over SSE');
+    assert.strictEqual(server.sseClients.size, 1);
+
+    server.broadcast({ type: 'status', scriptName: 'hello' });
+    for (let i = 0; i < 30 && !events.some((e) => e.type === 'status' && e.scriptName === 'hello'); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(events.some((e) => e.type === 'status' && e.scriptName === 'hello'));
+
+    sseReq.destroy();
+    for (let i = 0; i < 30 && server.sseClients.size > 0; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.strictEqual(server.sseClients.size, 0);
+  } finally {
+    pkgWatcher.stopWatching();
+    await server.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('ScriptRunnerServer: tracks lastActiveProject on authoritative calls and exposes it in /api/projects and sync', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-last-active-'));
+  const defaultDir = path.join(tmpRoot, 'default-ws');
+  const projA = path.join(tmpRoot, 'proj-a');
+  const projB = path.join(tmpRoot, 'proj-b');
+  fs.mkdirSync(defaultDir, { recursive: true });
+  fs.mkdirSync(projA, { recursive: true });
+  fs.mkdirSync(projB, { recursive: true });
+  fs.writeFileSync(path.join(defaultDir, 'package.json'), JSON.stringify({ name: 'default-ws', scripts: { dev: 'echo def' } }));
+  fs.writeFileSync(path.join(projA, 'package.json'), JSON.stringify({ name: 'proj-a', scripts: { dev: 'echo a' } }));
+  fs.writeFileSync(path.join(projB, 'package.json'), JSON.stringify({ name: 'proj-b', scripts: { dev: 'echo b' } }));
+
+  const pkgWatcher = new PackageWatcher(defaultDir);
+  const procMgr = new ProcessManager(defaultDir);
+  const notif = new NotificationService();
+  const resolver = new ProjectResolver(defaultDir, { geminiDir: path.join(tmpRoot, '.gemini') });
+  resolver._addProjectAlias('ProjA', projA);
+  resolver._addProjectAlias('ProjB', projB);
+
+  const server = new ScriptRunnerServer({
+    packageWatcher: pkgWatcher,
+    processManager: procMgr,
+    notificationService: notif,
+    projectResolver: resolver,
+    port: 0
+  });
+  const port = await server.start();
+
+  try {
+    // 1. Initially null
+    const initialRes = await fetch(`http://127.0.0.1:${port}/api/projects`);
+    const initialJson = (await initialRes.json()) as { projects: unknown[]; lastActiveProject: { dir: string } | null };
+    assert.strictEqual(initialJson.lastActiveProject, null);
+
+    // 2. Non-authoritative fallback call (no ?project=) leaves lastActiveProject null
+    await fetch(`http://127.0.0.1:${port}/api/scripts`);
+    const afterFallback = (await (await fetch(`http://127.0.0.1:${port}/api/projects`)).json()) as {
+      lastActiveProject: { dir: string } | null;
+    };
+    assert.strictEqual(afterFallback.lastActiveProject, null);
+
+    // 3. Authoritative call updates lastActiveProject
+    await fetch(`http://127.0.0.1:${port}/api/scripts?project=${encodeURIComponent(projA)}`);
+    const afterA = (await (await fetch(`http://127.0.0.1:${port}/api/projects`)).json()) as {
+      lastActiveProject: { dir: string; labels: string[]; updatedAt: number } | null;
+    };
+    assert.ok(afterA.lastActiveProject);
+    assert.strictEqual(afterA.lastActiveProject.dir.toLowerCase(), fs.realpathSync.native(projA).toLowerCase());
+    assert.ok(typeof afterA.lastActiveProject.updatedAt === 'number');
+
+    // 4. Subsequent non-authoritative call preserves ProjA
+    await fetch(`http://127.0.0.1:${port}/api/scripts`);
+    const afterUnscoped = (await (await fetch(`http://127.0.0.1:${port}/api/projects`)).json()) as {
+      lastActiveProject: { dir: string } | null;
+    };
+    assert.strictEqual(afterUnscoped.lastActiveProject?.dir.toLowerCase(), fs.realpathSync.native(projA).toLowerCase());
+
+    // 5. Passive Sidecar UI browse header does not overwrite lastActiveProject
+    await fetch(`http://127.0.0.1:${port}/api/scripts?project=${encodeURIComponent(projB)}`, {
+      headers: { 'X-ScriptDeck-Source': 'ui-browse' }
+    });
+    const afterBrowse = (await (await fetch(`http://127.0.0.1:${port}/api/projects`)).json()) as {
+      lastActiveProject: { dir: string } | null;
+    };
+    assert.strictEqual(afterBrowse.lastActiveProject?.dir.toLowerCase(), fs.realpathSync.native(projA).toLowerCase());
+
+    // 6. SSE initial sync event includes lastActiveProject
+    const sseReq = http.get(`http://127.0.0.1:${port}/api/events`);
+    const syncEvent = await new Promise<{ type?: string; lastActiveProject?: { dir: string } | null }>((resolve, reject) => {
+      sseReq.once('error', reject);
+      sseReq.once('response', (res) => {
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          buf += chunk;
+          let idx = buf.indexOf('\n\n');
+          while (idx !== -1) {
+            const block = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            for (const line of block.split('\n')) {
+              if (line.startsWith('data: ')) {
+                sseReq.destroy();
+                resolve(JSON.parse(line.slice(6)) as { type?: string; lastActiveProject?: { dir: string } | null });
+                return;
+              }
+            }
+            idx = buf.indexOf('\n\n');
+          }
+        });
+      });
+    });
+    assert.strictEqual(syncEvent.type, 'sync');
+    assert.strictEqual(syncEvent.lastActiveProject?.dir.toLowerCase(), fs.realpathSync.native(projA).toLowerCase());
+  } finally {
+    resolver.stopWatching();
     pkgWatcher.stopWatching();
     await server.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });

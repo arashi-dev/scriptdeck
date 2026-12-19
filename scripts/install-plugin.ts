@@ -12,7 +12,7 @@ const home = os.homedir();
 const configDir = path.join(home, '.gemini', 'config');
 const pluginsDir = path.join(configDir, 'plugins');
 const sidecarsDir = path.join(configDir, 'sidecars');
-const mcpConfigPath = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
+const mcpConfigPath = path.join(configDir, 'mcp_config.json');
 
 const monorepoRoot = path.resolve(__dirname, '..');
 const sourcePluginDir = path.join(monorepoRoot, 'apps', 'antigravity');
@@ -64,7 +64,19 @@ try {
     restart_policy: 'always',
     display_name: 'ScriptDeck Daemon',
     description: 'Background script runner, package watcher, and command deck for ScriptDeck.',
-    has_web_ui: false
+    has_web_ui: true,
+    ui_config: {
+      display_name: 'ScriptDeck',
+      views: [
+        {
+          title: 'ScriptDeck',
+          path: '/',
+          entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
+          show_in_toolbar: true,
+          hide_floating_composer: true
+        }
+      ]
+    }
   };
   fs.writeFileSync(path.join(targetSidecarDir, 'sidecar.json'), JSON.stringify(sidecarConfig, null, 2), 'utf8');
   console.log(`✅ Sidecar config written: ${path.join(targetSidecarDir, 'sidecar.json')}`);
@@ -91,10 +103,20 @@ try {
     for (const file of hubFiles) {
       try {
         const hub = JSON.parse(fs.readFileSync(path.join(daemonDir, file), 'utf8')) as {
+          pid?: number;
           httpPort?: number;
           csrfToken?: string;
         };
-        if (hub.httpPort && hub.csrfToken) {
+        let pidAlive = false;
+        if (typeof hub.pid === 'number' && Number.isInteger(hub.pid) && hub.pid > 0) {
+          try {
+            process.kill(hub.pid, 0);
+            pidAlive = true;
+          } catch {
+            pidAlive = false;
+          }
+        }
+        if (pidAlive && hub.httpPort && hub.csrfToken) {
           const req = http.request({
             hostname: '127.0.0.1',
             port: hub.httpPort,

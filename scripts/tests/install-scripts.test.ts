@@ -65,9 +65,10 @@ test('install.ps1 / install.sh: syntax checks and end-to-end install against loc
   let closeServer: (() => void) | undefined;
   try {
     fs.mkdirSync(path.join(fakeHome, '.gemini', 'config'), { recursive: true });
+    fs.mkdirSync(path.join(payloadDir, 'apps', 'antigravity', 'assets'), { recursive: true });
     fs.mkdirSync(path.join(payloadDir, 'apps', 'antigravity', 'skills', 'scriptdeck'), { recursive: true });
     fs.mkdirSync(path.join(payloadDir, 'apps', 'antigravity', 'skills', 'scriptdeck-setup'), { recursive: true });
-    fs.mkdirSync(path.join(payloadDir, 'apps', 'antigravity', 'dist'), { recursive: true });
+    fs.mkdirSync(path.join(payloadDir, 'apps', 'antigravity', 'dist', 'sidecar-ui'), { recursive: true });
     fs.mkdirSync(path.join(payloadDir, 'apps', 'core', 'dist'), { recursive: true });
     fs.mkdirSync(path.join(payloadDir, 'apps', 'cli', 'dist', 'bin'), { recursive: true });
     fs.mkdirSync(path.join(payloadDir, 'apps', 'cli', 'dist', 'src'), { recursive: true });
@@ -124,9 +125,11 @@ test('install.ps1 / install.sh: syntax checks and end-to-end install against loc
     );
 
     fs.writeFileSync(path.join(payloadDir, 'apps', 'antigravity', 'plugin.json'), JSON.stringify({ name: 'scriptdeck', version: '1.9.0' }), 'utf8');
+    fs.writeFileSync(path.join(payloadDir, 'apps', 'antigravity', 'assets', 'logo.svg'), '<svg></svg>', 'utf8');
     fs.writeFileSync(path.join(payloadDir, 'apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'), '# Skill', 'utf8');
     fs.writeFileSync(path.join(payloadDir, 'apps', 'antigravity', 'skills', 'scriptdeck-setup', 'SKILL.md'), '# Setup Skill', 'utf8');
-    fs.writeFileSync(path.join(payloadDir, 'apps', 'antigravity', 'dist', 'ui-bundle.js'), '// ui', 'utf8');
+    fs.writeFileSync(path.join(payloadDir, 'apps', 'antigravity', 'dist', 'sidecar-ui', 'index.html'), '<!doctype html>', 'utf8');
+    fs.writeFileSync(path.join(payloadDir, 'apps', 'antigravity', 'dist', 'mcp-app.html'), '<!doctype html>', 'utf8');
     fs.writeFileSync(path.join(payloadDir, 'apps', 'core', 'dist', 'index.js'), '// core', 'utf8');
     fs.writeFileSync(path.join(payloadDir, 'apps', 'cli', 'dist', 'bin', 'scriptdeck.js'), '// cli', 'utf8');
 
@@ -202,9 +205,10 @@ test('install.ps1 / install.sh: syntax checks and end-to-end install against loc
     assert.ok(fs.existsSync(path.join(scriptdeckHome, 'config.yaml')));
     assert.ok(fs.existsSync(path.join(scriptdeckHome, 'bin', 'scriptdeck.cmd')));
     assert.ok(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'scriptdeck', 'plugin.json')));
+    assert.ok(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'scriptdeck', 'assets', 'logo.svg')));
     assert.ok(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'scriptdeck', 'skills', 'scriptdeck-setup', 'SKILL.md')));
     assert.ok(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'sidecars', 'scriptdeck', 'sidecar.json')));
-    assert.ok(fs.existsSync(path.join(fakeHome, '.gemini', 'skills', 'scriptdeck-setup', 'SKILL.md')));
+    assert.strictEqual(fs.existsSync(path.join(fakeHome, '.gemini', 'skills', 'scriptdeck-setup', 'SKILL.md')), false);
   } finally {
     if (closeServer) closeServer();
     try { fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}

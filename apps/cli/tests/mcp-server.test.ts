@@ -523,3 +523,129 @@ test('mcp-server: includes exposed ports on list_scripts, list_projects, and det
   const runRes = await handleRunScript(mockClient, { script: 'dev', project: '/proj', detach: true });
   assert.deepStrictEqual(runRes.ports, samplePorts);
 });
+
+test('mcp-server: advertises resources capability, serves ui://scriptdeck/deck.html, and handles command_deck + app-only tools', async () => {
+  const sent: Array<{
+    id?: unknown;
+    error?: { code?: number; message?: string };
+    result?: {
+      capabilities?: { tools?: unknown; resources?: unknown };
+      tools?: Array<{ name: string; _meta?: Record<string, unknown> }>;
+      resources?: Array<{ uri: string; mimeType: string }>;
+      contents?: Array<{ uri: string; mimeType: string; text: string }>;
+      structuredContent?: Record<string, unknown>;
+      isError?: boolean;
+    };
+  }> = [];
+
+  const toggled: Array<{ script: string; project?: string | null }> = [];
+  const stoppedAll: Array<string | null> = [];
+  const viewStates: Array<Record<string, unknown>> = [];
+
+  const mockClient: McpClientLike = {
+    getProjects: async () => ({ projects: [{ label: 'proj-a', dir: '/proj-a' }] }),
+    getPs: async () => ({ scripts: [{ name: 'dev', status: 'running', pid: 901 }] }),
+    getScripts: async () => ({
+      dir: '/proj-a',
+      packageManager: 'pnpm',
+      scripts: [{ name: 'dev', command: 'vite', status: 'running', isFavorite: true }]
+    }),
+    toggleFavorite: async (script, project) => {
+      toggled.push({ script, ...(project !== undefined ? { project } : {}) });
+      return { ok: true, isFavorite: true, favorites: [script] };
+    },
+    stopAll: async (project) => {
+      stoppedAll.push(project ?? null);
+      return { ok: true, stoppedScripts: ['dev'] };
+    },
+    setViewState: async (patch) => {
+      viewStates.push(patch as Record<string, unknown>);
+      return { ok: true };
+    },
+    getUpdateStatus: async () => ({ currentVersion: '1.4.1', updateAvailable: false }),
+    applyUpdate: async () => ({ ok: true })
+  };
+
+  const fakeHtmlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-mcp-app-html-'));
+  const fakeHtmlPath = path.join(fakeHtmlDir, 'mcp-app.html');
+  fs.writeFileSync(fakeHtmlPath, '<!doctype html><html><body>MCP Deck</body></html>', 'utf8');
+
+  try {
+    const server = new McpServer(mockClient, (res) => sent.push(res as (typeof sent)[number]), null, fakeHtmlPath);
+
+    await server.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    assert.ok(sent[0]?.result?.capabilities?.tools);
+    assert.ok(sent[0]?.result?.capabilities?.resources);
+
+    await server.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    const deckTool = sent[1]?.result?.tools?.find((t) => t.name === 'scriptdeck_command_deck');
+    assert.ok(deckTool);
+    const uiMeta = deckTool?._meta?.ui as { resourceUri?: string } | undefined;
+    const agyMeta = deckTool?._meta?.['com.google.antigravity/ui'] as { entrypoints?: Array<{ type: string }> } | undefined;
+    assert.strictEqual(uiMeta?.resourceUri, 'ui://scriptdeck/deck.html');
+    assert.deepStrictEqual(
+      agyMeta?.entrypoints?.map((e) => e.type),
+      ['global', 'aux_pane']
+    );
+
+    const favTool = sent[1]?.result?.tools?.find((t) => t.name === 'scriptdeck_toggle_favorite');
+    assert.deepStrictEqual((favTool?._meta?.ui as { visibility?: string[] })?.visibility, ['app']);
+
+    await server.handleMessage({ jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} });
+    assert.strictEqual(sent[2]?.result?.resources?.[0]?.uri, 'ui://scriptdeck/deck.html');
+    assert.strictEqual(sent[2]?.result?.resources?.[0]?.mimeType, 'text/html;profile=mcp-app');
+
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'resources/read',
+      params: { uri: 'ui://scriptdeck/deck.html' }
+    });
+    assert.strictEqual(sent[3]?.result?.contents?.[0]?.mimeType, 'text/html;profile=mcp-app');
+    assert.ok(sent[3]?.result?.contents?.[0]?.text.includes('MCP Deck'));
+
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'resources/read',
+      params: { uri: 'ui://unknown' }
+    });
+    assert.strictEqual(sent[4]?.error?.code, -32602);
+
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'scriptdeck_command_deck', arguments: {} }
+    });
+    assert.strictEqual(sent[5]?.result?.isError, false);
+    assert.strictEqual((sent[5]?.result?.structuredContent?.projects as Array<{ label: string }>)?.[0]?.label, 'proj-a');
+
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'scriptdeck_toggle_favorite', arguments: { script: 'dev', project: '/proj-a' } }
+    });
+    assert.strictEqual(toggled[0]?.script, 'dev');
+    assert.strictEqual(sent[6]?.result?.structuredContent?.isFavorite, true);
+
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: { name: 'scriptdeck_set_view_state', arguments: { activeScript: 'dev', project: '/proj-a', isFocused: true } }
+    });
+    assert.strictEqual(viewStates[0]?.activeScript, 'dev');
+
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'scriptdeck_stop_all', arguments: {} }
+    });
+    assert.strictEqual(stoppedAll.length, 1);
+  } finally {
+    fs.rmSync(fakeHtmlDir, { recursive: true, force: true });
+  }
+});

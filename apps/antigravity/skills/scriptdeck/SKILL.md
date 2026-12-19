@@ -57,3 +57,6 @@ Terminate a running process tree or send interactive stdin (`"y\n"`, prompt answ
 
 ### 5. `scriptdeck_list_projects` & `scriptdeck_get_config`
 List known projects / active processes across workspaces (`scriptdeck_list_projects`) or inspect effective and raw `.scriptdeck.yaml` settings (`scriptdeck_get_config`).
+
+### 6. Native Antigravity UI (`sidecar://scriptdeck/` & `scriptdeck_command_deck`)
+When the user asks to open or view the ScriptDeck UI in Antigravity, you can link to `[ScriptDeck](sidecar://scriptdeck/)` (opens the native Sidecar Aux Pane, automatically pinning the active chat's project when Antigravity passes `conversationId`), link directly to a specific project via `[ScriptDeck](sidecar://scriptdeck/?project=<workspace-absolute-path>)` (pins that workspace as the sticky first tab), or invoke `scriptdeck_command_deck` (renders the interactive MCP App deck in the Antigravity sidebar or aux pane).

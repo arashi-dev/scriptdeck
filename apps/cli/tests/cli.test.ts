@@ -135,6 +135,7 @@ test('cli: rules subcommand manages global rules with JSON, dry-run, and cleanup
   const homeDir = path.join(tmpRoot, 'home');
   const repoDir = path.join(tmpRoot, 'repo');
   fs.mkdirSync(path.join(homeDir, '.gemini'), { recursive: true });
+  fs.writeFileSync(path.join(homeDir, '.gemini', 'settings.json'), '{}', 'utf8');
   fs.mkdirSync(repoDir, { recursive: true });
 
   const runtimeOpts = { homeDir, platform: 'linux', appDataDir: '', cwd: repoDir };
@@ -169,7 +170,7 @@ test('cli: rules subcommand manages global rules with JSON, dry-run, and cleanup
       targets: Array<{ id: string; status: string }>;
     };
     assert.strictEqual(globalStatus.globalRulesEnabled, true);
-    assert.strictEqual(globalStatus.targets.find((t) => t.id === 'antigravity')?.status, 'installed');
+    assert.strictEqual(globalStatus.targets.find((t) => t.id === 'gemini')?.status, 'installed');
 
     // 4. disable --dry-run does not mutate disk
     capturedLog = '';

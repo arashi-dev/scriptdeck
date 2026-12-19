@@ -130,12 +130,13 @@ test('agent-rules: Windsurf global_rules.md enforces 6000-byte size cap without 
 test('agent-rules: global discovery only writes detected clients and respects --target filter', () => {
   withTempDir((homeDir) => {
     fs.mkdirSync(path.join(homeDir, '.gemini'), { recursive: true });
+    fs.writeFileSync(path.join(homeDir, '.gemini', 'settings.json'), '{}', 'utf8');
     fs.mkdirSync(path.join(homeDir, '.codex'), { recursive: true });
 
     const detected = getGlobalRuleTargets({ homeDir, platform: 'linux', appDataDir: '' });
     assert.deepStrictEqual(
       detected.map((d) => d.id),
-      ['antigravity', 'codex']
+      ['gemini', 'codex']
     );
 
     const filtered = getGlobalRuleTargets({
@@ -169,9 +170,9 @@ test('agent-rules: global discovery only writes detected clients and respects --
       platform: 'linux',
       appDataDir: ''
     });
-    const antigravityStatus = statusRes.targets?.find((t) => t.id === 'antigravity');
+    const geminiStatus = statusRes.targets?.find((t) => t.id === 'gemini');
     const claudeStatus = statusRes.targets?.find((t) => t.id === 'claude');
-    assert.strictEqual(antigravityStatus?.status, 'installed');
+    assert.strictEqual(geminiStatus?.status, 'installed');
     assert.strictEqual(claudeStatus?.status, 'client_not_detected');
 
     // Disabling global cleans up and updates config.yaml

@@ -4,12 +4,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "bun build ./src/injector/index.ts --outfile ../../dist/apps/antigravity/ui-bundle.js --target browser --watch",
-    "build": "node -e \"require('fs').mkdirSync('../../dist/apps/antigravity',{recursive:true})\" && bun build ./src/injector/index.ts --outfile ../../dist/apps/antigravity/ui-bundle.js --target browser",
+    "dev": "bun run scripts/build-ui.ts",
+    "build": "bun run scripts/build-ui.ts",
     "test": "bun test tests",
     "lint": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit"
   },
   "dependencies": {
     "@scriptdeck/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4"
   }
 }

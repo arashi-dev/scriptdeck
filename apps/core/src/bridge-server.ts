@@ -7,6 +7,8 @@ export interface SidecarBridgeServerOptions {
   getTargetPort: () => number | null | undefined | Promise<number | null | undefined>;
   ensureTarget?: (() => Promise<number | null | undefined>) | null | undefined;
   upstreamConnectTimeoutMs?: number | undefined;
+  getSidecarUiHtml?: (() => string | null) | null | undefined;
+  resolveConversationProjectId?: ((conversationId: string) => Promise<string | null>) | null | undefined;
 }
 
 interface PendingMessage {
@@ -30,6 +32,8 @@ export class SidecarBridgeServer {
   getTargetPort: () => number | null | undefined | Promise<number | null | undefined>;
   ensureTarget: (() => Promise<number | null | undefined>) | null;
   upstreamConnectTimeoutMs: number;
+  getSidecarUiHtml: (() => string | null) | null;
+  resolveConversationProjectId: ((conversationId: string) => Promise<string | null>) | null;
   actualPort: number | null;
   httpServer: http.Server | null;
   wss: WebSocketServer | null;
@@ -39,12 +43,17 @@ export class SidecarBridgeServer {
     port = 0,
     getTargetPort,
     ensureTarget = null,
-    upstreamConnectTimeoutMs = 3000
+    upstreamConnectTimeoutMs = 3000,
+    getSidecarUiHtml = null,
+    resolveConversationProjectId = null
   }: SidecarBridgeServerOptions) {
     this.desiredPort = port;
     this.getTargetPort = getTargetPort;
     this.ensureTarget = ensureTarget;
     this.upstreamConnectTimeoutMs = upstreamConnectTimeoutMs;
+    this.getSidecarUiHtml = typeof getSidecarUiHtml === 'function' ? getSidecarUiHtml : null;
+    this.resolveConversationProjectId =
+      typeof resolveConversationProjectId === 'function' ? resolveConversationProjectId : null;
     this.actualPort = null;
     this.httpServer = null;
     this.wss = null;
@@ -108,7 +117,12 @@ export class SidecarBridgeServer {
     }
 
     const headers: http.OutgoingHttpHeaders = { ...req.headers, host: `127.0.0.1:${targetPort}` };
+    const isSse = typeof req.url === 'string' && req.url.split('?')[0] === '/api/events';
     let tcpConnected = false;
+
+    if (isSse) {
+      req.socket?.setTimeout?.(0);
+    }
 
     const proxyReq = http.request(
       {
@@ -120,9 +134,19 @@ export class SidecarBridgeServer {
       },
       (proxyRes) => {
         res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+        if (typeof res.flushHeaders === 'function') {
+          res.flushHeaders();
+        }
         proxyRes.pipe(res);
       }
     );
+
+    const abortUpstream = () => {
+      if (!res.writableEnded && !proxyReq.destroyed) {
+        try { proxyReq.destroy(); } catch {}
+      }
+    };
+    res.once('close', abortUpstream);
 
     proxyReq.on('socket', (socket) => {
       if (!socket.connecting) {
@@ -165,6 +189,68 @@ export class SidecarBridgeServer {
   start(): Promise<number> {
     return new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => {
+        const method = (req.method || 'GET').toUpperCase();
+        const pathname = (req.url || '/').split('?')[0] || '/';
+        if ((method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '/index.html' || pathname === '/panel.html')) {
+          const debugHost = process.env.SCRIPTDECK_DEBUG_HOST_CONTEXT === '1';
+          if (debugHost) {
+            const safeHeaders = Object.fromEntries(
+              Object.entries(req.headers).filter(([k]) => !/authorization|cookie|token/i.test(k))
+            );
+            console.log(
+              '[scriptdeck:debug-host-context] bridge request',
+              JSON.stringify({ method, url: req.url, headers: safeHeaders })
+            );
+          }
+
+          void (async () => {
+            const rawHtml = this.getSidecarUiHtml?.() || null;
+            if (!rawHtml) {
+              res.writeHead(503, {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-store'
+              });
+              res.end(
+                method === 'HEAD'
+                  ? undefined
+                  : '<!doctype html><html><body><p>ScriptDeck Sidecar Web UI bundle is not built.</p></body></html>'
+              );
+              return;
+            }
+
+            const injectedScripts: string[] = [];
+            if (debugHost) {
+              injectedScripts.push('window.__SCRIPTDECK_DEBUG_HOST_CONTEXT__ = true;');
+            }
+
+            if (method === 'GET' && this.resolveConversationProjectId && req.url) {
+              try {
+                const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+                const hasExplicitProject = Boolean(parsedUrl.searchParams.get('project'));
+                const conversationId = parsedUrl.searchParams.get('conversationId');
+                if (!hasExplicitProject && conversationId) {
+                  const hostProjectId = await this.resolveConversationProjectId(conversationId);
+                  if (hostProjectId) {
+                    const serialized = JSON.stringify(hostProjectId).replace(/</g, '\\u003c');
+                    injectedScripts.push(`window.__SCRIPTDECK_HOST_PROJECT_ID__ = ${serialized};`);
+                  }
+                }
+              } catch {}
+            }
+
+            const html =
+              injectedScripts.length > 0
+                ? rawHtml.replace('</head>', `<script>${injectedScripts.join('')}</script></head>`)
+                : rawHtml;
+            res.writeHead(200, {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Cache-Control': 'no-store'
+            });
+            res.end(method === 'HEAD' ? undefined : html);
+          })();
+          return;
+        }
+
         void (async () => {
           try {
             const targetPort = await this._resolveTargetPort();

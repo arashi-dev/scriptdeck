@@ -264,7 +264,7 @@ async function startShowcaseServer(WebSocketServer: WsServerConstructor) {
   return { server, wss, port, dataset };
 }
 
-function buildIdeShellHtml(port: number): string {
+function _buildIdeShellHtml(_port: number): string {
   const rows = [
     { name: 'acme-web', color: '#60a5fa', subtitle: 'pnpm workspace · 5 scripts' },
     { name: 'api-gateway', color: '#34d399', subtitle: 'uv Python · 3 scripts' },
@@ -358,7 +358,7 @@ function buildIdeShellHtml(port: number): string {
 }</pre>
   </main>
   <script>
-    window.__AGY_SCRIPTS_PORT__ = ${port};
+    window.__AGY_SCRIPTS_PORT__ = ${_port};
     window.__SCRIPTDECK_VERSION__ = "1.1.0";
     window.__SCRIPTDECK_INSTALL_MODE__ = "staged";
   </script>
@@ -433,7 +433,7 @@ async function captureAll(): Promise<void> {
 
   console.log('[screenshots] Building UI bundle...');
   execSync('pnpm --filter @scriptdeck/antigravity build', { cwd: monorepoRoot, stdio: 'inherit' });
-  const uiBundleCode = fs.readFileSync(path.join(monorepoRoot, 'dist', 'apps', 'antigravity', 'ui-bundle.js'), 'utf8');
+  const sidecarUiHtml = fs.readFileSync(path.join(monorepoRoot, 'dist', 'apps', 'antigravity', 'sidecar-ui', 'index.html'), 'utf8');
 
   const exePath = findBrowserExecutable();
   if (!exePath) {
@@ -442,7 +442,7 @@ async function captureAll(): Promise<void> {
   console.log(`[screenshots] Using browser: ${exePath}`);
 
   const WebSocketServer = await loadWebSocketServer();
-  const { server, wss, port, dataset } = await startShowcaseServer(WebSocketServer);
+  const { server, wss, port: _port, dataset } = await startShowcaseServer(WebSocketServer);
 
   const browser = await chromium.launch({
     executablePath: exePath,
@@ -455,8 +455,7 @@ async function captureAll(): Promise<void> {
       deviceScaleFactor: 2
     });
     const page = await context.newPage();
-    await page.setContent(buildIdeShellHtml(port));
-    await page.addScriptTag({ content: uiBundleCode });
+    await page.setContent(sidecarUiHtml);
 
     await page.waitForSelector('.agy-scripts-trigger-btn[data-project="acme-web"]', { timeout: 5000 });
     await page.waitForSelector('.agy-project-task-badge[data-project="acme-web"]', { timeout: 5000 });

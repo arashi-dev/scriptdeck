@@ -97,6 +97,9 @@ export class ScriptRunnerServer {
   httpServer: http.Server | null;
   wss: WebSocketServer | null;
   wsHeartbeatTimer: ReturnType<typeof setInterval> | null;
+  sseClients: Set<http.ServerResponse>;
+  sseHeartbeatTimer: ReturnType<typeof setInterval> | null;
+  lastActiveProject: { dir: string; labels: string[]; updatedAt: number } | null;
   private aliveClients: WeakMap<WebSocket, boolean>;
 
   constructor({
@@ -136,6 +139,9 @@ export class ScriptRunnerServer {
     this.httpServer = null;
     this.wss = null;
     this.wsHeartbeatTimer = null;
+    this.sseClients = new Set();
+    this.sseHeartbeatTimer = null;
+    this.lastActiveProject = null;
     this.aliveClients = new WeakMap();
 
     this.setupListeners();
@@ -307,15 +313,50 @@ export class ScriptRunnerServer {
     return { ok: true, cfg, policy };
   }
 
+  private _buildSyncPayload(): Record<string, unknown> {
+    const projects = typeof this.projectResolver.listProjects === 'function'
+      ? this.projectResolver.listProjects()
+      : [];
+    const activeStatuses = this.processManager.getAllScriptStatuses();
+    const statuses = Object.values(activeStatuses)
+      .filter((info) => info && info.status && info.status !== 'idle')
+      .map((info) => this._enrichStatusInfo(info));
+    const runtimeMeta = this.getRuntimeMeta();
+    return {
+      type: WS_EVENT_TYPES.SYNC,
+      projects,
+      lastActiveProject: this.lastActiveProject,
+      statuses,
+      version: runtimeMeta.version,
+      installMode: runtimeMeta.installMode,
+      updateInfo: this.latestUpdateInfo
+    };
+  }
+
   /**
-   * Broadcasts JSON event to all connected WebSocket clients.
+   * Broadcasts JSON event to all connected WebSocket and SSE clients.
    */
   broadcast(msg: Record<string, unknown>): void {
-    if (!this.wss) return;
     const data = JSON.stringify(msg);
-    for (const client of this.wss.clients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(data);
+    if (this.wss) {
+      for (const client of this.wss.clients) {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(data);
+        }
+      }
+    }
+    if (this.sseClients.size > 0) {
+      const frame = `data: ${data}\n\n`;
+      for (const clientRes of Array.from(this.sseClients)) {
+        if (clientRes.writableEnded || clientRes.destroyed) {
+          this.sseClients.delete(clientRes);
+          continue;
+        }
+        try {
+          clientRes.write(frame);
+        } catch {
+          this.sseClients.delete(clientRes);
+        }
       }
     }
   }
@@ -329,7 +370,7 @@ export class ScriptRunnerServer {
         // Enable CORS for CDP injected script and Aux Pane iframe
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-ScriptDeck-Source');
 
         if (req.method === 'OPTIONS') {
           res.writeHead(204);
@@ -341,8 +382,11 @@ export class ScriptRunnerServer {
         const projectParam = url.searchParams.get('project');
 
         // Resolve working directory and authority flag for this request
-        const resolveTargetContext = (proj: string | null = projectParam): { targetDir: string; authoritativeDir: boolean } =>
-          this._resolveTargetContext(proj);
+        const resolveTargetContext = (proj: string | null = projectParam): { targetDir: string; authoritativeDir: boolean } => {
+          const ctx = this._resolveTargetContext(proj);
+          this._recordLastActiveProject(req, proj, ctx.targetDir, ctx.authoritativeDir);
+          return ctx;
+        };
         const resolveTargetDir = () => resolveTargetContext().targetDir;
 
         // REST API: Health check
@@ -487,7 +531,7 @@ export class ScriptRunnerServer {
         if (url.pathname === '/api/projects' && req.method === 'GET') {
           const projects = this.projectResolver.listProjects();
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ projects }));
+          res.end(JSON.stringify({ projects, lastActiveProject: this.lastActiveProject }));
           return;
         }
 
@@ -1062,6 +1106,29 @@ export class ScriptRunnerServer {
           return;
         }
 
+        // SSE API: Live event stream
+        if (url.pathname === '/api/events' && req.method === 'GET') {
+          req.socket?.setTimeout?.(0);
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no'
+          });
+          res.write(': connected\n\n');
+          this.sseClients.add(res);
+          try {
+            res.write(`data: ${JSON.stringify(this._buildSyncPayload())}\n\n`);
+          } catch {}
+
+          const cleanup = () => {
+            this.sseClients.delete(res);
+          };
+          req.once('close', cleanup);
+          res.once('close', cleanup);
+          return;
+        }
+
         // REST API: View state reporting
         if (url.pathname === '/api/view-state' && req.method === 'POST') {
           let body = '';
@@ -1106,25 +1173,7 @@ export class ScriptRunnerServer {
 
         // Send initial project catalog and active/non-idle script statuses snapshot
         try {
-          const projects = typeof this.projectResolver.listProjects === 'function'
-            ? this.projectResolver.listProjects()
-            : [];
-          const activeStatuses = this.processManager.getAllScriptStatuses();
-          const statuses = Object.values(activeStatuses)
-            .filter((info) => info && info.status && info.status !== 'idle')
-            .map((info) => this._enrichStatusInfo(info));
-
-          const runtimeMeta = this.getRuntimeMeta();
-          ws.send(
-            JSON.stringify({
-              type: WS_EVENT_TYPES.SYNC,
-              projects,
-              statuses,
-              version: runtimeMeta.version,
-              installMode: runtimeMeta.installMode,
-              updateInfo: this.latestUpdateInfo
-            })
-          );
+          ws.send(JSON.stringify(this._buildSyncPayload()));
         } catch {}
 
         ws.on('message', (msg) => {
@@ -1207,6 +1256,24 @@ export class ScriptRunnerServer {
         if (typeof this.wsHeartbeatTimer.unref === 'function') {
           this.wsHeartbeatTimer.unref();
         }
+
+        if (this.sseHeartbeatTimer) clearInterval(this.sseHeartbeatTimer);
+        this.sseHeartbeatTimer = setInterval(() => {
+          for (const clientRes of Array.from(this.sseClients)) {
+            if (clientRes.writableEnded || clientRes.destroyed) {
+              this.sseClients.delete(clientRes);
+              continue;
+            }
+            try {
+              clientRes.write(': keepalive\n\n');
+            } catch {
+              this.sseClients.delete(clientRes);
+            }
+          }
+        }, this.wsHeartbeatIntervalMs);
+        if (typeof this.sseHeartbeatTimer.unref === 'function') {
+          this.sseHeartbeatTimer.unref();
+        }
       }
 
       const tryListen = (portToTry: number) => {
@@ -1233,6 +1300,23 @@ export class ScriptRunnerServer {
 
       tryListen(this.desiredPort);
     });
+  }
+
+  private _recordLastActiveProject(
+    req: http.IncomingMessage,
+    projectParam: string | null,
+    targetDir: string,
+    authoritativeDir: boolean
+  ): void {
+    if (!authoritativeDir || !targetDir) return;
+    const source = String(req.headers['x-scriptdeck-source'] || '').trim().toLowerCase();
+    if (source === 'ui-browse') return;
+    const meta = this._resolveProjectMeta(projectParam, targetDir);
+    this.lastActiveProject = {
+      dir: meta.dir || targetDir,
+      labels: meta.labels || [],
+      updatedAt: Date.now()
+    };
   }
 
   private _resolveTargetContext(proj: string | null): { targetDir: string; authoritativeDir: boolean } {
@@ -1266,6 +1350,14 @@ export class ScriptRunnerServer {
       clearInterval(this.wsHeartbeatTimer);
       this.wsHeartbeatTimer = null;
     }
+    if (this.sseHeartbeatTimer) {
+      clearInterval(this.sseHeartbeatTimer);
+      this.sseHeartbeatTimer = null;
+    }
+    for (const clientRes of Array.from(this.sseClients)) {
+      try { clientRes.end(); } catch {}
+    }
+    this.sseClients.clear();
     return new Promise((resolve) => {
       if (this.wss) {
         for (const client of this.wss.clients) {

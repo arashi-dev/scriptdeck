@@ -212,6 +212,7 @@ test('installer: resolveSelectedAgents and resolveDefaultAllowed support TTY che
 test('installer: configureGlobalAgentRules persists opt-out in config.yaml and non-TTY defaults to enabled', async () => {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-setup-rules-'));
   fs.mkdirSync(path.join(homeDir, '.gemini'), { recursive: true });
+  fs.writeFileSync(path.join(homeDir, '.gemini', 'settings.json'), '{}', 'utf8');
   fs.mkdirSync(path.join(homeDir, '.codex'), { recursive: true });
 
   try {
@@ -262,6 +263,7 @@ test('installer: configureGlobalAgentRules persists opt-out in config.yaml and n
     const homeDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-setup-nontty-'));
     try {
       fs.mkdirSync(path.join(homeDir2, '.gemini'), { recursive: true });
+      fs.writeFileSync(path.join(homeDir2, '.gemini', 'settings.json'), '{}', 'utf8');
       const res = await configureGlobalAgentRules({
         homeDir: homeDir2,
         platform: 'linux',
@@ -287,7 +289,7 @@ test('installer: setupAgent in staged mode writes launchers, 9-client MCP, both 
   try {
     fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck'), { recursive: true });
     fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup'), { recursive: true });
-    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'sidecar-ui'), { recursive: true });
     fs.mkdirSync(path.join(stagedRoot, 'apps', 'core', 'dist'), { recursive: true });
     fs.mkdirSync(path.join(stagedRoot, 'apps', 'cli', 'dist', 'bin'), { recursive: true });
     fs.mkdirSync(path.join(stagedRoot, 'packages', 'shared', 'schemas'), { recursive: true });
@@ -295,7 +297,8 @@ test('installer: setupAgent in staged mode writes launchers, 9-client MCP, both 
     fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'plugin.json'), JSON.stringify({ name: 'scriptdeck', version: '2.1.0' }), 'utf8');
     fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'), '# Skill', 'utf8');
     fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup', 'SKILL.md'), '# Setup Skill', 'utf8');
-    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'ui-bundle.js'), '// bundle', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'sidecar-ui', 'index.html'), '<!doctype html>', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'mcp-app.html'), '<!doctype html>', 'utf8');
     fs.writeFileSync(path.join(stagedRoot, 'apps', 'core', 'dist', 'index.js'), '// core', 'utf8');
     fs.writeFileSync(path.join(stagedRoot, 'apps', 'cli', 'dist', 'bin', 'scriptdeck.js'), '// cli', 'utf8');
     fs.writeFileSync(path.join(stagedRoot, 'packages', 'shared', 'schemas', 'config.schema.json'), '{"title":"ScriptDeck"}', 'utf8');
@@ -364,11 +367,20 @@ test('installer: setupAgent in staged mode writes launchers, 9-client MCP, both 
     assert.ok(fs.existsSync(path.join(scriptdeckHome, 'config.yaml')));
     assert.ok(fs.existsSync(path.join(scriptdeckHome, 'config.schema.json')));
 
-    // Plugin excludes hooks
+    // Plugin excludes hooks and configures native sidecar web UI
     const pluginDest = path.join(homeDir, '.gemini', 'config', 'plugins', 'scriptdeck');
     assert.ok(fs.existsSync(path.join(pluginDest, 'plugin.json')));
     assert.strictEqual(fs.existsSync(path.join(pluginDest, 'hooks.json')), false);
     assert.strictEqual(fs.existsSync(path.join(pluginDest, 'hooks')), false);
+    const sidecarCfg = JSON.parse(
+      fs.readFileSync(path.join(homeDir, '.gemini', 'config', 'sidecars', 'scriptdeck', 'sidecar.json'), 'utf8')
+    ) as {
+      has_web_ui?: boolean;
+      ui_config?: { views?: Array<{ entrypoint?: string; show_in_toolbar?: boolean }> };
+    };
+    assert.strictEqual(sidecarCfg.has_web_ui, true);
+    assert.strictEqual(sidecarCfg.ui_config?.views?.[0]?.entrypoint, 'SIDECAR_UI_ENTRYPOINT_AUX_PANE');
+    assert.strictEqual(sidecarCfg.ui_config?.views?.[0]?.show_in_toolbar, true);
 
     // Legacy hooks cleaned while keeping rtk intact
     const geminiAfter = JSON.parse(fs.readFileSync(geminiSettings, 'utf8')) as {
@@ -439,7 +451,7 @@ test('installer: syncStagedIntegrations previews dryRun, refreshes opted-in glob
   try {
     fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck'), { recursive: true });
     fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup'), { recursive: true });
-    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'sidecar-ui'), { recursive: true });
     fs.mkdirSync(path.join(stagedRoot, 'apps', 'core', 'dist'), { recursive: true });
     fs.mkdirSync(path.join(stagedRoot, 'apps', 'cli', 'dist', 'bin'), { recursive: true });
     fs.mkdirSync(path.join(stagedRoot, 'packages', 'shared', 'schemas'), { recursive: true });
@@ -447,19 +459,21 @@ test('installer: syncStagedIntegrations previews dryRun, refreshes opted-in glob
     fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'plugin.json'), JSON.stringify({ name: 'scriptdeck', version: '2.2.0' }), 'utf8');
     fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'), '# Skill', 'utf8');
     fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup', 'SKILL.md'), '# Setup Skill', 'utf8');
-    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'ui-bundle.js'), '// bundle', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'sidecar-ui', 'index.html'), '<!doctype html>', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'mcp-app.html'), '<!doctype html>', 'utf8');
     fs.writeFileSync(path.join(stagedRoot, 'apps', 'core', 'dist', 'index.js'), '// core', 'utf8');
     fs.writeFileSync(path.join(stagedRoot, 'apps', 'cli', 'dist', 'bin', 'scriptdeck.js'), '// cli', 'utf8');
     fs.writeFileSync(path.join(stagedRoot, 'packages', 'shared', 'schemas', 'config.schema.json'), '{"title":"ScriptDeck"}', 'utf8');
 
     fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+    fs.writeFileSync(path.join(homeDir, '.gemini', 'settings.json'), '{}', 'utf8');
     fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true });
     fs.mkdirSync(scriptdeckHome, { recursive: true });
     fs.writeFileSync(
       path.join(scriptdeckHome, 'config.json'),
       JSON.stringify({
         globalRulesEnabled: true,
-        selectedAgents: ['antigravity']
+        selectedAgents: ['antigravity', 'gemini']
       }),
       'utf8'
     );
@@ -559,7 +573,7 @@ class MockWizardOutput extends EventEmitter {
 function createFakeStagedRoot(stagedRoot: string, version = '2.3.0'): void {
   fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck'), { recursive: true });
   fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup'), { recursive: true });
-  fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist'), { recursive: true });
+  fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'sidecar-ui'), { recursive: true });
   fs.mkdirSync(path.join(stagedRoot, 'apps', 'core', 'dist'), { recursive: true });
   fs.mkdirSync(path.join(stagedRoot, 'apps', 'cli', 'dist', 'bin'), { recursive: true });
   fs.mkdirSync(path.join(stagedRoot, 'packages', 'shared', 'schemas'), { recursive: true });
@@ -567,7 +581,8 @@ function createFakeStagedRoot(stagedRoot: string, version = '2.3.0'): void {
   fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'plugin.json'), JSON.stringify({ name: 'scriptdeck', version }), 'utf8');
   fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'), '# Skill', 'utf8');
   fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup', 'SKILL.md'), '# Setup Skill', 'utf8');
-  fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'ui-bundle.js'), '// bundle', 'utf8');
+  fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'sidecar-ui', 'index.html'), '<!doctype html>', 'utf8');
+  fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'mcp-app.html'), '<!doctype html>', 'utf8');
   fs.writeFileSync(path.join(stagedRoot, 'apps', 'core', 'dist', 'index.js'), '// core', 'utf8');
   fs.writeFileSync(path.join(stagedRoot, 'apps', 'cli', 'dist', 'bin', 'scriptdeck.js'), '// cli', 'utf8');
   fs.writeFileSync(path.join(stagedRoot, 'packages', 'shared', 'schemas', 'config.schema.json'), '{"title":"ScriptDeck"}', 'utf8');
@@ -592,10 +607,11 @@ test('installer: setupAgent interactive wizard supports back-navigation, prefill
   try {
     createFakeStagedRoot(stagedRoot, '2.3.0');
     fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+    fs.writeFileSync(path.join(homeDir, '.gemini', 'settings.json'), '{}', 'utf8');
     fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true });
 
     // 1. Fresh interactive run (detected order: antigravity, gemini, claude):
-    //    Step 1: deselect Gemini CLI and Claude Code -> only Antigravity
+    //    Step 1: deselect Gemini CLI -> Antigravity + Claude Code
     //    Step 2: Enter (Accept Run via ScriptDeck by default)
     //    Step 3: Backspace (return to Step 2)
     //    Step 2: Down (Require explicit opt-in), Enter
@@ -604,7 +620,7 @@ test('installer: setupAgent interactive wizard supports back-navigation, prefill
     const out1 = new MockWizardOutput();
     const logs1: string[] = [];
     scheduleKeySequence(in1, [
-      '\x1b[B', ' ', '\x1b[B', ' ', '\r',
+      '\x1b[B', ' ', '\r',
       '\r',
       '\x7f',
       '\x1b[B', '\r',
@@ -626,7 +642,7 @@ test('installer: setupAgent interactive wizard supports back-navigation, prefill
     });
     assert.strictEqual(ok1, true);
     const cfg1 = readAgentRulesConfig({ homeDir, scriptdeckHome });
-    assert.deepStrictEqual(cfg1.selectedAgents, ['antigravity']);
+    assert.deepStrictEqual(cfg1.selectedAgents, ['antigravity', 'claude']);
     assert.strictEqual(cfg1.defaultAllowed, false);
     assert.strictEqual(cfg1.globalRulesEnabled, false);
     assert.ok(out1.text().includes('Step 1 of 3'));
@@ -655,7 +671,7 @@ test('installer: setupAgent interactive wizard supports back-navigation, prefill
     assert.strictEqual(ok2, true);
     assert.ok(out2.text().includes('Step 1 of 3'));
     const cfg2 = readAgentRulesConfig({ homeDir, scriptdeckHome });
-    assert.deepStrictEqual(cfg2.selectedAgents, ['antigravity']);
+    assert.deepStrictEqual(cfg2.selectedAgents, ['antigravity', 'claude']);
     assert.strictEqual(cfg2.defaultAllowed, false);
     assert.strictEqual(cfg2.globalRulesEnabled, false);
 
@@ -813,6 +829,68 @@ test('installer: resolveWorkspaceRoot distinguishes source, compiled dist/, and 
     fs.mkdirSync(stagedScriptsDir, { recursive: true });
     fs.writeFileSync(path.join(stagedRoot, 'runtime-manifest.json'), JSON.stringify({ version: '1.4.1' }), 'utf8');
     assert.strictEqual(resolveWorkspaceRoot(stagedScriptsDir), stagedRoot);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('installer: antigravity-only setup avoids duplicate skills/rules and prunes stale Gemini/Agents duplicates', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scriptdeck-agy-dedup-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const scriptdeckHome = path.join(homeDir, '.scriptdeck');
+  const stagedRoot = path.join(scriptdeckHome, 'versions', '2.3.0');
+
+  try {
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'sidecar-ui'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'core', 'dist'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'apps', 'cli', 'dist', 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(stagedRoot, 'packages', 'shared', 'schemas'), { recursive: true });
+    fs.writeFileSync(path.join(stagedRoot, 'runtime-manifest.json'), JSON.stringify({ version: '2.3.0' }), 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'plugin.json'), JSON.stringify({ name: 'scriptdeck', version: '2.3.0' }), 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'assets', 'logo.svg'), '<svg></svg>', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck', 'SKILL.md'), '# Skill', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'skills', 'scriptdeck-setup', 'SKILL.md'), '# Setup', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'sidecar-ui', 'index.html'), '<!doctype html>', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'antigravity', 'dist', 'mcp-app.html'), '<!doctype html>', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'core', 'dist', 'index.js'), '// core', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'apps', 'cli', 'dist', 'bin', 'scriptdeck.js'), '// cli', 'utf8');
+    fs.writeFileSync(path.join(stagedRoot, 'packages', 'shared', 'schemas', 'config.schema.json'), '{"title":"ScriptDeck"}', 'utf8');
+
+    fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+    // Stale duplicates from older releases
+    fs.mkdirSync(path.join(homeDir, '.gemini', 'skills', 'scriptdeck'), { recursive: true });
+    fs.writeFileSync(path.join(homeDir, '.gemini', 'skills', 'scriptdeck', 'SKILL.md'), '# Stale', 'utf8');
+    fs.mkdirSync(path.join(homeDir, '.agents', 'skills', 'scriptdeck-setup'), { recursive: true });
+    fs.writeFileSync(path.join(homeDir, '.agents', 'skills', 'scriptdeck-setup', 'SKILL.md'), '# Stale', 'utf8');
+    fs.writeFileSync(
+      path.join(homeDir, '.gemini', 'GEMINI.md'),
+      '# Personal\n\n<!-- scriptdeck:start -->\n# Stale Rule\n<!-- scriptdeck:end -->\n',
+      'utf8'
+    );
+
+    await setupAgent({
+      mode: 'staged',
+      stagedRoot,
+      homeDir,
+      scriptdeckHome,
+      appDataDir: '',
+      platform: 'linux',
+      argv: ['--yes', '--agents', 'antigravity', '--global-rule'],
+      isTTY: false,
+      skipSidecarNotify: true,
+      silent: true
+    });
+
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.gemini', 'skills', 'scriptdeck')), false);
+    assert.strictEqual(fs.existsSync(path.join(homeDir, '.agents', 'skills', 'scriptdeck-setup')), false);
+    assert.strictEqual(fs.readFileSync(path.join(homeDir, '.gemini', 'GEMINI.md'), 'utf8'), '# Personal\n');
+    assert.strictEqual(
+      fs.existsSync(path.join(homeDir, '.gemini', 'config', 'plugins', 'scriptdeck', 'skills', 'scriptdeck', 'SKILL.md')),
+      true
+    );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

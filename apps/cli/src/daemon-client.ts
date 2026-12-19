@@ -351,4 +351,33 @@ export class DaemonClient {
   async getPs(): Promise<Record<string, unknown>> {
     return this.request('GET', '/api/ps');
   }
+
+  async toggleFavorite(scriptName: string, project: string | null = null): Promise<Record<string, unknown>> {
+    return this.request(
+      'POST',
+      `/api/scripts/${encodeURIComponent(scriptName)}/favorite`,
+      project ? { project } : {},
+      project ? { project } : {}
+    );
+  }
+
+  async stopAll(project: string | null = null): Promise<Record<string, unknown>> {
+    return this.request('POST', '/api/stop-all', project ? { project } : {}, project ? { project } : {});
+  }
+
+  async setViewState(patch: {
+    activeScript?: string | null | undefined;
+    project?: string | null | undefined;
+    isFocused?: boolean | undefined;
+  }): Promise<Record<string, unknown>> {
+    return this.request('POST', '/api/view-state', patch);
+  }
+
+  async getUpdateStatus(refresh = false): Promise<Record<string, unknown>> {
+    return this.request('GET', '/api/update/status', null, refresh ? { refresh: '1' } : {});
+  }
+
+  async applyUpdate(force = false): Promise<Record<string, unknown>> {
+    return this.request('POST', '/api/update', { force });
+  }
 }

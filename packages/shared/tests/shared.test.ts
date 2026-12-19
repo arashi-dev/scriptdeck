@@ -12,6 +12,8 @@ import {
   RELEASE_MANIFEST_URL,
   SCRIPT_STATUS,
   API_ROUTES,
+  MCP_APP_RESOURCE_URI,
+  MCP_APP_MIME_TYPE,
   WS_EVENT_TYPES,
   getApiBaseUrl,
   getWsStreamUrl,
@@ -49,6 +51,9 @@ test('shared package exports expected constants and route builders', () => {
   );
   assert.strictEqual(API_ROUTES.SCRIPTS, '/api/scripts');
   assert.strictEqual(API_ROUTES.STREAM, '/api/stream');
+  assert.strictEqual(API_ROUTES.EVENTS, '/api/events');
+  assert.strictEqual(MCP_APP_RESOURCE_URI, 'ui://scriptdeck/deck.html');
+  assert.strictEqual(MCP_APP_MIME_TYPE, 'text/html;profile=mcp-app');
   assert.strictEqual(API_ROUTES.PS, '/api/ps');
   assert.strictEqual(API_ROUTES.PROJECTS, '/api/projects');
   assert.strictEqual(API_ROUTES.STOP_ALL, '/api/stop-all');

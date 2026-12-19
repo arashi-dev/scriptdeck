@@ -33,7 +33,7 @@ function copyDirRecursive(src: string, dest: string, exclude: Set<string> = new 
 export function stageAntigravityPluginFiles(
   srcAgy: string,
   destAgy: string,
-  options: { uiBundlePath?: string } = {}
+  options: { sidecarUiHtmlPath?: string; mcpAppHtmlPath?: string } = {}
 ): void {
   fs.mkdirSync(destAgy, { recursive: true });
 
@@ -42,18 +42,26 @@ export function stageAntigravityPluginFiles(
     fs.copyFileSync(pluginJson, path.join(destAgy, 'plugin.json'));
   }
 
-  for (const sub of ['rules', 'skills']) {
+  for (const sub of ['assets', 'rules', 'skills']) {
     const srcSub = path.join(srcAgy, sub);
     if (fs.existsSync(srcSub)) {
       copyDirRecursive(srcSub, path.join(destAgy, sub));
     }
   }
 
-  const bundleSrc = options.uiBundlePath || path.join(monorepoRoot, 'dist', 'apps', 'antigravity', 'ui-bundle.js');
-  if (fs.existsSync(bundleSrc)) {
+  const sidecarUiSrc =
+    options.sidecarUiHtmlPath ||
+    path.join(monorepoRoot, 'dist', 'apps', 'antigravity', 'sidecar-ui', 'index.html');
+  if (fs.existsSync(sidecarUiSrc)) {
+    copyDirRecursive(path.dirname(sidecarUiSrc), path.join(destAgy, 'dist', 'sidecar-ui'));
+  }
+
+  const mcpAppSrc =
+    options.mcpAppHtmlPath || path.join(monorepoRoot, 'dist', 'apps', 'antigravity', 'mcp-app.html');
+  if (fs.existsSync(mcpAppSrc)) {
     const distDest = path.join(destAgy, 'dist');
     fs.mkdirSync(distDest, { recursive: true });
-    fs.copyFileSync(bundleSrc, path.join(distDest, 'ui-bundle.js'));
+    fs.copyFileSync(mcpAppSrc, path.join(distDest, 'mcp-app.html'));
   }
 }
 
@@ -217,7 +225,8 @@ export async function packageRelease({
   const compiledCliDir = path.join(distRoot, 'apps', 'cli');
   const compiledSharedDir = path.join(distRoot, 'packages', 'shared');
   const compiledScriptsDir = path.join(distRoot, 'scripts');
-  const compiledUiBundle = path.join(distRoot, 'apps', 'antigravity', 'ui-bundle.js');
+  const compiledSidecarUiHtml = path.join(distRoot, 'apps', 'antigravity', 'sidecar-ui', 'index.html');
+  const compiledMcpAppHtml = path.join(distRoot, 'apps', 'antigravity', 'mcp-app.html');
   const stagedNpmPkg = path.join(distRoot, 'packages', 'scriptdeck-npm', 'package.json');
 
   if (!fs.existsSync(path.join(compiledCoreDir, 'index.js'))) {
@@ -226,8 +235,11 @@ export async function packageRelease({
   if (!fs.existsSync(path.join(compiledCliDir, 'bin', 'scriptdeck.js'))) {
     throw new Error(`Missing compiled CLI entry at ${path.join(compiledCliDir, 'bin', 'scriptdeck.js')}`);
   }
-  if (!fs.existsSync(compiledUiBundle)) {
-    throw new Error(`Missing compiled UI bundle at ${compiledUiBundle}`);
+  if (!fs.existsSync(compiledSidecarUiHtml)) {
+    throw new Error(`Missing compiled Sidecar Web UI at ${compiledSidecarUiHtml}`);
+  }
+  if (!fs.existsSync(compiledMcpAppHtml)) {
+    throw new Error(`Missing compiled MCP App HTML at ${compiledMcpAppHtml}`);
   }
   if (!fs.existsSync(stagedNpmPkg)) {
     throw new Error(`Missing staged npm wrapper package at ${stagedNpmPkg}`);
@@ -273,7 +285,7 @@ export async function packageRelease({
     stageAntigravityPluginFiles(
       path.join(monorepoRoot, 'apps', 'antigravity'),
       path.join(stageDir, 'apps', 'antigravity'),
-      { uiBundlePath: compiledUiBundle }
+      { sidecarUiHtmlPath: compiledSidecarUiHtml, mcpAppHtmlPath: compiledMcpAppHtml }
     );
 
     fs.mkdirSync(path.join(stageDir, 'scripts'), { recursive: true });

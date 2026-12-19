@@ -110,18 +110,14 @@ export function buildAgentCatalog(options: AgentCatalogOptions = {}): AgentCatal
         path: path.join(geminiConfigDir, 'mcp_config.json'),
         requireParentDir: true
       },
-      skillRoots: [geminiDir, path.join(home, '.agents')],
-      rule: {
-        path: path.join(geminiDir, 'GEMINI.md'),
-        maxBytes: null,
-        format: 'markdown'
-      }
+      skillRoots: [],
+      rule: null
     },
     {
       id: 'gemini',
       label: 'Gemini CLI',
       aliases: ['gemini', 'gemini-cli'],
-      detected: fs.existsSync(geminiCliSettings) || fs.existsSync(geminiDir),
+      detected: fs.existsSync(geminiCliSettings),
       detectHint: 'checked ~/.gemini/settings.json',
       mcp: {
         kind: 'json-mcpServers',

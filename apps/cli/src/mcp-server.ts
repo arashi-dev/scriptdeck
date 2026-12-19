@@ -1,6 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
+  MCP_APP_MIME_TYPE,
+  MCP_APP_RESOURCE_URI,
+  getRuntimeVersion,
   resolveEffectiveProjectConfig,
   applyProjectConfigPatch,
   sanitizeMcpRunOptions,
@@ -11,6 +16,9 @@ import {
   type ScriptPolicyDefaults
 } from '@scriptdeck/shared';
 import { DaemonClient } from './daemon-client.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 export const MCP_VERSION = '2024-11-05';
 
@@ -94,7 +102,128 @@ const PROJECT_PARAM_SCHEMA = {
     'Workspace absolute directory path (recommended when calling from a global MCP server) or project name/subdirectory. Defaults to server working directory.'
 };
 
+export function resolveMcpAppHtmlPath(): string | null {
+  const candidates = [
+    process.env.SCRIPTDECK_MCP_APP_HTML,
+    path.resolve(__dirname, '..', '..', '..', 'dist', 'apps', 'antigravity', 'mcp-app.html'),
+    path.resolve(__dirname, '..', '..', 'antigravity', 'dist', 'mcp-app.html'),
+    path.resolve(__dirname, '..', '..', 'antigravity', 'mcp-app.html')
+  ].filter((p): p is string => Boolean(p));
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0] || null;
+}
+
+export function readMcpAppHtml(htmlPath: string | null = resolveMcpAppHtmlPath()): string | null {
+  if (!htmlPath || !fs.existsSync(htmlPath)) return null;
+  try {
+    return fs.readFileSync(htmlPath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
 export const TOOLS = [
+  {
+    name: 'scriptdeck_command_deck',
+    title: 'ScriptDeck',
+    description:
+      'Open the interactive ScriptDeck Command Deck UI view to browse workspaces, manage favorites, run/stop scripts, and stream logs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: PROJECT_PARAM_SCHEMA
+      }
+    },
+    _meta: {
+      ui: {
+        resourceUri: MCP_APP_RESOURCE_URI
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'global', title: 'ScriptDeck' },
+          { type: 'aux_pane', title: 'ScriptDeck', hideFloatingComposer: true }
+        ]
+      }
+    }
+  },
+  {
+    name: 'scriptdeck_toggle_favorite',
+    description: 'Toggle favorite pinning for a project script from the MCP App UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        script: { type: 'string', description: 'Script name' },
+        project: PROJECT_PARAM_SCHEMA
+      },
+      required: ['script']
+    },
+    _meta: {
+      ui: {
+        visibility: ['app']
+      }
+    }
+  },
+  {
+    name: 'scriptdeck_stop_all',
+    description: 'Stop all running scripts globally or within a project from the MCP App UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: PROJECT_PARAM_SCHEMA
+      }
+    },
+    _meta: {
+      ui: {
+        visibility: ['app']
+      }
+    }
+  },
+  {
+    name: 'scriptdeck_set_view_state',
+    description: 'Report active focused log viewing state to suppress background notifications cleanly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        activeScript: { type: ['string', 'null'] },
+        project: { type: ['string', 'null'] },
+        isFocused: { type: 'boolean' }
+      }
+    },
+    _meta: {
+      ui: {
+        visibility: ['app']
+      }
+    }
+  },
+  {
+    name: 'scriptdeck_get_update_status',
+    description: 'Retrieve ScriptDeck update status for the MCP App UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        refresh: { type: 'boolean' }
+      }
+    },
+    _meta: {
+      ui: {
+        visibility: ['app']
+      }
+    }
+  },
+  {
+    name: 'scriptdeck_apply_update',
+    description: 'Trigger a staged ScriptDeck self-update from the MCP App UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        force: { type: 'boolean' }
+      }
+    },
+    _meta: {
+      ui: {
+        visibility: ['app']
+      }
+    }
+  },
   {
     name: 'scriptdeck_list_scripts',
     description:
@@ -294,9 +423,11 @@ export interface McpScriptInfo {
   status?: string | null | undefined;
   pid?: number | null | undefined;
   exitCode?: number | null | undefined;
+  startedAt?: number | null | undefined;
   durationMs?: number | null | undefined;
   prompt?: string | null | undefined;
   ports?: ExposedEndpoint[] | undefined;
+  isFavorite?: boolean | undefined;
   allowed?: boolean | undefined;
   allowedSource?: string | null | undefined;
   description?: string | null | undefined;
@@ -311,6 +442,8 @@ export interface McpScriptInfo {
 
 export interface McpScriptsResponse {
   dir?: string | undefined;
+  labels?: string[] | undefined;
+  packageManager?: string | { name?: string } | undefined;
   enabled?: boolean | undefined;
   hasConfigFile?: boolean | undefined;
   configPath?: string | undefined;
@@ -326,10 +459,15 @@ export interface McpClientLike {
   stopScript?: ((script: string, project?: string | null) => Promise<unknown>) | undefined;
   getLogs?: ((script: string, project?: string | null) => Promise<{ status?: string | undefined; logs?: LogEntryLike[] | undefined }>) | undefined;
   sendInput?: ((script: string, input: string, project?: string | null) => Promise<unknown>) | undefined;
-  getProjects?: (() => Promise<{ projects?: Array<Record<string, unknown>> | undefined }>) | undefined;
+  getProjects?: (() => Promise<{ projects?: Array<Record<string, unknown>> | undefined; lastActiveProject?: Record<string, unknown> | null | undefined }>) | undefined;
   getPs?: (() => Promise<{ scripts?: Array<{ status?: string | null | undefined; pid?: number | null | undefined } & Record<string, unknown>> | undefined }>) | undefined;
   getConfig?: ((project?: string | null) => Promise<Record<string, unknown>>) | undefined;
   setConfig?: ((patch: ProjectConfigPatch | Record<string, unknown>, project?: string | null) => Promise<Record<string, unknown>>) | undefined;
+  toggleFavorite?: ((script: string, project?: string | null) => Promise<Record<string, unknown>>) | undefined;
+  stopAll?: ((project?: string | null) => Promise<Record<string, unknown>>) | undefined;
+  setViewState?: ((patch: { activeScript?: string | null | undefined; project?: string | null | undefined; isFocused?: boolean | undefined }) => Promise<Record<string, unknown>>) | undefined;
+  getUpdateStatus?: ((refresh?: boolean) => Promise<Record<string, unknown>>) | undefined;
+  applyUpdate?: ((force?: boolean) => Promise<Record<string, unknown>>) | undefined;
 }
 
 async function resolveProjectPolicyContext(
@@ -394,9 +532,11 @@ export interface McpRunCompletionResult {
   exitCode?: number | null | undefined;
   pid?: number | null | undefined;
   mode?: string | undefined;
+  startedAt?: number | null | undefined;
   durationMs?: number | null | undefined;
   prompt?: string | null | undefined;
   ports?: ExposedEndpoint[] | undefined;
+  isFavorite?: boolean | undefined;
   outputTail?: string | undefined;
   warning?: string | undefined;
   message?: string | undefined;
@@ -575,7 +715,10 @@ export async function handleListScripts(
       status: s.status || 'idle',
       pid: s.pid || null,
       exitCode: s.exitCode ?? null,
+      startedAt: s.startedAt ?? null,
+      durationMs: s.durationMs ?? null,
       ports: Array.isArray(s.ports) ? s.ports : [],
+      ...(typeof s.isFavorite === 'boolean' ? { isFavorite: s.isFavorite } : {}),
       allowed: typeof s.allowed === 'boolean' ? s.allowed : fallbackPolicy.allowed,
       allowedSource: s.allowedSource || fallbackPolicy.allowedSource,
       description: s.description ?? fallbackPolicy.description,
@@ -608,12 +751,44 @@ export async function handleListScripts(
   }
 
   return {
+    ...(res.dir ? { dir: res.dir } : {}),
+    ...(Array.isArray(res.labels) ? { labels: res.labels } : {}),
+    ...(res.packageManager ? { packageManager: res.packageManager } : {}),
     enabled,
     hasConfigFile,
     configPath,
     defaults,
     scripts
   };
+}
+
+export async function handleCommandDeck(
+  client: McpClientLike,
+  args: { project?: string | undefined } = {}
+): Promise<Record<string, unknown>> {
+  const { projects, processes, lastActiveProject } = await handleListProjects(client, { include_processes: true });
+  return {
+    projects,
+    processes,
+    ...(lastActiveProject !== undefined ? { lastActiveProject } : {}),
+    ...(args.project ? { activeProject: args.project } : {})
+  };
+}
+
+export async function handleToggleFavorite(
+  client: McpClientLike,
+  args: { script?: string | undefined; project?: string | undefined } = {}
+): Promise<Record<string, unknown>> {
+  if (!args.script) throw new Error('Missing required parameter: script');
+  const project = args.project || process.cwd();
+  return (await client.toggleFavorite?.(args.script, project)) || { ok: false };
+}
+
+export async function handleStopAll(
+  client: McpClientLike,
+  args: { project?: string | undefined } = {}
+): Promise<Record<string, unknown>> {
+  return (await client.stopAll?.(args.project || null)) || { ok: true, stoppedScripts: [] };
 }
 
 export async function handleRunScript(
@@ -761,12 +936,20 @@ export async function handleSendInput(
 export async function handleListProjects(
   client: McpClientLike,
   args: { include_processes?: boolean | undefined } = {}
-): Promise<{ projects: Array<Record<string, unknown>>; processes: Array<Record<string, unknown>> }> {
+): Promise<{
+  projects: Array<Record<string, unknown>>;
+  processes: Array<Record<string, unknown>>;
+  lastActiveProject?: Record<string, unknown> | null | undefined;
+}> {
   const includeProcesses = args.include_processes !== false;
   let projects: Array<Record<string, unknown>> = [];
+  let lastActiveProject: Record<string, unknown> | null | undefined = undefined;
   if (typeof client.getProjects === 'function') {
     const res = await client.getProjects();
     projects = res.projects || [];
+    if (res.lastActiveProject !== undefined) {
+      lastActiveProject = res.lastActiveProject;
+    }
   }
 
   let processes: Array<Record<string, unknown>> = [];
@@ -777,7 +960,11 @@ export async function handleListProjects(
     } catch {}
   }
 
-  return { projects, processes };
+  return {
+    projects,
+    processes,
+    ...(lastActiveProject !== undefined ? { lastActiveProject } : {})
+  };
 }
 
 export async function handleGetConfig(
@@ -850,6 +1037,7 @@ interface JsonRpcRequest {
   id?: string | number | null | undefined;
   method?: string | undefined;
   params?: {
+    uri?: string | undefined;
     workspaceFolders?: Array<{ uri?: string }> | undefined;
     rootUri?: string | undefined;
     rootPath?: string | undefined;
@@ -862,15 +1050,18 @@ export class McpServer {
   client: McpClientLike;
   sendCallback: (msg: Record<string, unknown>) => void;
   defaultRoot: string | null;
+  mcpAppHtmlPath: string | null | undefined;
 
   constructor(
     client: McpClientLike,
     sendCallback: (msg: Record<string, unknown>) => void,
-    defaultRoot: string | null = null
+    defaultRoot: string | null = null,
+    mcpAppHtmlPath?: string | null
   ) {
     this.client = client;
     this.sendCallback = sendCallback;
     this.defaultRoot = defaultRoot;
+    this.mcpAppHtmlPath = mcpAppHtmlPath;
   }
 
   async handleMessage(rawMessage: string | Record<string, unknown>): Promise<void> {
@@ -907,11 +1098,12 @@ export class McpServer {
         this.sendResult(id, {
           protocolVersion: MCP_VERSION,
           capabilities: {
-            tools: {}
+            tools: {},
+            resources: {}
           },
           serverInfo: {
             name: 'scriptdeck',
-            version: '1.0.0'
+            version: getRuntimeVersion({ fromDir: __dirname })
           }
         });
         break;
@@ -924,6 +1116,52 @@ export class McpServer {
       case 'tools/list':
         this.sendResult(id, { tools: TOOLS });
         break;
+
+      case 'resources/list':
+        this.sendResult(id, {
+          resources: [
+            {
+              uri: MCP_APP_RESOURCE_URI,
+              name: 'ScriptDeck Command Deck',
+              description: 'Interactive Antigravity Command Deck UI for managing workspaces, scripts, and logs.',
+              mimeType: MCP_APP_MIME_TYPE,
+              _meta: {
+                ui: {
+                  prefersBorder: false
+                }
+              }
+            }
+          ]
+        });
+        break;
+
+      case 'resources/read': {
+        const uri = params.uri;
+        if (uri !== MCP_APP_RESOURCE_URI) {
+          this.sendError(id, -32602, `Unknown resource URI: ${String(uri)}`);
+          break;
+        }
+        const html = readMcpAppHtml(this.mcpAppHtmlPath ?? resolveMcpAppHtmlPath());
+        if (!html) {
+          this.sendError(id, -32603, 'MCP App HTML bundle is not available on disk');
+          break;
+        }
+        this.sendResult(id, {
+          contents: [
+            {
+              uri: MCP_APP_RESOURCE_URI,
+              mimeType: MCP_APP_MIME_TYPE,
+              text: html,
+              _meta: {
+                ui: {
+                  prefersBorder: false
+                }
+              }
+            }
+          ]
+        });
+        break;
+      }
 
       case 'tools/call':
         await this.handleToolCall(id, params);
@@ -949,6 +1187,26 @@ export class McpServer {
     try {
       let result: unknown;
       switch (name) {
+        case 'scriptdeck_command_deck':
+          result = await handleCommandDeck(this.client, toolArgs as Parameters<typeof handleCommandDeck>[1]);
+          break;
+        case 'scriptdeck_toggle_favorite':
+          result = await handleToggleFavorite(this.client, toolArgs as Parameters<typeof handleToggleFavorite>[1]);
+          break;
+        case 'scriptdeck_stop_all':
+          result = await handleStopAll(this.client, toolArgs as Parameters<typeof handleStopAll>[1]);
+          break;
+        case 'scriptdeck_set_view_state':
+          result = (await this.client.setViewState?.(
+            toolArgs as { activeScript?: string | null; project?: string | null; isFocused?: boolean }
+          )) || { ok: true };
+          break;
+        case 'scriptdeck_get_update_status':
+          result = (await this.client.getUpdateStatus?.(Boolean(toolArgs.refresh))) || { updateAvailable: false };
+          break;
+        case 'scriptdeck_apply_update':
+          result = (await this.client.applyUpdate?.(Boolean(toolArgs.force))) || { ok: false };
+          break;
         case 'scriptdeck_list_scripts':
           result = await handleListScripts(this.client, toolArgs as Parameters<typeof handleListScripts>[1]);
           break;
@@ -991,6 +1249,7 @@ export class McpServer {
             text: JSON.stringify(result, null, 2)
           }
         ],
+        structuredContent: result,
         isError: false
       });
     } catch (err) {

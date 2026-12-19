@@ -22,6 +22,7 @@ export const API_ROUTES = {
   SCRIPTS: '/api/scripts',
   CONFIG: '/api/config',
   STREAM: '/api/stream',
+  EVENTS: '/api/events',
   VIEW_STATE: '/api/view-state',
   FAVORITES: '/api/favorites',
   PS: '/api/ps',
@@ -31,6 +32,9 @@ export const API_ROUTES = {
   UPDATE_STATUS: '/api/update/status',
   UPDATE: '/api/update'
 } as const;
+
+export const MCP_APP_RESOURCE_URI = 'ui://scriptdeck/deck.html';
+export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
 export const WS_EVENT_TYPES = {
   LOG: 'log',

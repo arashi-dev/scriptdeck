@@ -4,11 +4,6 @@ export const WINDOWS_SCRIPTDECK_AUMID = 'ScriptDeck';
 export const WINDOWS_POWERSHELL_FALLBACK_AUMID =
   '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';
 
-export interface NotificationCdpBridge {
-  isConnected: boolean;
-  evaluate: (script: string) => Promise<unknown>;
-}
-
 export type NotificationExecFileFn = (
   file: string,
   args: string[],
@@ -17,7 +12,6 @@ export type NotificationExecFileFn = (
 ) => unknown;
 
 export interface NotificationServiceOptions {
-  cdpBridge?: NotificationCdpBridge | null | undefined;
   execFileFn?: NotificationExecFileFn | undefined;
   platform?: NodeJS.Platform | undefined;
   allowInTest?: boolean | undefined;
@@ -30,14 +24,7 @@ export interface NotifyPayload {
   project?: string | null | undefined;
 }
 
-function isNotificationCdpBridge(
-  value: NotificationCdpBridge | NotificationServiceOptions | null | undefined
-): value is NotificationCdpBridge {
-  return Boolean(value && typeof (value as NotificationCdpBridge).evaluate === 'function');
-}
-
 export class NotificationService {
-  cdpBridge: NotificationCdpBridge | null;
   activeViewedScript: string | null;
   activeViewedProject: string | null;
   isWindowFocused: boolean;
@@ -46,29 +33,14 @@ export class NotificationService {
   allowInTest: boolean;
   private hasCustomExecFileFn: boolean;
 
-  constructor(
-    cdpBridgeOrOptions: NotificationCdpBridge | NotificationServiceOptions | null = null,
-    options: NotificationServiceOptions = {}
-  ) {
-    const resolvedOpts = isNotificationCdpBridge(cdpBridgeOrOptions) || cdpBridgeOrOptions === null
-      ? options
-      : cdpBridgeOrOptions;
-    const resolvedBridge = isNotificationCdpBridge(cdpBridgeOrOptions)
-      ? cdpBridgeOrOptions
-      : (resolvedOpts.cdpBridge ?? null);
-
-    this.cdpBridge = resolvedBridge;
+  constructor(options: NotificationServiceOptions = {}) {
     this.activeViewedScript = null;
     this.activeViewedProject = null;
     this.isWindowFocused = true;
-    this.hasCustomExecFileFn = typeof resolvedOpts.execFileFn === 'function';
-    this.execFileFn = resolvedOpts.execFileFn || (execFile as unknown as NotificationExecFileFn);
-    this.platform = resolvedOpts.platform || process.platform;
-    this.allowInTest = Boolean(resolvedOpts.allowInTest);
-  }
-
-  setCdpBridge(cdpBridge: NotificationCdpBridge | null): void {
-    this.cdpBridge = cdpBridge;
+    this.hasCustomExecFileFn = typeof options.execFileFn === 'function';
+    this.execFileFn = options.execFileFn || (execFile as unknown as NotificationExecFileFn);
+    this.platform = options.platform || process.platform;
+    this.allowInTest = Boolean(options.allowInTest);
   }
 
   setActiveViewedScript(scriptName: string | null, project: string | null = null): void {
@@ -128,33 +100,7 @@ export class NotificationService {
       ? `Finished successfully in ${durationStr}.`
       : `Exited with code ${exitCode} after ${durationStr}.`;
 
-    // 1. Dispatch in-app via CDP Web Notification if connected
-    if (this.cdpBridge?.isConnected) {
-      const escapedTitle = JSON.stringify(title);
-      const escapedBody = JSON.stringify(body);
-      const escapedScript = JSON.stringify(scriptName);
-      const escapedProject = JSON.stringify(project ? encodeURIComponent(project) : '');
-      const script = `
-        try {
-          if (window.Notification && Notification.permission === 'granted') {
-            const notif = new Notification(${escapedTitle}, { body: ${escapedBody} });
-            notif.onclick = () => {
-              window.focus();
-              if (window.__AGY_SCRIPTS__ && window.__AGY_SCRIPTS__.openTerminal) {
-                window.__AGY_SCRIPTS__.openTerminal(${escapedScript}, ${escapedProject});
-              } else if (window.__AGY_SCRIPTS__ && window.__AGY_SCRIPTS__.openLogDrawer) {
-                window.__AGY_SCRIPTS__.openLogDrawer(${escapedScript}, ${escapedProject});
-              }
-            };
-          } else if (window.Notification && Notification.permission !== 'denied') {
-            Notification.requestPermission();
-          }
-        } catch (e) {}
-      `;
-      this.cdpBridge.evaluate(script).catch(() => {});
-    }
-
-    // 2. Dispatch native OS toast notification on Windows
+    // Dispatch native OS toast notification on Windows
     if (this.platform === 'win32') {
       this.sendWindowsToast(title, body);
     }

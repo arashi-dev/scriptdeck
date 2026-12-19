@@ -359,10 +359,11 @@ export interface GetGlobalRuleTargetsOptions extends AgentCatalogOptions {
  * Discovers user-global rule targets for installed AI clients (deduplicating shared paths).
  */
 export function getGlobalRuleTargets(options: GetGlobalRuleTargetsOptions = {}): RuleTargetDescriptor[] {
-  const catalog = buildAgentCatalog(options).filter(
+  const fullCatalog = buildAgentCatalog(options);
+  const selectedIds = parseAgentSelectionTokens(options.target, fullCatalog);
+  const catalog = fullCatalog.filter(
     (c): c is typeof c & { rule: NonNullable<typeof c.rule> } => Boolean(c.rule)
   );
-  const selectedIds = parseAgentSelectionTokens(options.target, catalog);
   const filtered = selectedIds ? catalog.filter((c) => selectedIds.has(c.id)) : catalog;
 
   const deduped: RuleTargetDescriptor[] = [];

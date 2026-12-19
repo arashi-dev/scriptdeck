@@ -188,10 +188,20 @@ export async function uninstallScriptDeck(
       for (const file of hubFiles) {
         try {
           const hub = JSON.parse(fs.readFileSync(path.join(daemonDir, file), 'utf8')) as {
+            pid?: number;
             httpPort?: number;
             csrfToken?: string;
           };
-          if (hub.httpPort && hub.csrfToken) {
+          let pidAlive = false;
+          if (typeof hub.pid === 'number' && Number.isInteger(hub.pid) && hub.pid > 0) {
+            try {
+              process.kill(hub.pid, 0);
+              pidAlive = true;
+            } catch {
+              pidAlive = false;
+            }
+          }
+          if (pidAlive && hub.httpPort && hub.csrfToken) {
             await postJsonQuiet(
               hub.httpPort,
               '/exa.language_server_pb.LanguageServerService/ManageSidecar',

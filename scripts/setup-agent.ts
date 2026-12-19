@@ -50,6 +50,10 @@ interface AgentRulesModuleLike {
     selectedAgents: string[] | null;
     defaultAllowed: boolean | null;
   };
+  removeRuleBlock: (
+    filePath: string,
+    opts?: { dryRun?: boolean; deleteIfEmpty?: boolean; format?: 'markdown' | 'mdc' }
+  ) => { path: string; action: string; status: string };
   writeGlobalInstallerPrefs: (prefs: Record<string, unknown>, opts: Record<string, unknown>) => void;
 }
 
@@ -154,6 +158,7 @@ const {
 const {
   applyRules,
   readAgentRulesConfig,
+  removeRuleBlock,
   writeGlobalInstallerPrefs
 } = await loadAgentRulesModule();
 
@@ -1039,11 +1044,16 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
             targetPluginDir,
             new Set(['node_modules', '.turbo', 'tests', 'sidecars', 'hooks', 'hooks.json', 'mcp_config.json', '.mcp.json'])
           );
-          const rootUiBundle = path.join(rootDir, 'dist', 'apps', 'antigravity', 'ui-bundle.js');
-          if (fs.existsSync(rootUiBundle)) {
+          const rootUiDist = path.join(rootDir, 'dist', 'apps', 'antigravity');
+          const rootSidecarUiDir = path.join(rootUiDist, 'sidecar-ui');
+          const rootMcpAppHtml = path.join(rootUiDist, 'mcp-app.html');
+          if (fs.existsSync(rootSidecarUiDir)) {
+            copyDirRecursive(rootSidecarUiDir, path.join(targetPluginDir, 'dist', 'sidecar-ui'));
+          }
+          if (fs.existsSync(rootMcpAppHtml)) {
             const targetDistDir = path.join(targetPluginDir, 'dist');
             fs.mkdirSync(targetDistDir, { recursive: true });
-            fs.copyFileSync(rootUiBundle, path.join(targetDistDir, 'ui-bundle.js'));
+            fs.copyFileSync(rootMcpAppHtml, path.join(targetDistDir, 'mcp-app.html'));
           }
           steps.push('antigravity_plugin');
           log('  +  Antigravity IDE plugin installed (~/.gemini/config/plugins/scriptdeck)');
@@ -1075,7 +1085,19 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
           restart_policy: 'always',
           display_name: 'ScriptDeck Daemon',
           description: 'Background script runner, package watcher, and command deck for ScriptDeck.',
-          has_web_ui: false
+          has_web_ui: true,
+          ui_config: {
+            display_name: 'ScriptDeck',
+            views: [
+              {
+                title: 'ScriptDeck',
+                path: '/',
+                entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
+                show_in_toolbar: true,
+                hide_floating_composer: true
+              }
+            ]
+          }
         };
         fs.writeFileSync(path.join(targetSidecarDir, 'sidecar.json'), JSON.stringify(sidecarConfig, null, 2), 'utf8');
         steps.push('antigravity_sidecar');
@@ -1148,6 +1170,35 @@ export async function syncStagedIntegrations(options: SetupOptions = {}): Promis
   }
   if (skillsInstalled > 0) {
     steps.push(`skills:${skillsInstalled}`);
+  }
+
+  if (!dryRun) {
+    const pruneSkillRoot = (rootDirPath: string): void => {
+      for (const sk of skillSources) {
+        const dirToDelete = path.join(rootDirPath, sk.rel);
+        if (fs.existsSync(dirToDelete)) {
+          fs.rmSync(dirToDelete, { recursive: true, force: true });
+        }
+      }
+      const skillsContainer = path.join(rootDirPath, 'skills');
+      if (fs.existsSync(skillsContainer)) {
+        try {
+          if (fs.readdirSync(skillsContainer).length === 0) {
+            fs.rmdirSync(skillsContainer);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const geminiEntry = catalog.find((c) => c.id === 'gemini');
+    const geminiSelected = Boolean(geminiEntry?.detected && chosenIds.has('gemini'));
+    if (!geminiSelected) {
+      pruneSkillRoot(path.join(home, '.gemini'));
+      removeRuleBlock(path.join(home, '.gemini', 'GEMINI.md'), { deleteIfEmpty: true });
+    }
+    pruneSkillRoot(path.join(home, '.agents'));
   }
 
   if (
@@ -1514,10 +1565,20 @@ export async function setupAgent(options: SetupOptions = {}): Promise<boolean> {
         for (const file of hubFiles) {
           try {
             const hub = JSON.parse(fs.readFileSync(path.join(daemonDir, file), 'utf8')) as {
+              pid?: number;
               httpPort?: number;
               csrfToken?: string;
             };
-            if (hub.httpPort && hub.csrfToken) {
+            let pidAlive = false;
+            if (typeof hub.pid === 'number' && Number.isInteger(hub.pid) && hub.pid > 0) {
+              try {
+                process.kill(hub.pid, 0);
+                pidAlive = true;
+              } catch {
+                pidAlive = false;
+              }
+            }
+            if (pidAlive && hub.httpPort && hub.csrfToken) {
               const req = http.request({
                 hostname: '127.0.0.1',
                 port: hub.httpPort,

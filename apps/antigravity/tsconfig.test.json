@@ -6,5 +6,5 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["node", "bun"]
   },
-  "include": ["src/injector/**/*.ts", "src/injector/**/*.d.ts", "sidecars/**/*.mts", "tests/**/*.ts"]
+  "include": ["src/shared/**/*.ts", "src/sidecar-ui/**/*.ts", "src/mcp-app/**/*.ts", "sidecars/**/*.mts", "tests/**/*.ts"]
 }

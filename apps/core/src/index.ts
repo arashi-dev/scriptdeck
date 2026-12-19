@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_PORT, compareSemver, getInstallMode, getRuntimeVersion } from '@scriptdeck/shared';
+import { DEFAULT_PORT, compareSemver, getRuntimeVersion } from '@scriptdeck/shared';
 import { PackageWatcher } from './package-watcher.ts';
 import { ProcessManager } from './process-manager.ts';
 import { NotificationService } from './notification-service.ts';
 import { ScriptRunnerServer } from './server.ts';
 import { SidecarBridgeServer } from './bridge-server.ts';
-import { CdpBridge } from './cdp-bridge.ts';
+import { createConversationProjectResolver } from './host-context.ts';
 import { ProjectResolver, canonicalizeDiskPath } from './project-resolver.ts';
 import { FavoritesStore } from './favorites-store.ts';
 import {
@@ -28,99 +28,25 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export function resolveUiBundlePath(): string | undefined {
-  const candidateBundlePaths = [
-    process.env.AGY_UI_BUNDLE_PATH,
-    // Monorepo dev / uncompiled execution (`apps/core/src/index.ts` -> `<root>/dist/apps/antigravity/ui-bundle.js`)
-    path.join(__dirname, '..', '..', '..', 'dist', 'apps', 'antigravity', 'ui-bundle.js'),
-    // Monorepo built execution (`<root>/dist/apps/core/index.js` -> `<root>/dist/apps/antigravity/ui-bundle.js`)
-    path.join(__dirname, '..', 'antigravity', 'ui-bundle.js'),
-    // Staged archive execution (`versions/<ver>/apps/core/dist/index.js` -> `versions/<ver>/apps/antigravity/dist/ui-bundle.js`)
-    path.join(__dirname, '..', '..', 'antigravity', 'dist', 'ui-bundle.js'),
-    path.join(__dirname, '..', '..', 'antigravity-plugin', 'dist', 'ui-bundle.js'),
-    path.join(__dirname, '..', '..', 'antigravity', 'injector', 'ui-bundle.js'),
-    path.join(__dirname, '..', 'injector', 'ui-bundle.js')
+export function resolveSidecarUiHtmlPath(): string | undefined {
+  const candidatePaths = [
+    process.env.SCRIPTDECK_SIDECAR_UI_HTML,
+    path.join(__dirname, '..', '..', '..', 'dist', 'apps', 'antigravity', 'sidecar-ui', 'index.html'),
+    path.join(__dirname, '..', 'antigravity', 'sidecar-ui', 'index.html'),
+    path.join(__dirname, '..', '..', 'antigravity', 'dist', 'sidecar-ui', 'index.html'),
+    path.join(__dirname, '..', '..', 'antigravity-plugin', 'dist', 'sidecar-ui', 'index.html')
   ].filter((p): p is string => Boolean(p));
-  return candidateBundlePaths.find((p) => fs.existsSync(p)) || candidateBundlePaths[0];
+  return candidatePaths.find((p) => fs.existsSync(p)) || candidatePaths[0];
 }
 
-function startCdpUiBridge(actualPort: number): { stop: () => void } {
-  const cdpBridge = new CdpBridge();
-  const bundlePath = resolveUiBundlePath();
-
-  const injectUi = async () => {
-    try {
-      if (!bundlePath || !fs.existsSync(bundlePath)) {
-        console.warn('[scriptdeck] ui-bundle.js not found at:', bundlePath);
-        return;
-      }
-      const bundleContent = fs.readFileSync(bundlePath, 'utf8');
-      const runtimeVersion = getRuntimeVersion({ fromDir: __dirname });
-      const runtimeInstallMode = getInstallMode({ fromDir: __dirname });
-      console.log(`[scriptdeck] Injecting UI bundle v${runtimeVersion} (${runtimeInstallMode}) into Antigravity renderer...`);
-      const bootstrapCode = `
-        window.__AGY_SCRIPTS_PORT__ = ${actualPort};
-        window.__SCRIPTDECK_VERSION__ = ${JSON.stringify(runtimeVersion)};
-        window.__SCRIPTDECK_INSTALL_MODE__ = ${JSON.stringify(runtimeInstallMode)};
-        ${bundleContent}
-      `;
-      await cdpBridge.injectScript(bootstrapCode);
-      console.log('[scriptdeck] UI bundle injected successfully!');
-    } catch (err) {
-      console.warn('[scriptdeck] Error injecting UI bundle:', (err as Error).message);
-    }
-  };
-
-  cdpBridge.on('connected', () => {
-    console.log('[scriptdeck] Connected to Antigravity via CDP');
-    void injectUi();
-  });
-
-  cdpBridge.on('disconnected', () => {
-    console.log('[scriptdeck] Disconnected from Antigravity CDP, awaiting reconnection...');
-  });
-
-  let bundleWatcher: fs.FSWatcher | null = null;
-  let bundleReloadTimer: ReturnType<typeof setTimeout> | null = null;
-  if (bundlePath) {
-    try {
-      const bundleDir = path.dirname(bundlePath);
-      const bundleFile = path.basename(bundlePath);
-      if (fs.existsSync(bundleDir)) {
-        bundleWatcher = fs.watch(bundleDir, (_evt, filename) => {
-          if (!filename || path.basename(String(filename)) === bundleFile) {
-            if (bundleReloadTimer) clearTimeout(bundleReloadTimer);
-            bundleReloadTimer = setTimeout(() => {
-              if (cdpBridge.isConnected && fs.existsSync(bundlePath)) {
-                console.log('[scriptdeck] UI bundle changed on disk, hot-reloading into Antigravity...');
-                void injectUi();
-              }
-            }, 200);
-          }
-        });
-        bundleWatcher.on('error', () => {});
-      }
-    } catch {}
+export function readSidecarUiHtml(): string | null {
+  const htmlPath = resolveSidecarUiHtmlPath();
+  if (!htmlPath || !fs.existsSync(htmlPath)) return null;
+  try {
+    return fs.readFileSync(htmlPath, 'utf8');
+  } catch {
+    return null;
   }
-
-  cdpBridge
-    .connect()
-    .then((connected) => {
-      if (!connected) {
-        console.log('[scriptdeck] Waiting for Antigravity desktop window to be available...');
-      }
-    })
-    .catch(() => {});
-
-  return {
-    stop() {
-      if (bundleReloadTimer) clearTimeout(bundleReloadTimer);
-      if (bundleWatcher) {
-        try { bundleWatcher.close(); } catch {}
-      }
-      cdpBridge.disconnect();
-    }
-  };
 }
 
 async function runSingleton(): Promise<void> {
@@ -177,8 +103,7 @@ async function runSingleton(): Promise<void> {
     projectResolver = new ProjectResolver(workspaceDir);
     packageWatcher = new PackageWatcher(workspaceDir);
     processManager = new ProcessManager(workspaceDir);
-    const cdpBridge = new CdpBridge();
-    const notificationService = new NotificationService(cdpBridge);
+    const notificationService = new NotificationService();
 
     const knownProjects = projectResolver.listProjects();
     console.log(`[scriptdeck] Discovered ${knownProjects.length} projects across Antigravity workspaces`);
@@ -266,16 +191,20 @@ async function runSidecarBridge(): Promise<void> {
   const initialPort = await ensureTarget();
   console.log(`[scriptdeck] Attached sidecar bridge to singleton on port ${initialPort}`);
 
+  const resolveConversationProjectId = createConversationProjectResolver({
+    debug: process.env.SCRIPTDECK_DEBUG_HOST_CONTEXT === '1'
+  });
+
   const bridgeServer = new SidecarBridgeServer({
     port: bridgePort,
     getTargetPort: () => readDaemonState(paths)?.port ?? null,
-    ensureTarget
+    ensureTarget,
+    getSidecarUiHtml: readSidecarUiHtml,
+    resolveConversationProjectId
   });
 
   const actualBridgePort = await bridgeServer.start();
   console.log(`[scriptdeck] Sidecar bridge listening on http://127.0.0.1:${actualBridgePort}`);
-
-  const cdpController = startCdpUiBridge(actualBridgePort);
 
   let shuttingDown = false;
   const shutdownBridge = async (reason = 'signal') => {
@@ -283,7 +212,6 @@ async function runSidecarBridge(): Promise<void> {
     shuttingDown = true;
     console.log(`\n[scriptdeck] Closing sidecar bridge (${reason}) without stopping singleton scripts...`);
     parentWatcher.stop();
-    cdpController.stop();
     await bridgeServer.stop();
     process.exit(0);
   };
