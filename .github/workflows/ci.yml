@@ -40,8 +40,8 @@ jobs:
       - name: Lint & typecheck workspace
         run: pnpm run lint
 
-      - name: Run workspace test suite (direct TypeScript via Bun)
-        run: pnpm test
-
       - name: Build production artifacts (single root dist/)
         run: pnpm run build
+
+      - name: Run workspace test suite (direct TypeScript via Bun)
+        run: pnpm test

@@ -66,8 +66,8 @@ jobs:
       - name: Run full verification suite
         run: |
           pnpm run lint
-          pnpm test
           pnpm run build
+          pnpm test
 
       - name: Prepare version, changelog & tag (dispatch or tag push)
         id: meta
